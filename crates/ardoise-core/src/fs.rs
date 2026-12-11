@@ -12,12 +12,14 @@ use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Extent, ExtentNode,
     FIRST_USER_OBJECT, FormatError, MIN_VOLUME_BLOCKS, NodeContent, NodeHeader, OBJ_ROOT,
-    ObjectKind, ObjectNode, Pointer, Superblock, Volume, blocks_for, positions, radix_digit,
-    radix_entry, validate_name,
+    ObjectKind, ObjectNode, Pointer, Superblock, Volume, blocks_for, check_radix, radix_capacity,
+    radix_digit, radix_entry, validate_name,
 };
 
 use crate::{BlockDevice, Budget, Error};
 
+/// Une copie lue du superbloc : son état, et son contenu s'il est valide.
+type ReadCopy = (CopyState, Option<Superblock>);
 /// Plus long chemin accepté par [`Filesystem::resolve`], en octets.
 pub const MAX_PATH_LEN: usize = 4096;
 /// Plus d'entrées rendues par un appel à [`Filesystem::list`].
@@ -39,7 +41,7 @@ pub enum CopyState {
 /// Ce que le montage a constaté sur les quatre copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MountReport {
-    /// Copies aux blocs 0, 1, N − 2, N − 1.
+    /// Copies aux blocs 0, 1, N − 2, N − 1 (N : taille du volume monté).
     pub copies: [CopyState; 4],
     /// Un primaire et son miroir valides mais différents.
     pub disagreement: bool,
@@ -107,51 +109,78 @@ fn public_id(id: u64) -> Result<(), Error> {
 }
 
 impl<D: BlockDevice> Filesystem<D> {
-    /// Monte le volume : lit les quatre superblocs, garde la génération la
-    /// plus haute parmi les copies valides (à égalité, le primaire).
+    /// Monte le volume : lit les primaires (blocs 0 et 1), puis les miroirs
+    /// aux deux derniers blocs du volume que chaque primaire valide annonce
+    /// (ou de la partition si aucun ne l'est), et garde la génération la plus
+    /// haute parmi les copies valides (à égalité, le primaire). Une copie
+    /// d'une autre version ou à fonction incompatible inconnue fait refuser
+    /// tout le volume ([`Error::Unsupported`]).
     pub fn mount(dev: D) -> Result<Self, Error> {
         let n = dev.block_count();
         if n < MIN_VOLUME_BLOCKS {
             return Err(Error::NoValidSuperblock);
         }
-        let mut copies = [CopyState::Empty; 4];
-        let mut decoded: [Option<Superblock>; 4] = [None; 4];
-        let mut best: Option<Superblock> = None;
-        for (i, pos) in positions(n).into_iter().enumerate() {
+        let read = |pos: u64| -> (CopyState, Option<Superblock>) {
             let mut b = [0u8; BLOCK_SIZE];
-            let state = if dev.read_block(pos, &mut b).is_err() {
-                CopyState::Io
+            if dev.read_block(pos, &mut b).is_err() {
+                (CopyState::Io, None)
             } else if b.iter().all(|&x| x == 0) {
-                CopyState::Empty
+                (CopyState::Empty, None)
             } else {
                 match Superblock::decode(&b, pos, n) {
-                    Ok(s) => {
-                        if best.is_none_or(|cur| s.generation > cur.generation) {
-                            best = Some(s);
-                        }
-                        if let Some(slot) = decoded.get_mut(i) {
-                            *slot = Some(Superblock { mirror: false, ..s });
-                        }
-                        CopyState::Valid(s.generation)
-                    }
-                    Err(e) => CopyState::Invalid(e),
+                    Ok(s) => (CopyState::Valid(s.generation), Some(s)),
+                    Err(e) => (CopyState::Invalid(e), None),
                 }
-            };
-            if let Some(c) = copies.get_mut(i) {
-                *c = state;
+            }
+        };
+        let primaries = [read(0), read(1)];
+        // Au plus deux tailles annoncées (un agrandissement en cours), sinon
+        // celle de la partition.
+        let mut totals: Vec<u64> = primaries
+            .iter()
+            .filter_map(|(_, s)| s.map(|s| s.total_blocks))
+            .collect();
+        totals.dedup();
+        if totals.is_empty() {
+            totals.push(n);
+        }
+        let mirrors: Vec<(u64, [ReadCopy; 2])> = totals
+            .iter()
+            .map(|&t| (t, [read(t.saturating_sub(2)), read(t.saturating_sub(1))]))
+            .collect();
+        let all = primaries
+            .iter()
+            .chain(mirrors.iter().flat_map(|(_, m)| m.iter()));
+        let mut best: Option<Superblock> = None;
+        for (state, s) in all {
+            if matches!(
+                state,
+                CopyState::Invalid(FormatError::BadVersion | FormatError::UnknownFeatures)
+            ) {
+                return Err(Error::Unsupported);
+            }
+            // Primaires d'abord : à génération égale, le primaire reste.
+            if let Some(s) = s
+                && best.is_none_or(|cur| s.generation > cur.generation)
+            {
+                best = Some(*s);
             }
         }
         let sb = best.ok_or(Error::NoValidSuperblock)?;
-        let [d0, d1, d2, d3] = &decoded;
+        let [(p0, d0), (p1, d1)] = primaries;
+        let [(m0, e0), (m1, e1)] = mirrors
+            .iter()
+            .find(|(t, _)| *t == sb.total_blocks)
+            .map_or([(CopyState::Empty, None); 2], |(_, m)| *m);
         // Primaire et miroir ne diffèrent que par l'octet de copie (et
         // donc la somme) : on compare leurs contenus décodés.
-        let differ = |a: &Option<Superblock>, b: &Option<Superblock>| matches!((a, b), (Some(x), Some(y)) if x != y);
-        let disagreement = differ(d0, d2) || differ(d1, d3);
+        let differ = |a: Option<Superblock>, b: Option<Superblock>| matches!((a, b), (Some(x), Some(y)) if Superblock { mirror: false, ..x } != Superblock { mirror: false, ..y });
+        let disagreement = differ(d0, e0) || differ(d1, e1);
         Ok(Self {
             dev,
             sb,
             report: MountReport {
-                copies,
+                copies: [p0, p1, m0, m1],
                 disagreement,
             },
         })
@@ -210,14 +239,20 @@ impl<D: BlockDevice> Filesystem<D> {
         }
         let mut ptr = self.sb.object_table;
         let mut level = ptr.level;
-        // `level` décroît à chaque tour : au plus 6 tours.
+        // Premier identifiant couvert par le bloc courant : l'en-tête de
+        // chaque bloc doit le porter (5.7).
+        let mut base = 0u64;
+        // `level` décroît à chaque tour : au plus 7 tours.
         loop {
             let b = self.read_meta(&ptr, BlockKind::ObjectTable, level, 0, budget)?;
-            let child = radix_entry(&b, radix_digit(id, level))
+            check_radix(&b, &ptr, base).map_err(corrupt(ptr.block, 0))?;
+            let digit = radix_digit(id, level);
+            let child = radix_entry(&b, digit)
                 .map_err(corrupt(ptr.block, 0))?
                 .ok_or(Error::NotFound)?;
             match level.checked_sub(1) {
                 Some(next) => {
+                    base = base.saturating_add(digit.saturating_mul(radix_capacity(level)));
                     ptr = child;
                     level = next;
                 }
@@ -375,6 +410,9 @@ impl<D: BlockDevice> Filesystem<D> {
             let mut level = root.level;
             let mut lower = 0u64;
             let mut upper: Option<u64> = None;
+            // La racine n'a pas de clé qui la désigne ; tout autre nœud
+            // commence exactement à la clé de son parent (5.10).
+            let mut exact = false;
             loop {
                 let b = self.read_meta(&ptr, BlockKind::ExtentTree, level, node.id, budget)?;
                 let bad = corrupt(ptr.block, node.id);
@@ -383,7 +421,8 @@ impl<D: BlockDevice> Filesystem<D> {
                 match en {
                     ExtentNode::Inner(list) => {
                         let keys: Vec<u64> = list.iter().map(|(k, _)| u64::from(*k)).collect();
-                        check_bounds(&keys, &lower, upper.as_ref()).map_err(&bad)?;
+                        check_bounds(&keys, &lower, upper.as_ref(), exact).map_err(&bad)?;
+                        exact = true;
                         let i = child_index(&keys, &key);
                         let (k, child) = list.get(i).copied().ok_or(bad(FormatError::Truncated))?;
                         lower = u64::from(k);
@@ -394,10 +433,13 @@ impl<D: BlockDevice> Filesystem<D> {
                         level = level.checked_sub(1).ok_or(bad(FormatError::BadLevel))?;
                     }
                     ExtentNode::Leaf(list) => {
+                        let keys: Vec<u64> = list.iter().map(|e| u64::from(e.logical)).collect();
+                        check_bounds(&keys, &lower, upper.as_ref(), exact).map_err(&bad)?;
                         let vol = self.volume();
                         for e in &list {
+                            // Bornes basses : `check_bounds` (clés triées).
                             let hi = upper.unwrap_or(u64::MAX).min(limit);
-                            if u64::from(e.logical) < lower || e.logical_end() > hi {
+                            if e.logical_end() > hi {
                                 return Err(bad(FormatError::ExtentBeyondSize));
                             }
                             e.check(&vol).map_err(&bad)?;
@@ -532,6 +574,7 @@ impl<D: BlockDevice> Filesystem<D> {
         let mut level = root.level;
         let mut lower: Vec<u8> = Vec::new();
         let mut upper: Option<Vec<u8>> = None;
+        let mut exact = false;
         loop {
             let b = self.read_meta(&ptr, BlockKind::DirTree, level, dir, budget)?;
             let bad = corrupt(ptr.block, dir);
@@ -540,7 +583,8 @@ impl<D: BlockDevice> Filesystem<D> {
             match dn {
                 DirNode::Inner(list) => {
                     let keys: Vec<&[u8]> = list.iter().map(|(k, _)| k.as_slice()).collect();
-                    check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
+                    check_bounds(&keys, lower.as_slice(), upper.as_deref(), exact).map_err(&bad)?;
+                    exact = true;
                     let i = child_index(&keys, &key);
                     let next_upper = keys.get(i.saturating_add(1)).map(|k| k.to_vec());
                     let (k, child) = list.into_iter().nth(i).ok_or(bad(FormatError::Truncated))?;
@@ -553,7 +597,7 @@ impl<D: BlockDevice> Filesystem<D> {
                 }
                 DirNode::Leaf(list) => {
                     let keys: Vec<&[u8]> = list.iter().map(|e| e.name.as_slice()).collect();
-                    check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
+                    check_bounds(&keys, lower.as_slice(), upper.as_deref(), exact).map_err(&bad)?;
                     return Ok((list, upper));
                 }
             }
@@ -590,13 +634,18 @@ fn child_index<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(keys: &[T], key: &K)
 }
 
 /// Les clés d'un nœud sont dans `[lower, upper)` (déjà strictement
-/// croissantes : vérifié au décodage).
+/// croissantes : vérifié au décodage) ; si `exact` (tout nœud sauf la
+/// racine), la première égale `lower`, la clé qui désigne le nœud (5.10).
 pub(crate) fn check_bounds<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(
     keys: &[T],
     lower: &K,
     upper: Option<&K>,
+    exact: bool,
 ) -> Result<(), FormatError> {
-    if keys.first().is_some_and(|k| k.borrow() < lower) {
+    if keys
+        .first()
+        .is_some_and(|k| k.borrow() < lower || (exact && k.borrow() != lower))
+    {
         return Err(FormatError::KeyOutOfBounds);
     }
     if let (Some(last), Some(up)) = (keys.last(), upper)

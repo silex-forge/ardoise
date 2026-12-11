@@ -21,7 +21,7 @@ pub use budget::Budget;
 pub use build::{
     BUILD_GENERATION, BuildError, BuildOptions, BuildReport, Dir, Entry, build, default_reserve,
 };
-pub use check::{CheckLimits, CheckReport, check};
+pub use check::{CheckLimits, CheckReport, check, memory_bound};
 pub use device::{BlockDevice, BlockDeviceMut, IoError, MemDevice};
 pub use error::Error;
 pub use fs::{CopyState, Filesystem, MAX_LIST, MAX_PATH_LEN, MountReport, Stat};

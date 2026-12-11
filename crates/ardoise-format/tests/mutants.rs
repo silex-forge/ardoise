@@ -30,8 +30,8 @@ fn the_domain_table_belongs_to_domain_zero() {
     t.id = OBJ_DOMAINS;
     t.kind = ObjectKind::DomainTable;
     t.parent = 0;
-    t.size = 32;
-    t.content = NodeContent::Inline(vec![0; 32]);
+    t.size = 128;
+    t.content = NodeContent::Inline(vec![0; 128]);
     assert!(t.encode().is_ok());
     t.domain = 1;
     assert_eq!(t.encode(), Err(FormatError::BadObjectKind));
@@ -75,7 +75,7 @@ fn bitmap_set_range_sets_exactly_the_range() {
         (0, 9),
         (5, 21),
         (8, 16),
-        (32760, 40000),
+        (32500, 40000),
     ] {
         let mut b = [0u8; BLOCK_SIZE];
         bitmap_set_range(&mut b, start, end);
@@ -134,7 +134,7 @@ fn extent_node_counts_are_decoded_up_to_their_bound() {
         let b = leaf.encode(40, 3, 0).unwrap();
         assert_eq!(ExtentNode::decode(&b).unwrap().1, leaf, "feuille de {n}");
     }
-    for n in [1u32, 2, 100, 101] {
+    for n in [2u32, 3, 100, 101] {
         let inner = ExtentNode::Inner(
             (0..n)
                 .map(|i| (i, ptr(10, BlockKind::ExtentTree, 0)))
@@ -158,7 +158,7 @@ fn extent_node_counts_are_decoded_up_to_their_bound() {
 /// celle du contenu, pas celle du compte).
 #[test]
 fn dir_node_count_beyond_the_space_is_refused_first() {
-    let max = u32::try_from(NODE_SPACE / 11).unwrap();
+    let max = u32::try_from(NODE_SPACE / 12).unwrap();
     for (level, want) in [
         (0u8, FormatError::BadObjectKind),
         (1, FormatError::MissingPointer),
@@ -188,11 +188,11 @@ fn radix_height_is_the_smallest_that_fits() {
     for (n, h) in [
         (0u64, 1u8),
         (1, 1),
-        (128, 1),
-        (129, 2),
-        (128 * 128, 2),
-        (128 * 128 + 1, 3),
-        (1 << 42, 6),
+        (127, 1),
+        (128, 2),
+        (127 * 127, 2),
+        (127 * 127 + 1, 3),
+        (OBJECT_ID_LIMIT, 7),
     ] {
         assert_eq!(radix_height_for(n), h, "{n} indices");
     }
@@ -203,10 +203,12 @@ fn radix_height_is_the_smallest_that_fits() {
 fn next_object_may_reach_the_identifier_limit() {
     let s = Superblock {
         mirror: false,
+        ro_compat: 0,
+        compat: 0,
         total_blocks: 1000,
         generation: 4,
         uuid: [9; 16],
-        object_table: ptr(10, BlockKind::ObjectTable, 5),
+        object_table: ptr(10, BlockKind::ObjectTable, 6),
         space_map: ptr(11, BlockKind::SpaceMap, 0),
         next_object: OBJECT_ID_LIMIT,
         commit_time: 123,
@@ -247,13 +249,13 @@ fn writer_may_skip_to_the_very_end() {
 /// btree.rs : `used > NODE_SPACE` changé en `>=` (nœud rempli à l'octet).
 #[test]
 fn a_dir_leaf_may_fill_its_block_exactly() {
-    // 16 entrées de 10 + 244 octets = 4 064 = NODE_SPACE.
-    assert_eq!(16 * (10 + 244), NODE_SPACE);
+    // 16 entrées de 11 + 243 octets = 4 064 = NODE_SPACE.
+    assert_eq!(16 * (11 + 243), NODE_SPACE);
     let leaf = DirNode::Leaf(
         (0..16u8)
             .map(|i| {
                 let mut name = vec![b'a' + i];
-                name.extend(std::iter::repeat_n(b'z', 243));
+                name.extend(std::iter::repeat_n(b'z', 242));
                 DirEntry {
                     name,
                     object: 16 + u64::from(i),
@@ -272,6 +274,8 @@ fn a_dir_leaf_may_fill_its_block_exactly() {
 fn superblock_slot_must_match_generation_parity() {
     let s = Superblock {
         mirror: false,
+        ro_compat: 0,
+        compat: 0,
         total_blocks: 1000,
         generation: 4,
         uuid: [9; 16],
@@ -283,7 +287,7 @@ fn superblock_slot_must_match_generation_parity() {
         used_blocks: 20,
     };
     let mut b = s.encode().unwrap();
-    b[32..40].copy_from_slice(&5u64.to_le_bytes());
+    b[40..48].copy_from_slice(&5u64.to_le_bytes());
     let sum = crc32c::crc32c(&b[..4088]);
     b[4088..].copy_from_slice(&u64::from(sum).to_le_bytes());
     assert_eq!(Superblock::decode(&b, 0, 1000), Err(FormatError::BadSlot));
@@ -312,16 +316,16 @@ fn inline_node_announces_no_entries() {
 /// btree.rs : tailles d'entrée de dossier remplacées par des constantes.
 #[test]
 fn dir_entry_sizes() {
-    assert_eq!(dir_leaf_entry_size(1), 11);
-    assert_eq!(dir_leaf_entry_size(255), 265);
-    assert_eq!(dir_inner_entry_size(1), 34);
-    assert_eq!(dir_inner_entry_size(255), 288);
+    assert_eq!(dir_leaf_entry_size(1), 12);
+    assert_eq!(dir_leaf_entry_size(255), 266);
+    assert_eq!(dir_inner_entry_size(1), 35);
+    assert_eq!(dir_inner_entry_size(255), 289);
     // Un nœud interne de 16 noms de 244 octets déborde (16 × 277 > 4 064).
     let inner = DirNode::Inner(
         (0..16u8)
             .map(|i| {
                 let mut name = vec![b'a' + i];
-                name.extend(std::iter::repeat_n(b'z', 243));
+                name.extend(std::iter::repeat_n(b'z', 242));
                 (name, ptr(10, BlockKind::DirTree, 0))
             })
             .collect(),
@@ -368,6 +372,8 @@ fn every_object_kind_decodes() {
 fn the_largest_volume_is_accepted() {
     let s = Superblock {
         mirror: false,
+        ro_compat: 0,
+        compat: 0,
         total_blocks: MAX_VOLUME_BLOCKS,
         generation: 4,
         uuid: [9; 16],
@@ -403,6 +409,8 @@ fn setting_a_bit_twice_keeps_it_set() {
 fn a_superblock_read_elsewhere_is_refused() {
     let s = Superblock {
         mirror: true,
+        ro_compat: 0,
+        compat: 0,
         total_blocks: 1000,
         generation: 5,
         uuid: [9; 16],
@@ -453,9 +461,9 @@ fn domain_table_holds_one_to_32768_domains() {
     let system = Domain {
         limit: u64::MAX,
         usage: 0,
-        identity: 0,
+        user: 0,
+        application: 0,
         kind: DomainKind::System,
-        key: 0,
     };
     let user = Domain {
         limit: 0,

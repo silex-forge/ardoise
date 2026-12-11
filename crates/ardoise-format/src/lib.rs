@@ -1,4 +1,4 @@
-//! Format sur disque d'Ardoise, version 1.
+//! Format sur disque d'Ardoise, version 2.
 //!
 //! Spécification à l'octet : `docs/design/conception.md`, section 5. Cette
 //! crate ne fait aucune entrée-sortie : elle encode, décode et valide des
@@ -29,7 +29,7 @@ mod volume;
 pub use btree::{
     DirEntry, DirNode, ExtentNode, NODE_SPACE, dir_inner_entry_size, dir_leaf_entry_size,
 };
-pub use domain::{Domain, validate_domains};
+pub use domain::{CIPHER_NONE, Domain, check_domain, validate_domains};
 pub use error::FormatError;
 pub use extent::Extent;
 pub use header::NodeHeader;
@@ -39,8 +39,11 @@ pub use name::validate_name;
 pub use node::{NodeContent, ObjectNode, blocks_for, check_extent_order};
 pub use pointer::Pointer;
 pub use radix::{
-    bitmap_count, bitmap_get, bitmap_set, bitmap_set_range, encode_radix, radix_capacity,
-    radix_digit, radix_entry, radix_height_for,
+    bitmap_count, bitmap_get, bitmap_set, bitmap_set_range, check_bitmap, check_radix,
+    encode_radix, radix_capacity, radix_digit, radix_entry, radix_height_for, seal_bitmap,
 };
-pub use superblock::{CHECKSUM_CRC32C, MAGIC, Superblock, VERSION, position, positions};
+pub use superblock::{
+    CHECKSUM_CRC32C, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MAGIC, Superblock, VERSION, position,
+    positions,
+};
 pub use volume::Volume;

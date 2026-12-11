@@ -1,4 +1,4 @@
-//! Blocs du format v1 : superbloc, en-tête, nœud d'objet, radix, carte,
+//! Blocs du format v2 : superbloc, en-tête, nœud d'objet, radix, carte,
 //! arbres B+. Aller-retour et refus de chaque règle.
 
 use ardoise_format::crc32c::crc32c;
@@ -19,6 +19,8 @@ fn p(block: u64, kind: BlockKind, level: u8) -> Pointer {
 fn sb() -> Superblock {
     Superblock {
         mirror: false,
+        ro_compat: 0,
+        compat: 0,
         total_blocks: TOTAL,
         generation: 4,
         uuid: [9; 16],
@@ -38,15 +40,22 @@ fn superblock_round_trip_layout_and_positions() {
     let s = sb();
     let b = s.encode().unwrap();
     assert_eq!(&b[0..8], b"ARDOISE\0");
-    assert_eq!(&b[8..10], &1u16.to_le_bytes());
+    assert_eq!(&b[8..10], &2u16.to_le_bytes());
     assert_eq!(b[10], 1);
     assert_eq!(b[11], 0);
     assert_eq!(b[12], 0);
     assert_eq!(b[13], 1);
     assert_eq!(&b[16..20], &4096u32.to_le_bytes());
-    assert_eq!(&b[24..32], &TOTAL.to_le_bytes());
-    assert_eq!(&b[32..40], &4u64.to_le_bytes());
-    assert_eq!(&b[120..128], &16u64.to_le_bytes());
+    assert_eq!(&b[20..32], &[0; 12]);
+    assert_eq!(&b[32..40], &TOTAL.to_le_bytes());
+    assert_eq!(&b[40..48], &4u64.to_le_bytes());
+    assert_eq!(&b[48..64], &[9; 16]);
+    assert_eq!(&b[64..72], &10u64.to_le_bytes());
+    assert_eq!(&b[96..104], &11u64.to_le_bytes());
+    assert_eq!(&b[128..136], &16u64.to_le_bytes());
+    assert_eq!(&b[136..144], &123u64.to_le_bytes());
+    assert_eq!(&b[144..152], &125u64.to_le_bytes());
+    assert_eq!(&b[152..160], &20u64.to_le_bytes());
     let sum = crc32c(&b[..4088]);
     assert_eq!(&b[4088..4096], &u64::from(sum).to_le_bytes());
     assert_eq!(s.location(), 0);
@@ -65,6 +74,55 @@ fn superblock_round_trip_layout_and_positions() {
     let bm = m.encode().unwrap();
     assert_eq!(Superblock::decode(&bm, 999, TOTAL), Ok(m));
     assert_eq!(Superblock::decode(&bm, 1, TOTAL), Err(FormatError::BadCopy));
+}
+
+#[test]
+fn volume_may_be_smaller_than_its_partition() {
+    // Partition agrandie : les miroirs restent aux deux derniers blocs du
+    // volume, que la copie situe elle-même.
+    let s = sb();
+    let b = s.encode().unwrap();
+    assert_eq!(Superblock::decode(&b, 0, TOTAL + 1), Ok(s));
+    assert_eq!(Superblock::decode(&b, 0, 1 << 40), Ok(s));
+    assert_eq!(
+        Superblock::decode(&b, 0, TOTAL - 1),
+        Err(FormatError::BadVolumeSize)
+    );
+    let m = Superblock {
+        mirror: true,
+        generation: 5,
+        ..s
+    };
+    let bm = m.encode().unwrap();
+    assert_eq!(Superblock::decode(&bm, 999, TOTAL + 8), Ok(m));
+    assert_eq!(
+        Superblock::decode(&bm, TOTAL + 7, TOTAL + 8),
+        Err(FormatError::BadSlot)
+    );
+}
+
+#[test]
+fn feature_flags() {
+    // Compatibles : ignorées et conservées. Lecture seule : lisible, pas
+    // inscriptible. Incompatibles : aucune connue, toute la copie refusée.
+    let s = Superblock {
+        compat: 0x8000_0001,
+        ro_compat: 0,
+        ..sb()
+    };
+    let b = s.encode().unwrap();
+    let d = Superblock::decode(&b, 0, TOTAL).unwrap();
+    assert_eq!(d.compat, 0x8000_0001);
+    assert!(!d.read_only_features());
+    let r = Superblock {
+        ro_compat: 4,
+        ..sb()
+    };
+    let d = Superblock::decode(&r.encode().unwrap(), 0, TOTAL).unwrap();
+    assert_eq!(d.ro_compat, 4);
+    assert!(d.read_only_features());
+    assert_eq!(KNOWN_INCOMPAT, 0);
+    assert_eq!(KNOWN_RO_COMPAT, 0);
 }
 
 #[test]
@@ -89,10 +147,13 @@ fn superblock_refuses_each_rule() {
     b[4092] = 1;
     assert!(dec(&b).is_err());
     assert_eq!(dec(&set(0, b"ARDOISE\x01")), Err(FormatError::BadMagic));
-    assert_eq!(
-        dec(&set(8, &2u16.to_le_bytes())),
-        Err(FormatError::BadVersion)
-    );
+    for v in [0u16, 1, 3, u16::MAX] {
+        assert_eq!(
+            dec(&set(8, &v.to_le_bytes())),
+            Err(FormatError::BadVersion),
+            "version {v}"
+        );
+    }
     assert_eq!(dec(&set(10, &[2])), Err(FormatError::BadChecksumAlgorithm));
     assert_eq!(dec(&set(13, &[2])), Err(FormatError::BadMetadataCopies));
     assert_eq!(dec(&set(14, &[1])), Err(FormatError::NonZeroReserved));
@@ -100,53 +161,56 @@ fn superblock_refuses_each_rule() {
         dec(&set(16, &512u32.to_le_bytes())),
         Err(FormatError::BadBlockSize)
     );
+    for bit in 0..32 {
+        assert_eq!(
+            dec(&set(20, &(1u32 << bit).to_le_bytes())),
+            Err(FormatError::UnknownFeatures),
+            "bit {bit}"
+        );
+    }
     assert_eq!(
-        dec(&set(20, &1u32.to_le_bytes())),
-        Err(FormatError::UnknownFeatures)
-    );
-    assert_eq!(
-        dec(&set(24, &999u64.to_le_bytes())),
+        dec(&set(32, &1001u64.to_le_bytes())),
         Err(FormatError::BadVolumeSize)
     );
     assert_eq!(
-        dec(&set(32, &0u64.to_le_bytes())),
+        dec(&set(40, &0u64.to_le_bytes())),
         Err(FormatError::BadGeneration)
     );
     assert_eq!(
-        dec(&set(120, &15u64.to_le_bytes())),
+        dec(&set(128, &15u64.to_le_bytes())),
         Err(FormatError::BadNextObject)
     );
-    // Radix de hauteur 1 : 128 identifiants.
-    assert!(dec(&set(120, &128u64.to_le_bytes())).is_ok());
+    // Radix de hauteur 1 : 127 identifiants.
+    assert!(dec(&set(128, &127u64.to_le_bytes())).is_ok());
     assert_eq!(
-        dec(&set(120, &129u64.to_le_bytes())),
+        dec(&set(128, &128u64.to_le_bytes())),
         Err(FormatError::BadNextObject)
     );
-    assert!(dec(&set(136, &500u64.to_le_bytes())).is_ok());
+    assert!(dec(&set(144, &500u64.to_le_bytes())).is_ok());
     assert_eq!(
-        dec(&set(136, &501u64.to_le_bytes())),
+        dec(&set(144, &501u64.to_le_bytes())),
         Err(FormatError::BadReservedBlocks)
     );
-    assert!(dec(&set(144, &1000u64.to_le_bytes())).is_ok());
+    assert!(dec(&set(152, &1000u64.to_le_bytes())).is_ok());
     assert_eq!(
-        dec(&set(144, &1001u64.to_le_bytes())),
+        dec(&set(152, &1001u64.to_le_bytes())),
         Err(FormatError::BadUsedBlocks)
     );
-    assert_eq!(dec(&set(152, &[1])), Err(FormatError::NonZeroReserved));
+    assert_eq!(dec(&set(160, &[1])), Err(FormatError::NonZeroReserved));
     assert_eq!(dec(&set(4087, &[1])), Err(FormatError::NonZeroReserved));
     // Pointeurs racines : nul, genre, naissance future, hors volume.
-    assert_eq!(dec(&set(56, &[0; 32])), Err(FormatError::MissingPointer));
-    assert_eq!(dec(&set(88, &[0; 32])), Err(FormatError::MissingPointer));
-    assert_eq!(dec(&set(80, &[6])), Err(FormatError::BadKind));
+    assert_eq!(dec(&set(64, &[0; 32])), Err(FormatError::MissingPointer));
+    assert_eq!(dec(&set(96, &[0; 32])), Err(FormatError::MissingPointer));
+    assert_eq!(dec(&set(88, &[6])), Err(FormatError::BadKind));
     assert_eq!(
-        dec(&set(64, &5u64.to_le_bytes())),
+        dec(&set(72, &5u64.to_le_bytes())),
         Err(FormatError::BadBirth)
     );
     assert_eq!(
-        dec(&set(56, &999u64.to_le_bytes())),
+        dec(&set(64, &999u64.to_le_bytes())),
         Err(FormatError::PointerOutOfVolume)
     );
-    assert_eq!(dec(&set(81, &[6])), Err(FormatError::BadLevel));
+    assert_eq!(dec(&set(89, &[7])), Err(FormatError::BadLevel));
 }
 
 #[test]
@@ -166,11 +230,11 @@ fn superblock_volume_size_bounds() {
 
 #[test]
 fn space_map_must_cover_the_volume() {
-    // Hauteur 1 : 128 × 32 768 blocs.
+    // Hauteur 1 : 127 × 32 512 blocs.
     let mut s = sb();
-    s.total_blocks = 128 * 32768;
+    s.total_blocks = 127 * 32512;
     assert!(s.encode().is_ok());
-    s.total_blocks = 128 * 32768 + 1;
+    s.total_blocks = 127 * 32512 + 1;
     assert_eq!(s.encode(), Err(FormatError::BadLevel));
     s.space_map.level = 1;
     assert!(s.encode().is_ok());
@@ -315,7 +379,7 @@ fn object_node_tree_and_directory_rules() {
         1 << 30,
         NodeContent::ExtentTree(p(50, BlockKind::ExtentTree, 1)),
     );
-    assert_eq!(ObjectNode::decode(&t.encode().unwrap()), Ok(t));
+    assert_eq!(ObjectNode::decode(&t.encode().unwrap()), Ok(t.clone()));
     let bad = file_node(
         1 << 30,
         NodeContent::ExtentTree(p(50, BlockKind::DirTree, 1)),
@@ -345,6 +409,18 @@ fn object_node_tree_and_directory_rules() {
     let mut bad = file_node(0, NodeContent::Inline(vec![]));
     bad.kind = ObjectKind::Directory;
     assert_eq!(bad.encode(), Err(FormatError::BadStorage));
+    // Copie sur écriture : rien de ce que le nœud désigne n'est plus jeune
+    // que lui (racine d'arbre, étendue).
+    let mut young = t.clone();
+    young.generation = 2;
+    assert_eq!(young.encode(), Err(FormatError::BadBirth));
+    let mut young = file_node(4096 * 4, NodeContent::Extents(vec![e(0, 1, 100)]));
+    assert!(young.encode().is_ok());
+    young.generation = 2;
+    assert_eq!(young.encode(), Err(FormatError::BadBirth));
+    let mut young = d.clone();
+    young.generation = 2;
+    assert_eq!(young.encode(), Err(FormatError::BadBirth));
 }
 
 #[test]
@@ -383,14 +459,19 @@ fn object_node_identity_rules() {
     let mut r2 = r;
     r2.domain = 1;
     assert_eq!(r2.encode(), Err(FormatError::BadObjectKind));
-    // Table des domaines : multiple de 32, au moins 32.
+    // Table des domaines : multiple de 128, au moins 128.
     let mut t = base.clone();
     t.id = OBJ_DOMAINS;
     t.kind = ObjectKind::DomainTable;
     t.parent = 0;
-    t.size = 32;
-    t.content = NodeContent::Inline(vec![0; 32]);
+    t.size = 128;
+    t.content = NodeContent::Inline(vec![0; 128]);
     assert!(t.encode().is_ok());
+    for bad in [32usize, 127, 129, 160] {
+        t.size = bad as u64;
+        t.content = NodeContent::Inline(vec![0; bad]);
+        assert_eq!(t.encode(), Err(FormatError::BadSize), "{bad}");
+    }
     t.size = 33;
     t.content = NodeContent::Inline(vec![0; 33]);
     assert_eq!(t.encode(), Err(FormatError::BadSize));
@@ -418,46 +499,171 @@ fn object_node_identity_rules() {
 
 // ---------------------------------------------------------------- radix, carte
 
-#[test]
-fn radix_block_round_trip_and_digits() {
-    let mut entries = vec![None; 128];
-    entries[0] = Some(p(5, BlockKind::ObjectNode, 0));
-    entries[127] = Some(p(6, BlockKind::ObjectNode, 0));
-    let b = encode_radix(&entries).unwrap();
-    for (i, want) in entries.iter().enumerate() {
-        assert_eq!(radix_entry(&b, i as u64), Ok(*want));
+fn object_ptr(block: u64) -> Pointer {
+    Pointer {
+        block,
+        birth: 2,
+        checksum: 7,
+        kind: BlockKind::ObjectNode,
+        level: 0,
     }
-    assert_eq!(radix_entry(&b, 128), Err(FormatError::Truncated));
-    assert_eq!(
-        encode_radix(&vec![None; 129]),
-        Err(FormatError::NodeOverflow)
-    );
-    assert_eq!(radix_digit(0b1010101_0000011, 0), 0b0000011);
-    assert_eq!(radix_digit(0b1010101_0000011, 1), 0b1010101);
-    assert_eq!(radix_digit(u64::MAX, 6), 127);
-    assert_eq!(radix_capacity(1), 128);
-    assert_eq!(radix_capacity(6), 1 << 42);
-    assert_eq!(radix_height_for(1), 1);
-    assert_eq!(radix_height_for(128), 1);
-    assert_eq!(radix_height_for(129), 2);
-    assert_eq!(radix_height_for(1 << 42), 6);
 }
 
 #[test]
-fn bitmap_bits() {
+fn radix_block_round_trip_layout_and_digits() {
+    let mut entries = vec![None; 127];
+    entries[0] = Some(object_ptr(5));
+    entries[126] = Some(object_ptr(6));
+    let b = encode_radix(&entries, BlockKind::ObjectTable, 0, 254, 3).unwrap();
+    // En-tête : genre, niveau, nombre, position, génération.
+    assert_eq!(b[0], 2);
+    assert_eq!(b[1], 0);
+    assert_eq!(&b[4..8], &2u32.to_le_bytes());
+    assert_eq!(&b[8..16], &254u64.to_le_bytes());
+    assert_eq!(&b[16..24], &3u64.to_le_bytes());
+    assert_eq!(&b[32..40], &5u64.to_le_bytes());
+    assert_eq!(&b[32 + 126 * 32..32 + 126 * 32 + 8], &6u64.to_le_bytes());
+    for (i, want) in entries.iter().enumerate() {
+        assert_eq!(radix_entry(&b, i as u64), Ok(*want));
+    }
+    assert_eq!(radix_entry(&b, 127), Err(FormatError::Truncated));
+    assert_eq!(
+        encode_radix(&vec![None; 128], BlockKind::ObjectTable, 0, 0, 3),
+        Err(FormatError::NodeOverflow)
+    );
+    assert_eq!(
+        encode_radix(&vec![None; 127], BlockKind::ObjectTable, 0, 0, 3),
+        Err(FormatError::BadEntryCount)
+    );
+    assert_eq!(radix_digit(5 * 127 + 3, 0), 3);
+    assert_eq!(radix_digit(5 * 127 + 3, 1), 5);
+    assert_eq!(radix_digit(u64::MAX, 6), (u64::MAX / 127u64.pow(6)) % 127);
+    assert_eq!(radix_digit(u64::MAX, 10), 0);
+    assert_eq!(radix_capacity(1), 127);
+    assert_eq!(radix_capacity(7), 127u64.pow(7));
+    assert!(radix_capacity(7) > OBJECT_ID_LIMIT);
+    assert!(radix_capacity(6) < OBJECT_ID_LIMIT);
+    assert_eq!(radix_capacity(10), u64::MAX);
+    assert_eq!(radix_height_for(1), 1);
+    assert_eq!(radix_height_for(127), 1);
+    assert_eq!(radix_height_for(128), 2);
+    assert_eq!(radix_height_for(OBJECT_ID_LIMIT), 7);
+}
+
+#[test]
+fn radix_block_is_bound_to_its_position() {
+    let mut entries = vec![None; 127];
+    entries[3] = Some(object_ptr(5));
+    let b = encode_radix(&entries, BlockKind::ObjectTable, 0, 127, 3).unwrap();
+    let ptr = Pointer {
+        block: 40,
+        birth: 3,
+        checksum: crc32c(&b),
+        kind: BlockKind::ObjectTable,
+        level: 0,
+    };
+    assert_eq!(check_radix(&b, &ptr, 127), Ok(()));
+    // Le même bloc à une autre place, ou désigné comme un autre niveau, un
+    // autre genre, une autre naissance : refusé.
+    assert_eq!(check_radix(&b, &ptr, 0), Err(FormatError::HeaderMismatch));
+    assert_eq!(check_radix(&b, &ptr, 254), Err(FormatError::HeaderMismatch));
+    for q in [
+        Pointer { level: 1, ..ptr },
+        Pointer {
+            kind: BlockKind::SpaceMap,
+            ..ptr
+        },
+        Pointer { birth: 4, ..ptr },
+    ] {
+        assert_eq!(check_radix(&b, &q, 127), Err(FormatError::HeaderMismatch));
+    }
+    // Nombre d'entrées faux, entrée plus jeune que le bloc, de mauvais
+    // genre ou niveau.
+    let mut c = b;
+    c[4] = 2;
+    assert_eq!(check_radix(&c, &ptr, 127), Err(FormatError::BadEntryCount));
+    let young = Pointer {
+        birth: 4,
+        ..object_ptr(5)
+    };
+    let mut c = b;
+    c[32 + 3 * 32..32 + 4 * 32].copy_from_slice(&Pointer::encode(Some(&young)));
+    assert_eq!(check_radix(&c, &ptr, 127), Err(FormatError::BadBirth));
+    let wrong = Pointer {
+        kind: BlockKind::DirTree,
+        ..object_ptr(5)
+    };
+    c[32 + 3 * 32..32 + 4 * 32].copy_from_slice(&Pointer::encode(Some(&wrong)));
+    assert_eq!(check_radix(&c, &ptr, 127), Err(FormatError::BadKind));
+    let deep = Pointer {
+        level: 1,
+        ..object_ptr(5)
+    };
+    c[32 + 3 * 32..32 + 4 * 32].copy_from_slice(&Pointer::encode(Some(&deep)));
+    assert_eq!(check_radix(&c, &ptr, 127), Err(FormatError::BadLevel));
+    // Bloc vide.
+    let mut c = b;
+    c[32 + 3 * 32..32 + 4 * 32].fill(0);
+    c[4] = 0;
+    assert_eq!(check_radix(&c, &ptr, 127), Err(FormatError::BadEntryCount));
+    // Niveau 1 : enfants de genre radix et de niveau 0.
+    let inner_child = Pointer {
+        block: 9,
+        birth: 1,
+        checksum: 0,
+        kind: BlockKind::ObjectTable,
+        level: 0,
+    };
+    let mut e1 = vec![None; 127];
+    e1[1] = Some(inner_child);
+    let b1 = encode_radix(&e1, BlockKind::ObjectTable, 1, 0, 3).unwrap();
+    let p1 = Pointer { level: 1, ..ptr };
+    assert_eq!(check_radix(&b1, &p1, 0), Ok(()));
+    assert_eq!(
+        encode_radix(&e1, BlockKind::ObjectTable, 0, 0, 3),
+        Err(FormatError::BadKind)
+    );
+    assert_eq!(
+        encode_radix(&e1, BlockKind::DirTree, 1, 0, 3),
+        Err(FormatError::BadKind)
+    );
+}
+
+#[test]
+fn bitmap_bits_after_the_header() {
     let mut b = [0u8; BLOCK_SIZE];
     bitmap_set(&mut b, 0, true);
     bitmap_set(&mut b, 9, true);
-    bitmap_set(&mut b, 32767, true);
-    assert_eq!(b[0], 1);
-    assert_eq!(b[1], 2);
+    bitmap_set(&mut b, 32511, true);
+    assert_eq!(b[32], 1);
+    assert_eq!(b[33], 2);
     assert_eq!(b[4095], 0x80);
     assert!(bitmap_get(&b, 9));
     assert!(!bitmap_get(&b, 10));
-    assert!(!bitmap_get(&b, 32768));
+    assert!(!bitmap_get(&b, 32512));
+    bitmap_set(&mut b, 32512, true);
     assert_eq!(bitmap_count(&b), 3);
     bitmap_set(&mut b, 9, false);
     assert_eq!(bitmap_count(&b), 2);
+    seal_bitmap(&mut b, 7, 3).unwrap();
+    assert_eq!(b[0], 7);
+    assert_eq!(&b[4..8], &2u32.to_le_bytes());
+    assert_eq!(&b[8..16], &7u64.to_le_bytes());
+    assert_eq!(bitmap_count(&b), 2);
+    let ptr = Pointer {
+        block: 50,
+        birth: 3,
+        checksum: crc32c(&b),
+        kind: BlockKind::Bitmap,
+        level: 0,
+    };
+    assert_eq!(check_bitmap(&b, &ptr, 7), Ok(()));
+    assert_eq!(check_bitmap(&b, &ptr, 8), Err(FormatError::HeaderMismatch));
+    let mut c = b;
+    bitmap_set(&mut c, 5, true);
+    assert_eq!(check_bitmap(&c, &ptr, 7), Err(FormatError::BadEntryCount));
+    let mut z = [0u8; BLOCK_SIZE];
+    assert_eq!(seal_bitmap(&mut z, 0, 3), Err(FormatError::BadEntryCount));
 }
 
 // ---------------------------------------------------------------- arbres B+
@@ -503,6 +709,17 @@ fn extent_tree_nodes() {
             .collect(),
     );
     assert_eq!(over.encode(40, 3, 1), Err(FormatError::NodeOverflow));
+    // Un nœud interne d'un seul enfant : un niveau de trop.
+    let single = ExtentNode::Inner(vec![(0, p(10, BlockKind::ExtentTree, 0))]);
+    assert_eq!(single.encode(40, 3, 1), Err(FormatError::BadEntryCount));
+    // Copie sur écriture : enfant ou étendue plus jeune que le nœud.
+    assert_eq!(inner.encode(40, 2, 1), Err(FormatError::BadBirth));
+    let young = ExtentNode::Leaf(vec![Extent {
+        birth: 4,
+        ..e(0, 1, 100)
+    }]);
+    assert_eq!(young.encode(40, 3, 0), Err(FormatError::BadBirth));
+    assert!(young.encode(40, 4, 0).is_ok());
 }
 
 fn entry(name: &str, object: u64) -> DirEntry {
@@ -519,8 +736,8 @@ fn dir_tree_nodes() {
     let b = leaf.encode(2, 3, 0).unwrap();
     assert_eq!(&b[32..40], &16u64.to_le_bytes());
     assert_eq!(b[40], 1);
-    assert_eq!(b[41], 1);
-    assert_eq!(b[42], b'a');
+    assert_eq!(&b[41..43], &1u16.to_le_bytes());
+    assert_eq!(b[43], b'a');
     let (h, n) = DirNode::decode(&b).unwrap();
     assert_eq!(h.count, 3);
     assert_eq!(n, leaf);
@@ -573,4 +790,141 @@ fn dir_tree_nodes() {
     let b = inner.encode(2, 3, 2).unwrap();
     assert_eq!(DirNode::decode(&b).unwrap().1, inner);
     assert_eq!(inner.encode(2, 3, 1), Err(FormatError::BadLevel));
+    assert_eq!(inner.encode(2, 2, 2), Err(FormatError::BadBirth));
+    let single = DirNode::Inner(vec![(b"a".to_vec(), p(10, BlockKind::DirTree, 1))]);
+    assert_eq!(single.encode(2, 3, 2), Err(FormatError::BadEntryCount));
+}
+
+// ---------------------------------------------------------------- réservé au chiffrement
+
+/// Réservations du chiffrement authentifié par utilisateur (conception
+/// 5.13) : toutes nulles en v2, et tout bit posé est refusé.
+#[test]
+fn encryption_reservations_are_refused_in_v2() {
+    // Superbloc : fonction incompatible 0 = ENCRYPTION.
+    let mut b = sb().encode().unwrap();
+    b[20] = 1;
+    let sum = crc32c(&b[..4088]);
+    b[4088..4096].copy_from_slice(&u64::from(sum).to_le_bytes());
+    assert_eq!(
+        Superblock::decode(&b, 0, TOTAL),
+        Err(FormatError::UnknownFeatures)
+    );
+    // Nœud d'objet : drapeau ENCRYPTED (octets 34..36), nonce d'objet
+    // (octets 80..96).
+    let n = file_node(3, NodeContent::Inline(b"abc".to_vec()));
+    let good = n.encode().unwrap();
+    for (off, want) in [
+        (34usize, FormatError::BadFlags),
+        (35, FormatError::BadFlags),
+        (80, FormatError::NonZeroReserved),
+        (95, FormatError::NonZeroReserved),
+    ] {
+        let mut b = good;
+        b[off] = 1;
+        assert_eq!(ObjectNode::decode(&b), Err(want), "octet {off}");
+    }
+}
+
+/// Mutations v2 de `radix.rs` : enfants de la carte d'espace (blocs de
+/// bits au niveau 0, carte au-dessus) et entrée née avec son bloc.
+#[test]
+fn space_map_radix_children_and_equal_birth() {
+    let leaf = Pointer {
+        block: 9,
+        birth: 3,
+        checksum: 1,
+        kind: BlockKind::Bitmap,
+        level: 0,
+    };
+    // Niveau 0 : des blocs de bits ; une naissance égale à celle du bloc
+    // est permise.
+    let b = encode_radix(&[Some(leaf)], BlockKind::SpaceMap, 0, 0, 3).unwrap();
+    let p0 = Pointer {
+        block: 10,
+        birth: 3,
+        checksum: crc32c(&b),
+        kind: BlockKind::SpaceMap,
+        level: 0,
+    };
+    assert_eq!(check_radix(&b, &p0, 0), Ok(()));
+    let object = Pointer {
+        kind: BlockKind::ObjectNode,
+        ..leaf
+    };
+    assert_eq!(
+        encode_radix(&[Some(object)], BlockKind::SpaceMap, 0, 0, 3),
+        Err(FormatError::BadKind)
+    );
+    // Niveau 1 : des blocs de carte de niveau 0.
+    let b1 = encode_radix(&[Some(p0)], BlockKind::SpaceMap, 1, 0, 3).unwrap();
+    let p1 = Pointer {
+        block: 11,
+        level: 1,
+        checksum: crc32c(&b1),
+        ..p0
+    };
+    assert_eq!(check_radix(&b1, &p1, 0), Ok(()));
+    assert_eq!(
+        encode_radix(&[Some(leaf)], BlockKind::SpaceMap, 1, 0, 3),
+        Err(FormatError::BadKind)
+    );
+    // Un genre qui n'est pas un radix n'a pas d'enfants.
+    assert_eq!(
+        encode_radix(&[Some(leaf)], BlockKind::DirTree, 0, 0, 3),
+        Err(FormatError::BadKind)
+    );
+}
+
+/// Réservation du chiffrement des noms (5.13) : la longueur d'un nom tient
+/// sur 16 bits pour qu'un nom chiffré et rempli (jusqu'à 312 octets) entre
+/// dans une entrée ; en v2, tout nom stocké de plus de 255 octets, et tout
+/// dossier marqué chiffré, est refusé.
+#[test]
+fn encrypted_name_reservations_are_refused_in_v2() {
+    // Longueur sur 16 bits, petit-boutiste, dans les feuilles et les
+    // nœuds internes.
+    let leaf = DirNode::Leaf(vec![entry("ab", 16)]);
+    let b = leaf.encode(2, 3, 0).unwrap();
+    assert_eq!(&b[41..43], &2u16.to_le_bytes());
+    let child = Pointer {
+        block: 9,
+        birth: 3,
+        checksum: 1,
+        kind: BlockKind::DirTree,
+        level: 0,
+    };
+    let inner = DirNode::Inner(vec![(b"a".to_vec(), child), (b"b".to_vec(), child)]);
+    let bi = inner.encode(2, 3, 1).unwrap();
+    assert_eq!(&bi[32..34], &1u16.to_le_bytes());
+    assert_eq!(bi[34], b'a');
+    assert_eq!(&bi[35..37], &9u64.to_le_bytes()[..2]);
+    assert_eq!(DirNode::decode(&bi).unwrap().1, inner);
+    // 256 et 312 octets (la place d'un nom chiffré de 255 octets) : place
+    // réservée, refusée en v2, à l'écriture comme à la lecture.
+    for len in [256usize, 312] {
+        let long = DirNode::Leaf(vec![DirEntry {
+            name: vec![b'a'; len],
+            object: 16,
+            kind: ObjectKind::File,
+        }]);
+        assert_eq!(long.encode(2, 3, 0), Err(FormatError::BadName), "{len}");
+        let mut raw = [0u8; BLOCK_SIZE];
+        raw[..32].copy_from_slice(&b[..32]);
+        raw[32..40].copy_from_slice(&16u64.to_le_bytes());
+        raw[40] = 1;
+        raw[41..43].copy_from_slice(&u16::try_from(len).unwrap().to_le_bytes());
+        raw[43..43 + len].fill(b'a');
+        assert_eq!(DirNode::decode(&raw), Err(FormatError::BadName), "{len}");
+    }
+    // Une longueur qui sort du bloc : refusée sans allocation.
+    let mut raw = b;
+    raw[41..43].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert!(DirNode::decode(&raw).is_err());
+    // Dossier marqué chiffré (drapeau 0 du nœud, noms chiffrés) : refusé.
+    let mut d = file_node(0, NodeContent::Directory(None));
+    d.kind = ObjectKind::Directory;
+    let mut nb = d.encode().unwrap();
+    nb[34] = 1;
+    assert_eq!(ObjectNode::decode(&nb), Err(FormatError::BadFlags));
 }

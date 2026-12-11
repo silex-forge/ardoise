@@ -124,6 +124,11 @@ fn describe(e: Error) -> String {
         Error::NotAFile => "pas un fichier".into(),
         Error::InvalidName => "nom invalide".into(),
         Error::WorkLimit => "travail plafonné atteint".into(),
+        Error::Unsupported => {
+            "format ou fonction incompatible inconnus (volume écrit par un logiciel plus récent)"
+                .into()
+        }
+        Error::MemoryLimit => "mémoire plafonnée atteinte".into(),
     }
 }
 

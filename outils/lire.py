@@ -1,18 +1,46 @@
 #!/usr/bin/env python3
-"""Lecteur indépendant du format Ardoise v1, écrit d'après la seule
+"""Lecteur indépendant du format Ardoise v2, écrit d'après la seule
 spécification (docs/design/conception.md, section 5), sans rien partager
-avec le code Rust. Il imprime la liste d'un volume au format des vecteurs
-(`chemin<TAB>genre<TAB>taille<TAB>crc32c`) ; `check.sh` exige qu'elle
-égale `tests/vecteurs/reference.txt`. Deux lectures écrites séparément
-qui s'accordent : la spécification dit ce que le code fait.
+avec le code Rust. Il applique chaque règle de la section 5 à tout ce qu'il
+lit (superbloc, table des objets, nœuds, arbres, étendues, noms) et imprime
+la liste d'un volume au format des vecteurs
+(`chemin<TAB>genre<TAB>taille<TAB>crc32c`).
 
-Usage : outils/lire.py IMAGE
+`check.sh` exige qu'elle égale `tests/vecteurs/reference.txt`, puis le fait
+lire un corpus d'images mutées (`ardoise-corpus`) : sur chacune, une liste
+rendue ici doit égaler celle d'Ardoise, et un volume qu'Ardoise déclare
+sain doit être lu ici à l'identique. Deux lectures écrites séparément qui
+s'accordent, y compris sur ce qu'elles refusent : la spécification dit ce
+que le code fait.
+
+Usage : outils/lire.py IMAGE | outils/lire.py --corpus DOSSIER
+Sortie : 0 liste imprimée ; 1 volume refusé (règle enfreinte) ; 3 format
+non pris en charge (version ou fonction incompatible inconnue) ; 4 lecture
+plafonnée (fichier annoncé plus grand que le volume) ; 2 usage.
 """
 
 import struct
 import sys
 
 BS = 4096
+VERSION = 2
+KNOWN_INCOMPAT = 0
+RADIX = 127
+HEADER = 32
+MIN_BLOCKS = 64
+MAX_BLOCKS = 1 << 40
+ID_LIMIT = 1 << 48
+FIRST_USER = 16
+BITMAP_BITS = 32512
+MAX_INLINE = 3072
+MAX_NODE_EXTENTS = 96
+MAX_FILE_BLOCKS = 1 << 32
+MAX_DIR_ENTRIES = 65536
+LEAF_EXTENTS = 127
+INNER_EXTENTS = 101
+# Genres de blocs (5.3) et d'objets (5.9).
+K_TABLE, K_NODE, K_EXT, K_DIR, K_MAP, K_BITS = 2, 3, 4, 5, 6, 7
+O_FILE, O_DIR, O_DOMAINS = 1, 2, 3
 
 
 def _table():
@@ -36,175 +64,507 @@ def crc32c(data):
     return c ^ 0xFFFFFFFF
 
 
+class Refused(ValueError):
+    """Une règle de la section 5 est enfreinte."""
+
+
+class Unsupported(ValueError):
+    """Volume d'un format plus récent : refusé en entier, sans repli."""
+
+
+class WorkLimit(ValueError):
+    """Lecture plafonnée : un fichier annoncé plus grand que le volume n'est
+    pas lu en mémoire (il peut être sain, s'il est creux)."""
+
+
+def need(cond, why):
+    if not cond:
+        raise Refused(why)
+
+
+def u16(b, at):
+    return struct.unpack_from("<H", b, at)[0]
+
+
+def u32(b, at):
+    return struct.unpack_from("<I", b, at)[0]
+
+
+def u64(b, at):
+    return struct.unpack_from("<Q", b, at)[0]
+
+
+def zeros(b, start, end, why):
+    need(not any(b[start:end]), why)
+
+
+def sum64(b, at):
+    """Somme de 64 bits (5.1) : CRC32C dans les 32 bits bas, hauts nuls."""
+    need(u32(b, at + 4) == 0, "somme : 32 bits hauts non nuls")
+    return u32(b, at)
+
+
+def pointer(raw):
+    """Pointeur (5.5) : None pour le pointeur nul, sinon
+    (bloc, naissance, somme, genre, niveau), bien formé."""
+    if not any(raw):
+        return None
+    blk, birth = u64(raw, 0), u64(raw, 8)
+    s = sum64(raw, 16)
+    k, lv = raw[24], raw[25]
+    zeros(raw, 26, 32, "pointeur : réservé non nul")
+    need(blk != 0, "pointeur : bloc 0")
+    need(2 <= k <= 7, "pointeur : genre inconnu")
+    return blk, birth, s, k, lv
+
+
+def extent(raw):
+    """Étendue (5.8), bien formée : (logique, longueur, physique,
+    naissance, somme)."""
+    logical, length, flags = u32(raw, 0), u16(raw, 4), u16(raw, 6)
+    phys, birth = u64(raw, 8), u64(raw, 16)
+    s = sum64(raw, 24)
+    need(1 <= length <= 16 and flags == 0, "étendue mal formée")
+    return logical, length, phys, birth, s
+
+
+def valid_name(name):
+    if not 1 <= len(name) <= 255 or name in (b".", b".."):
+        return False
+    if b"/" in name or b"\0" in name:
+        return False
+    try:
+        name.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def where(total, pos):
+    """(case, miroir) attendus à la position `pos` d'un volume de `total`
+    blocs, ou None (5.2)."""
+    return {0: (0, 0), 1: (1, 0), total - 2: (0, 1), total - 1: (1, 1)}.get(pos)
+
+
 class Image:
     def __init__(self, raw):
         if len(raw) % BS:
-            raise ValueError("taille non multiple du bloc")
+            raise Refused("taille non multiple du bloc")
         self.raw = raw
-        self.n = len(raw) // BS
+        self.partition = len(raw) // BS
 
     def block(self, i):
-        if not 0 <= i < self.n:
-            raise ValueError(f"bloc {i} hors du volume")
+        need(0 <= i < self.n, f"bloc {i} hors du volume")
         return self.raw[i * BS:(i + 1) * BS]
 
-    def superblock(self):
-        n = self.n
-        best = None
-        for pos in (0, 1, n - 2, n - 1):
-            b = self.block(pos)
-            if b[:8] != b"ARDOISE\0":
-                continue
-            (s,) = struct.unpack_from("<Q", b, 4088)
-            if s != crc32c(b[:4088]):
-                continue
-            expected = {0: (0, 0), 1: (1, 0), n - 2: (0, 1), n - 1: (1, 1)}[pos]
-            if (b[11], b[12]) != expected:
-                continue
-            (total, gen) = struct.unpack_from("<QQ", b, 24)
-            if total != n or gen % 2 != expected[0]:
-                continue
-            if best is None or gen > best[0]:
-                best = (gen, b)
-        if best is None:
-            raise ValueError("aucun superbloc valide")
-        self.gen = best[0]
-        return best[1]
+    # -- Superbloc (5.4) ------------------------------------------------
 
-    def follow(self, ptr, kind, level):
-        blk, birth, s, k, lv = struct.unpack_from("<QQQBB", ptr, 0)
-        if blk == 0:
+    def copy(self, pos):
+        """Copie valide à `pos` : (génération, total, octets), ou None."""
+        if pos >= self.partition:
             return None
-        if k != kind or lv != level or not 1 <= birth <= self.gen:
-            raise ValueError(f"pointeur incohérent vers {blk}")
-        if blk in (0, 1, self.n - 2, self.n - 1):
-            raise ValueError("pointeur vers un superbloc")
+        b = self.raw[pos * BS:(pos + 1) * BS]
+        try:
+            return self._copy(b, pos)
+        except Refused:
+            return None
+
+    def _copy(self, b, pos):
+        need(u32(b, 4092) == 0 and u32(b, 4088) == crc32c(b[:4088]), "somme")
+        need(b[:8] == b"ARDOISE\0", "signature")
+        incompat = u32(b, 20)
+        if u16(b, 8) != VERSION or incompat & ~KNOWN_INCOMPAT:
+            # Somme juste et signature : un logiciel plus récent l'a écrite ;
+            # refuser tout le volume, sans repli (5.4, étape 3).
+            raise Unsupported(f"format {u16(b, 8)}, fonctions {incompat:#x} au bloc {pos}")
+        need(b[10] == 1, "algorithme")
+        slot, mirror = b[11], b[12]
+        need(b[13] == 1, "copies des métadonnées")
+        zeros(b, 14, 16, "réservé")
+        need(u32(b, 16) == BS, "taille de bloc")
+        total, gen = u64(b, 32), u64(b, 40)
+        table, smap = pointer(b[64:96]), pointer(b[96:128])
+        next_object, reserved, used = u64(b, 128), u64(b, 144), u64(b, 152)
+        zeros(b, 160, 4088, "réservé")
+        need(total <= self.partition, "volume plus grand que la partition")
+        need(gen != 0, "génération 0")
+        exp = where(total, pos)
+        need(exp is not None and slot <= 1 and slot == gen % 2 and slot == exp[0], "case")
+        need(mirror <= 1 and mirror == exp[1], "copie")
+        need(table is not None and smap is not None, "pointeur racine nul")
+        need(MIN_BLOCKS <= total <= MAX_BLOCKS, "taille du volume")
+        need(reserved <= total // 2, "réserve")
+        need(used <= total, "blocs utilisés")
+        need(table[4] < 7, "table trop haute")
+        self.check_pointer(table, K_TABLE, table[4], total, gen)
+        need(FIRST_USER <= next_object <= min(ID_LIMIT, RADIX ** (table[4] + 1)),
+             "prochain identifiant")
+        need(smap[4] < 7 and RADIX ** (smap[4] + 1) * BITMAP_BITS >= total, "carte trop basse")
+        self.check_pointer(smap, K_MAP, smap[4], total, gen)
+        return gen, total, b
+
+    def superblock(self):
+        found = [c for c in (self.copy(0), self.copy(1)) if c]
+        totals = []
+        for c in found:
+            if c[1] not in totals:
+                totals.append(c[1])
+        for t in totals or [self.partition]:
+            for pos in (t - 2, t - 1):
+                if pos > 1:
+                    c = self.copy(pos)
+                    if c:
+                        found.append(c)
+        need(found, "aucun superbloc valide")
+        # Plus haute génération ; à égalité, la première lue (primaires).
+        best = found[0]
+        for c in found[1:]:
+            if c[0] > best[0]:
+                best = c
+        self.gen, self.n, sb = best
+        return sb
+
+    # -- Pointeurs et en-têtes (5.5, 5.6) --------------------------------
+
+    def check_pointer(self, p, kind, level, total=None, gen=None):
+        total = self.n if total is None else total
+        gen = self.gen if gen is None else gen
+        blk, birth, _s, k, lv = p
+        need(2 <= blk < total - 2, f"pointeur hors du volume : {blk}")
+        need(1 <= birth <= gen, f"naissance {birth} hors de 1..{gen}")
+        need(k == kind, f"genre {k} au lieu de {kind}")
+        need(lv == level, f"niveau {lv} au lieu de {level}")
+
+    def follow(self, p, kind, level, owner):
+        """Bloc désigné par `p` (non nul), vérifié : pointeur, somme, en-tête
+        d'accord avec le pointeur et avec `owner` (objet ou position).
+        Rend (bloc, naissance, nombre d'entrées)."""
+        self.check_pointer(p, kind, level)
+        blk, birth, s, _k, _lv = p
         b = self.block(blk)
-        if crc32c(b) != s:
-            raise ValueError(f"somme fausse au bloc {blk}")
-        if kind in (3, 4, 5):
-            if b[0] != kind or b[1] != level:
-                raise ValueError(f"en-tête faux au bloc {blk}")
-            (wgen,) = struct.unpack_from("<Q", b, 16)
-            if wgen != birth:
-                raise ValueError(f"génération d'écriture fausse au bloc {blk}")
-        return b
+        need(crc32c(b) == s, f"somme fausse au bloc {blk}")
+        need(2 <= b[0] <= 7, "en-tête : genre inconnu")
+        zeros(b, 2, 4, "en-tête : réservé")
+        zeros(b, 24, 32, "en-tête : réservé")
+        need((b[0], b[1], u64(b, 8), u64(b, 16)) == (kind, level, owner, birth),
+             f"en-tête faux au bloc {blk}")
+        return b, birth, u32(b, 4)
+
+    def extent_in_volume(self, e):
+        _l, length, phys, birth, _s = e
+        need(2 <= phys and phys + length <= self.n - 2, "étendue hors du volume")
+        need(1 <= birth <= self.gen, "étendue : naissance")
 
 
 class Volume:
     def __init__(self, raw):
         self.img = Image(raw)
         sb = self.img.superblock()
-        self.table = sb[56:88]
-        self.table_level = sb[56 + 25]
+        self.table = pointer(sb[64:96])
+        self.next_object = u64(sb, 128)
+
+    # -- Table des objets (5.7) -------------------------------------------
+
+    def radix(self, p, kind, level, position):
+        """Bloc de radix vérifié en entier : en-tête, chaque entrée."""
+        b, birth, count = self.img.follow(p, kind, level, position)
+        child = kind if level > 0 else {K_TABLE: K_NODE, K_MAP: K_BITS}[kind]
+        entries = []
+        for i in range(RADIX):
+            e = pointer(b[HEADER + 32 * i:HEADER + 32 * i + 32])
+            if e is not None:
+                need(e[3] == child, "radix : genre d'entrée")
+                need(e[4] == (level - 1 if level > 0 else 0), "radix : niveau d'entrée")
+                need(e[1] <= birth, "radix : entrée plus jeune que son bloc")
+            entries.append(e)
+        n = sum(1 for e in entries if e is not None)
+        need(n >= 1 and n == count, "radix : nombre d'entrées")
+        return entries
 
     def node(self, oid):
-        h = self.table_level + 1
-        if oid >= 128 ** h:
-            raise ValueError(f"objet {oid} hors de la table")
-        ptr, level = self.table, self.table_level
+        """Nœud de l'objet `oid` (≥ 16, ou 2), vérifié (5.9)."""
+        need(oid == 2 or FIRST_USER <= oid < ID_LIMIT, f"identifiant {oid} réservé")
+        need(0 < oid < self.next_object, f"objet {oid} au-delà du prochain identifiant")
+        p, level, base = self.table, self.table[4], 0
+        need(oid < RADIX ** (level + 1), f"objet {oid} hors de la table")
         while True:
-            b = self.img.follow(ptr, 2, level)
-            if b is None:
-                raise ValueError(f"objet {oid} absent")
-            digit = (oid >> (7 * level)) & 127
-            ptr = b[32 * digit:32 * digit + 32]
+            entries = self.radix(p, K_TABLE, level, base)
+            unit = RADIX ** level
+            digit = (oid // unit) % RADIX
+            p = entries[digit]
+            need(p is not None, f"objet {oid} absent")
+            base += digit * unit
             if level == 0:
                 break
             level -= 1
-        n = self.img.follow(ptr, 3, 0)
-        if n is None:
-            raise ValueError(f"objet {oid} absent")
-        (owner,) = struct.unpack_from("<Q", n, 8)
-        if owner != oid:
-            raise ValueError(f"nœud de {owner} à la place de {oid}")
-        return n
+        b, birth, count = self.img.follow(p, K_NODE, 0, oid)
+        return self.decode_node(oid, b, birth, count)
+
+    def decode_node(self, oid, b, gen, count):
+        kind, storage = b[32], b[33]
+        need(kind in (O_FILE, O_DIR, O_DOMAINS), "genre d'objet")
+        need(u16(b, 34) == 0, "drapeaux")
+        domain, size = u32(b, 36), u64(b, 40)
+        created, modified, parent, blocks = u64(b, 48), u64(b, 56), u64(b, 64), u64(b, 72)
+        zeros(b, 80, 96, "réservé (nonce)")
+        zeros(b, 3168, BS, "réservé")
+        pay = b[96:3168]
+        if storage == 0:
+            need(count == 0 and size <= MAX_INLINE, "en ligne : taille")
+            zeros(pay, size, len(pay), "en ligne : reste non nul")
+            content = ("inline", bytes(pay[:size]))
+        elif storage == 1:
+            need(count <= MAX_NODE_EXTENTS, "liste : nombre")
+            exts = [extent(pay[32 * i:32 * i + 32]) for i in range(count)]
+            zeros(pay, 32 * count, len(pay), "liste : reste non nul")
+            content = ("list", exts)
+        elif storage in (2, 3):
+            need(count == 0, "arbre : nombre")
+            root = pointer(pay[:32])
+            zeros(pay, 32, len(pay), "arbre : reste non nul")
+            need(storage == 3 or root is not None, "arbre d'étendues sans racine")
+            content = ("tree" if storage == 2 else "dir", root)
+        else:
+            raise Refused("rangement inconnu")
+        # Identité et place (5.9, 5.11).
+        if oid == 2:
+            need(kind == O_DIR and domain == 0 and parent == 0, "racine")
+        else:
+            need(kind != O_DOMAINS, "genre table hors de l'objet 1")
+            need(parent != oid and (parent == 2 or FIRST_USER <= parent < ID_LIMIT), "parent")
+        need(modified >= created, "heures")
+        need(blocks != 0, "blocs comptés nuls")
+        is_dir = kind == O_DIR
+        need(is_dir == (content[0] == "dir"), "rangement et genre")
+        nblocks = (size + BS - 1) // BS
+        if not is_dir:
+            need(nblocks <= MAX_FILE_BLOCKS, "fichier trop grand")
+        if content[0] == "list":
+            need(all(e[3] <= gen for e in content[1]), "étendue plus jeune que son nœud")
+        elif content[0] != "inline" and content[1] is not None:
+            need(content[1][1] <= gen, "racine plus jeune que son nœud")
+        if content[0] == "list":
+            need(size > MAX_INLINE, "liste : taille")
+            end = 0
+            for e in content[1]:
+                need(e[0] >= end, "étendues qui se chevauchent")
+                end = e[0] + e[1]
+                need(end <= nblocks, "étendue au-delà de la taille")
+        elif content[0] == "tree":
+            need(size > MAX_INLINE, "arbre : taille")
+            need(content[1][3] == K_EXT and content[1][4] < 8, "racine d'arbre d'étendues")
+        elif content[0] == "dir":
+            need(size <= MAX_DIR_ENTRIES and (content[1] is None) == (size == 0),
+                 "dossier : taille")
+            if content[1] is not None:
+                need(content[1][3] == K_DIR and content[1][4] < 8, "racine d'arbre de dossier")
+        return {"kind": kind, "size": size, "parent": parent, "content": content,
+                "nblocks": nblocks}
+
+    # -- Arbres B+ (5.10) ---------------------------------------------------
+
+    def tree_node(self, p, kind, level, oid):
+        need(level < 8, "arbre trop profond")
+        b, birth, count = self.img.follow(p, kind, level, oid)
+        need(count >= 1, "nœud vide")
+        return b, birth, count
+
+    @staticmethod
+    def check_keys(keys, lower, upper, exact):
+        for a, c in zip(keys, keys[1:]):
+            need(a < c, "clés désordonnées")
+        need(keys[0] >= lower and (not exact or keys[0] == lower), "clé hors bornes")
+        need(upper is None or keys[-1] < upper, "clé hors bornes")
+
+    def extents(self, p, level, oid, bounds, limit, out):
+        lower, upper, exact = bounds
+        b, birth, count = self.tree_node(p, K_EXT, level, oid)
+        if level == 0:
+            need(count <= LEAF_EXTENTS, "feuille d'étendues pleine")
+            exts = [extent(b[32 + 32 * i:64 + 32 * i]) for i in range(count)]
+            zeros(b, 32 + 32 * count, BS, "feuille : reste non nul")
+            need(all(e[3] <= birth for e in exts), "étendue plus jeune que sa feuille")
+            end = 0
+            for e in exts:
+                need(e[0] >= end, "étendues qui se chevauchent")
+                end = e[0] + e[1]
+            self.check_keys([e[0] for e in exts], lower, upper, exact)
+            hi = min(upper if upper is not None else 1 << 64, limit)
+            for e in exts:
+                need(e[0] + e[1] <= hi, "étendue au-delà de la taille")
+                self.img.extent_in_volume(e)
+            out.extend(exts)
+            return
+        need(2 <= count <= INNER_EXTENTS, "nœud interne d'étendues : nombre")
+        items = []
+        for i in range(count):
+            at = 32 + 40 * i
+            zeros(b, at + 4, at + 8, "réservé")
+            child = pointer(b[at + 8:at + 40])
+            need(child is not None, "enfant nul")
+            need(child[3] == K_EXT and child[4] == level - 1 and child[1] <= birth, "enfant")
+            items.append((u32(b, at), child))
+        zeros(b, 32 + 40 * count, BS, "interne : reste non nul")
+        keys = [k for k, _ in items]
+        self.check_keys(keys, lower, upper, exact)
+        for i, (k, child) in enumerate(items):
+            up = keys[i + 1] if i + 1 < len(keys) else upper
+            self.extents(child, level - 1, oid, (k, up, True), limit, out)
+
+    def entries(self, p, level, oid, bounds, out):
+        lower, upper, exact = bounds
+        b, birth, count = self.tree_node(p, K_DIR, level, oid)
+        at = 32
+        items = []
+        for _ in range(count):
+            if level == 0:
+                need(at + 11 <= BS, "entrée hors du bloc")
+                child, kind, ln = u64(b, at), b[at + 8], u16(b, at + 9)
+                need(at + 11 + ln <= BS, "entrée hors du bloc")
+                name = bytes(b[at + 11:at + 11 + ln])
+                need(FIRST_USER <= child < ID_LIMIT, "entrée : objet")
+                need(kind in (O_FILE, O_DIR), "entrée : genre")
+                items.append((name, child, kind))
+                at += 11 + ln
+            else:
+                need(at + 2 <= BS, "entrée hors du bloc")
+                ln = u16(b, at)
+                need(at + 34 + ln <= BS, "entrée hors du bloc")
+                name = bytes(b[at + 2:at + 2 + ln])
+                sub = pointer(b[at + 2 + ln:at + 34 + ln])
+                need(sub is not None, "enfant nul")
+                need(sub[3] == K_DIR and sub[4] == level - 1 and sub[1] <= birth, "enfant")
+                items.append((name, sub, None))
+                at += 34 + ln
+        zeros(b, at, BS, "nœud de dossier : reste non nul")
+        need(level == 0 or count >= 2, "nœud interne de dossier : nombre")
+        need(all(valid_name(n) for n, _, _ in items), "nom invalide")
+        keys = [n for n, _, _ in items]
+        self.check_keys(keys, lower, upper, exact)
+        if level == 0:
+            out.extend(items)
+            return
+        for i, (k, sub, _) in enumerate(items):
+            up = keys[i + 1] if i + 1 < len(keys) else upper
+            self.entries(sub, level - 1, oid, (k, up, True), out)
+
+    # -- Contenus ----------------------------------------------------------
 
     def extent_bytes(self, e):
-        _logical, length, _flags, phys, _birth, s = struct.unpack_from("<IHHQQQ", e, 0)
+        logical, length, phys, _birth, s = e
+        self.img.extent_in_volume(e)
         data = b"".join(self.img.block(phys + i) for i in range(length))
-        if crc32c(data) & 0xFFFFFFFF != s:
-            raise ValueError(f"somme fausse de l'étendue au bloc {phys}")
-        return _logical, data
+        need(crc32c(data) == s, f"somme fausse de l'étendue au bloc {phys}")
+        return logical, data
 
-    def extents(self, ptr, level):
-        b = self.img.follow(ptr, 4, level)
-        (count,) = struct.unpack_from("<I", b, 4)
-        if level == 0:
-            for i in range(count):
-                yield b[32 + 32 * i:64 + 32 * i]
+    def content(self, oid, n):
+        if n["size"] > self.img.n * BS:
+            raise WorkLimit(f"objet {oid} : {n['size']} octets")
+        kind, c = n["content"]
+        if kind == "inline":
+            return c
+        if kind == "list":
+            exts = c
         else:
-            for i in range(count):
-                at = 32 + 40 * i
-                yield from self.extents(b[at + 8:at + 40], level - 1)
-
-    def content(self, n):
-        storage = n[33]
-        (size,) = struct.unpack_from("<Q", n, 40)
-        if storage == 0:
-            return bytes(n[96:96 + size])
-        if storage == 1:
-            (count,) = struct.unpack_from("<I", n, 4)
-            exts = [n[96 + 32 * i:128 + 32 * i] for i in range(count)]
-        elif storage == 2:
-            exts = list(self.extents(n[96:128], n[96 + 25]))
-        else:
-            raise ValueError("rangement inattendu pour un fichier")
-        out = bytearray(size)
+            exts = []
+            self.extents(c, c[4], oid, (0, None, False), n["nblocks"], exts)
+        out = bytearray(n["size"])
         for e in exts:
             logical, data = self.extent_bytes(e)
             start = logical * BS
-            end = min(start + len(data), size)
+            end = min(start + len(data), n["size"])
             out[start:end] = data[:end - start]
         return bytes(out)
-
-    def entries(self, ptr, level):
-        b = self.img.follow(ptr, 5, level)
-        (count,) = struct.unpack_from("<I", b, 4)
-        at = 32
-        for _ in range(count):
-            if level == 0:
-                oid, kind, ln = struct.unpack_from("<QBB", b, at)
-                yield b[at + 10:at + 10 + ln], oid, kind
-                at += 10 + ln
-            else:
-                ln = b[at]
-                child = b[at + 1 + ln:at + 33 + ln]
-                yield from self.entries(child, level - 1)
-                at += 33 + ln
 
     def listing(self):
         lines = []
 
-        def walk(prefix, oid):
-            n = self.node(oid)
-            if n[32] != 2 or n[33] != 3:
-                raise ValueError(f"objet {oid} n'est pas un dossier")
-            root = n[96:128]
-            if struct.unpack_from("<Q", root, 0)[0] == 0:
+        def walk(prefix, oid, n):
+            root = n["content"][1]
+            if root is None:
                 return
-            for name, child, kind in self.entries(root, root[25]):
-                path = prefix + name.decode("utf-8", "replace")
+            items = []
+            self.entries(root, root[4], oid, (b"", None, False), items)
+            need(len(items) == n["size"], "dossier : nombre d'entrées")
+            for name, child, kind in items:
+                path = prefix + name.decode("utf-8")
                 cn = self.node(child)
-                (size,) = struct.unpack_from("<Q", cn, 40)
-                if kind == 2:
-                    lines.append(f"{path}/\td\t{size}\t-")
-                    walk(path + "/", child)
+                need(cn["kind"] == kind, f"genre de {child} contredit par son entrée")
+                # Le parent de l'objet est le dossier qui le désigne (5.15) :
+                # aucun cycle, aucun objet atteint deux fois.
+                need(cn["parent"] == oid, f"parent de {child}")
+                if kind == O_DIR:
+                    lines.append(f"{path}/\td\t{cn['size']}\t-")
+                    walk(path + "/", child, cn)
                 else:
-                    lines.append(f"{path}\tf\t{size}\t{crc32c(self.content(cn)):08x}")
+                    crc = crc32c(self.content(child, cn))
+                    lines.append(f"{path}\tf\t{cn['size']}\t{crc:08x}")
 
-        walk("", 2)
+        walk("", 2, self.node(2))
         return "".join(line + "\n" for line in lines)
 
 
+def read(raw):
+    """(code, liste ou motif) : 0 liste, 1 refusé, 3 non pris en charge,
+    4 lecture plafonnée."""
+    try:
+        return 0, Volume(raw).listing()
+    except Unsupported as e:
+        return 3, str(e)
+    except WorkLimit as e:
+        return 4, str(e)
+    except (Refused, struct.error, IndexError, KeyError, RecursionError) as e:
+        return 1, f"{type(e).__name__} : {e}"
+
+
+def corpus(path):
+    """Compare ce lecteur aux verdicts d'Ardoise sur un corpus
+    (`ardoise-corpus`). Règles : une liste rendue ici égale celle
+    d'Ardoise (ce lecteur n'est jamais plus indulgent) ; un volume sain
+    selon `check` est lu ici à l'identique ; un format non pris en charge
+    l'est des deux côtés."""
+    import os
+    names = sorted(n[:-4] for n in os.listdir(path) if n.endswith(".img"))
+    faults = 0
+    tally = {}
+    for name in names:
+        with open(os.path.join(path, name + ".img"), "rb") as f:
+            raw = f.read()
+        with open(os.path.join(path, name + ".txt"), encoding="utf-8") as f:
+            verdict, sound, rust = f.read().split("\n", 2)
+        code, out = read(raw)
+        tally[(verdict, code)] = tally.get((verdict, code), 0) + 1
+        bad = None
+        if verdict == "budget" or code == 4:
+            continue
+        if code == 0 and (verdict != "liste" or out != rust):
+            bad = "liste rendue ici, pas par Ardoise (ou différente)"
+        elif sound == "sain" and (code != 0 or out != rust):
+            bad = f"volume sain refusé ici : {out}"
+        elif (verdict == "format") != (code == 3):
+            bad = f"désaccord sur le format : {out}"
+        if bad:
+            faults += 1
+            print(f"{name} : {bad} (Ardoise : {verdict}, {sound})", file=sys.stderr)
+    summary = ", ".join(f"{v}/{c}: {n}" for (v, c), n in sorted(tally.items()))
+    print(f"corpus : {len(names)} images, {faults} désaccords ({summary})")
+    return 1 if faults else 0
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--corpus":
+        return corpus(sys.argv[2])
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
     with open(sys.argv[1], "rb") as f:
         raw = f.read()
-    sys.stdout.write(Volume(raw).listing())
-    return 0
+    code, out = read(raw)
+    if code == 0:
+        sys.stdout.write(out)
+    else:
+        print(f"refusé : {out}", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

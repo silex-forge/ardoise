@@ -5,7 +5,7 @@
 //! doit en tirer la même liste.
 
 use ardoise_core::{
-    BlockDevice, Budget, BuildOptions, Dir, Entry, Filesystem, MAX_LIST, MemDevice, build,
+    BlockDevice, Budget, BuildOptions, Dir, Entry, Error, Filesystem, MAX_LIST, MemDevice, build,
 };
 use ardoise_format::OBJ_ROOT;
 use ardoise_format::crc32c::crc32c;
@@ -75,41 +75,67 @@ pub fn reference_image() -> MemDevice {
     dev
 }
 
-/// Liste d'un volume : une ligne `chemin<TAB>genre<TAB>taille<TAB>crc32c`
-/// par objet, en préordre, entrées dans l'ordre des octets ; `crc32c` du
-/// contenu pour un fichier, `-` pour un dossier.
+/// Liste d'un volume sain (chemin, genre, taille, CRC32C du contenu).
+///
+/// # Panics
+/// Si le volume ne se lit pas : réservée aux images saines.
 #[must_use]
 pub fn listing<D: BlockDevice>(fs: &Filesystem<D>) -> String {
-    let mut out = String::new();
-    let mut b = Budget::new(1 << 30);
-    walk(fs, "", OBJ_ROOT, &mut b, &mut out);
-    out
+    try_listing(fs).expect("liste")
 }
+
+/// Liste d'un volume, ou la première erreur de lecture : tout ce que la
+/// lecture ordinaire vérifie, sur chaque dossier et chaque fichier atteint
+/// depuis la racine. Profondeur bornée (une image peut désigner un
+/// ancêtre) ; budget de 2²⁴ blocs.
+pub fn try_listing<D: BlockDevice>(fs: &Filesystem<D>) -> Result<String, Error> {
+    let mut out = String::new();
+    let mut b = Budget::new(1 << 24);
+    walk(fs, "", OBJ_ROOT, 0, &mut b, &mut out)?;
+    Ok(out)
+}
+
+/// Profondeur au-delà de laquelle la liste renonce (`WorkLimit`).
+const MAX_DEPTH: usize = 256;
 
 fn walk<D: BlockDevice>(
     fs: &Filesystem<D>,
     prefix: &str,
     dir: u64,
+    depth: usize,
     b: &mut Budget,
     out: &mut String,
-) {
+) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let entries = fs.list(dir, after.as_deref(), MAX_LIST, b).expect("liste");
-        let Some(last) = entries.last() else { return };
+        let entries = fs.list(dir, after.as_deref(), MAX_LIST, b)?;
+        let Some(last) = entries.last() else {
+            return Ok(());
+        };
         after = Some(last.name.clone());
         for e in &entries {
             let path = format!("{prefix}{}", String::from_utf8_lossy(&e.name));
-            let st = fs.stat(e.object, b).expect("stat");
+            let st = fs.stat(e.object, b)?;
             if st.kind == ardoise_format::ObjectKind::Directory {
                 out.push_str(&format!("{path}/\td\t{}\t-\n", st.size));
-                walk(fs, &format!("{path}/"), e.object, b, out);
+                walk(fs, &format!("{path}/"), e.object, depth + 1, b, out)?;
             } else {
-                let mut buf = vec![0u8; usize::try_from(st.size).expect("taille")];
+                let size = usize::try_from(st.size).map_err(|_| Error::WorkLimit)?;
+                // Un fichier annoncé plus grand que le volume ne se lit pas
+                // en mémoire : le volume ne peut pas le contenir.
+                if st.size > fs.superblock().total_blocks * 4096 {
+                    return Err(Error::WorkLimit);
+                }
+                let mut buf = vec![0u8; size];
                 let mut done = 0;
                 while let Some(rest) = buf.get_mut(done..).filter(|r| !r.is_empty()) {
-                    let n = fs.read_at(e.object, done as u64, rest, b).expect("lecture");
-                    assert!(n > 0, "lecture courte");
+                    let n = fs.read_at(e.object, done as u64, rest, b)?;
+                    if n == 0 {
+                        return Err(Error::WorkLimit);
+                    }
                     done += n;
                 }
                 out.push_str(&format!("{path}\tf\t{}\t{:08x}\n", st.size, crc32c(&buf)));

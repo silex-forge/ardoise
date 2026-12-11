@@ -12,8 +12,13 @@ use ardoise_format::{
     MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS,
     MIN_VOLUME_BLOCKS, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind,
     ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for,
-    dir_inner_entry_size, dir_leaf_entry_size, encode_radix, radix_height_for, validate_name,
+    dir_inner_entry_size, dir_leaf_entry_size, encode_radix, radix_capacity, radix_height_for,
+    seal_bitmap, validate_name,
 };
+
+/// Entrées d'un bloc de radix, pour les tableaux de la construction.
+#[allow(clippy::cast_possible_truncation)] // 127 tient dans tout `usize`.
+const RADIX_ENTRIES: usize = RADIX_FANOUT as usize;
 
 use crate::BlockDeviceMut;
 
@@ -314,9 +319,9 @@ pub fn build<D: BlockDeviceMut>(
     let system = Domain {
         limit: u64::MAX,
         usage: usage.saturating_add(1),
-        identity: 0,
+        user: 0,
+        application: 0,
         kind: DomainKind::System,
-        key: 0,
     };
     let domains = Pending {
         id: OBJ_DOMAINS,
@@ -329,6 +334,8 @@ pub fn build<D: BlockDeviceMut>(
     let (space_map, used_blocks) = space_map(&mut w, total)?;
     let sb = Superblock {
         mirror: false,
+        ro_compat: 0,
+        compat: 0,
         total_blocks: total,
         generation: BUILD_GENERATION,
         uuid: opts.uuid,
@@ -369,7 +376,7 @@ fn file_content<D: BlockDeviceMut>(
     // Arbre d'étendues, de bas en haut : feuilles de 127, internes de 101.
     let mut level = 0u8;
     let mut nodes: Vec<(u32, Pointer)> = Vec::new();
-    for chunk in extents.chunks(EXTENT_LEAF_MAX) {
+    for chunk in balanced(&extents, EXTENT_LEAF_MAX) {
         let key = chunk.first().map_or(0, |e| e.logical);
         let b = ExtentNode::Leaf(chunk.to_vec()).encode(id, BUILD_GENERATION, 0)?;
         nodes.push((key, w.meta(&b, BlockKind::ExtentTree, 0)?));
@@ -378,7 +385,8 @@ fn file_content<D: BlockDeviceMut>(
     while nodes.len() > 1 {
         level = level.saturating_add(1);
         let mut up = Vec::new();
-        for chunk in nodes.chunks(EXTENT_INNER_MAX) {
+        // Groupes égalisés : un nœud interne a au moins deux enfants (5.10).
+        for chunk in balanced(&nodes, EXTENT_INNER_MAX) {
             let key = chunk.first().map_or(0, |(k, _)| *k);
             let b = ExtentNode::Inner(chunk.to_vec()).encode(id, BUILD_GENERATION, level)?;
             up.push((key, w.meta(&b, BlockKind::ExtentTree, level)?));
@@ -415,7 +423,7 @@ fn dir_tree<D: BlockDeviceMut>(
     while nodes.len() > 1 {
         level = level.saturating_add(1);
         let mut up = Vec::new();
-        for group in pack(nodes, |(k, _)| dir_inner_entry_size(k.len())) {
+        for group in at_least_two(pack(nodes, |(k, _)| dir_inner_entry_size(k.len()))) {
             let key = group.first().map(|(k, _)| k.clone()).unwrap_or_default();
             let b = DirNode::Inner(group).encode(id, BUILD_GENERATION, level)?;
             up.push((key, w.meta(&b, BlockKind::DirTree, level)?));
@@ -424,6 +432,37 @@ fn dir_tree<D: BlockDeviceMut>(
         nodes = up;
     }
     Ok(nodes.first().map(|(_, p)| *p))
+}
+
+/// `items` en `ceil(n / max)` groupes successifs de tailles égales à un
+/// près : chacun en a au moins deux dès que `n > max ≥ 2`.
+fn balanced<T>(items: &[T], max: usize) -> impl Iterator<Item = &[T]> {
+    let groups = items.len().div_ceil(max.max(1)).max(1);
+    // `groups` ≥ 1 : division et reste ne peuvent pas échouer.
+    let per = items.len().checked_div(groups).unwrap_or(0);
+    let extra = items.len().checked_rem(groups).unwrap_or(0);
+    let mut rest = items;
+    (0..groups).map(move |g| {
+        let n = per.saturating_add(usize::from(g < extra)).min(rest.len());
+        let (head, tail) = rest.split_at(n);
+        rest = tail;
+        head
+    })
+}
+
+/// Un dernier groupe d'un seul élément reçoit le dernier élément du groupe
+/// précédent : un nœud interne a au moins deux enfants (5.10). Les deux
+/// tiennent dans un nœud (deux entrées internes font au plus 578 octets) et
+/// le groupe précédent, qui a débordé, en garde au moins treize.
+fn at_least_two<T>(mut groups: Vec<Vec<T>>) -> Vec<Vec<T>> {
+    let n = groups.len();
+    if n >= 2 && groups.last().is_some_and(|g| g.len() == 1) {
+        let moved = groups.get_mut(n.saturating_sub(2)).and_then(Vec::pop);
+        if let (Some(m), Some(last)) = (moved, groups.last_mut()) {
+            last.insert(0, m);
+        }
+    }
+    groups
 }
 
 /// Groupes successifs dont la taille cumulée tient dans un nœud.
@@ -462,7 +501,7 @@ fn radix<D: BlockDeviceMut>(
         for (index, p) in &level_entries {
             let g = groups
                 .entry(index / RADIX_FANOUT)
-                .or_insert_with(|| alloc::vec![None; 128]);
+                .or_insert_with(|| alloc::vec![None; RADIX_ENTRIES]);
             if let Some(slot) = usize::try_from(index % RADIX_FANOUT)
                 .ok()
                 .and_then(|s| g.get_mut(s))
@@ -470,12 +509,12 @@ fn radix<D: BlockDeviceMut>(
                 *slot = Some(*p);
             }
         }
-        if groups.is_empty() {
-            groups.insert(0, alloc::vec![None; 128]);
-        }
         let mut next = Vec::new();
         for (g, entries) in groups {
-            let ptr = w.meta(&encode_radix(&entries)?, kind, level)?;
+            // Position : premier indice couvert, g × 127^(niveau + 1).
+            let position = g.saturating_mul(radix_capacity(level.saturating_add(1)));
+            let b = encode_radix(&entries, kind, level, position, BUILD_GENERATION)?;
+            let ptr = w.meta(&b, kind, level)?;
             next.push((g, ptr));
         }
         root = next.first().map(|(_, p)| *p);
@@ -516,13 +555,14 @@ fn space_map<D: BlockDeviceMut>(
         let rel = |blk: u64| blk.saturating_sub(base);
         bitmap_set_range(&mut b, 0, rel(end));
         // Les deux miroirs peuvent tomber dans deux feuilles différentes
-        // (N − 1 multiple de 32 768) : chaque feuille pose ceux qu'elle
+        // (N − 1 multiple de 32 512) : chaque feuille pose ceux qu'elle
         // couvre (`bitmap_set` ignore un bit hors de la feuille).
         for blk in [total.saturating_sub(2), total.saturating_sub(1)] {
             if let Some(i) = blk.checked_sub(base) {
                 bitmap_set(&mut b, i, true);
             }
         }
+        seal_bitmap(&mut b, leaf, BUILD_GENERATION)?;
         leaves.push((leaf, w.meta(&b, BlockKind::Bitmap, 0)?));
     }
     let root = radix(w, &leaves, leaves_count, BlockKind::SpaceMap)?;

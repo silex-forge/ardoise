@@ -14,11 +14,12 @@ dans le même commit.
 | Jalon | Version | Où | Plan | Dépend de |
 |---|---|---|---|---|
 | A.1 | 0.2.0 | hôte | [Format et lecture](a1-format-lecture.md) | rien |
-| A.2 | 0.3.0 | hôte | [Écriture, coupures, quotas](a2-ecriture.md) | A.1 |
-| A.3 | 0.4.0 | hôte | [Cache, parallélisme, protocole](a3-cache-protocole.md) | A.2 ; explorateur d'entrelacements de Basalte (s'il existe en crate) |
-| A.4 | 0.5.0 | Silex | [Service `fs` en lecture](a4-service-lecture.md) | A.3 ; Silex 3.1 (`silex-rt`), 3.2 (`blocksvc`) ; Basalte : K1, N12 |
-| A.5 | 0.6.0 | Silex | [Service `fs` en écriture](a5-service-ecriture.md) | A.4 ; Silex 3.2 (`flush`, `NotDurable`), 3.6 (`permd`) |
-| A.6 | 0.7.0 | hôte puis Silex | [Instantanés](a6-instantanes.md) | A.5 ; après l'étape 3 de Silex |
+| relecture n° 1 | 0.2.1 à 0.3.x | hôte | constats de la relecture adversariale, format v2 (conception, section 5) | A.1 |
+| A.2 | 0.4.0 | hôte | [Écriture, coupures, quotas](a2-ecriture.md) | A.1 |
+| A.3 | 0.5.0 | hôte | [Cache, parallélisme, protocole](a3-cache-protocole.md) | A.2 ; explorateur d'entrelacements de Basalte (s'il existe en crate) |
+| A.4 | 0.6.0 | Silex | [Service `fs` en lecture](a4-service-lecture.md) | A.3 ; Silex 3.1 (`silex-rt`), 3.2 (`blocksvc`) ; Basalte : K1, N12 |
+| A.5 | 0.7.0 | Silex | [Service `fs` en écriture](a5-service-ecriture.md) | A.4 ; Silex 3.2 (`flush`, `NotDurable`), 3.6 (`permd`) |
+| A.6 | 0.8.0 | hôte puis Silex | [Instantanés](a6-instantanes.md) | A.5 ; après l'étape 3 de Silex |
 
 A.1 à A.3 se font **entièrement sur l'hôte** et ne dépendent d'aucun autre
 projet. Silex épingle la révision d'Ardoise qu'il assemble (fichier

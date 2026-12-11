@@ -59,6 +59,22 @@ if [[ "$MODE" != "--miri-only" ]]; then
         cargo build --quiet -p "$lib" --target x86_64-unknown-none
     done
 
+    # Aucun code C (décision du 2026-12-11) : ni crate `*-sys`, ni liaison
+    # FFI, ni outil de construction de C (`cc`, `cmake`, `bindgen`,
+    # `pkg-config`), dépendances de développement et de construction
+    # comprises, pour l'hôte et pour la cible sans `std`.
+    step "aucun code C dans l'arbre de dépendances"
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    for target in "$host" x86_64-unknown-none; do
+        bad="$(cargo tree --locked --workspace --all-features -e all --target "$target" \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u |
+            grep -E -- '-sys$|^(cc|cmake|bindgen|pkg-config|libc|vcpkg|openssl|autocfg-c)$' || true)"
+        if [[ -n "$bad" ]]; then
+            echo "code C ou FFI dans l'arbre pour $target : $bad" >&2
+            exit 1
+        fi
+    done
+
     # Lecture indépendante : un lecteur Python écrit d'après la seule
     # spécification doit tirer de l'image de référence la liste versée.
     step "lecteur indépendant (outils/lire.py)"
@@ -67,6 +83,13 @@ if [[ "$MODE" != "--miri-only" ]]; then
         echo "outils/lire.py ne lit pas l'image de référence comme Ardoise" >&2
         exit 1
     }
+    # …et un corpus d'images mutées (champs et greffes, sommes recalculées) :
+    # jamais plus indulgent qu'Ardoise, identique sur tout volume sain.
+    step "lecteur indépendant : corpus d'images mutées"
+    rm -rf target/corpus
+    cargo run --release --quiet -p ardoise-fuzz --bin ardoise-corpus -- \
+        target/corpus "${CORPUS_IMAGES:-300}"
+    python3 -I outils/lire.py --corpus target/corpus
 
     # Fuzzing maison, déterministe : chaque cible tourne FUZZ_SECONDS
     # secondes, FUZZ_JOBS à la fois ; un échec affiche la graine du cas et

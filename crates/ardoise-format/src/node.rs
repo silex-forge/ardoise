@@ -4,10 +4,10 @@ use alloc::vec::Vec;
 
 use crate::codec::{Reader, Writer};
 use crate::{
-    BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, EXTENT_SIZE, Extent, FIRST_USER_OBJECT,
-    FormatError, MAX_DIR_ENTRIES, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_TREE_DEPTH,
-    NODE_PAYLOAD_LEN, NodeHeader, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, POINTER_SIZE,
-    Pointer,
+    BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DOMAIN_SIZE, EXTENT_SIZE, Extent,
+    FIRST_USER_OBJECT, FormatError, MAX_DIR_ENTRIES, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS,
+    MAX_TREE_DEPTH, NODE_PAYLOAD_LEN, NodeHeader, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT,
+    ObjectKind, POINTER_SIZE, Pointer,
 };
 
 /// Contenu d'un nœud, selon son rangement.
@@ -124,10 +124,21 @@ impl ObjectNode {
                 return Err(FormatError::BadSize);
             }
             if self.kind == ObjectKind::DomainTable
-                && (self.size == 0 || !self.size.is_multiple_of(32))
+                && (self.size == 0 || !self.size.is_multiple_of(DOMAIN_SIZE as u64))
             {
                 return Err(FormatError::BadSize);
             }
+        }
+        // Copie sur écriture : rien de ce que le nœud désigne n'est plus
+        // jeune que lui.
+        let young = match &self.content {
+            NodeContent::Extents(list) => list.iter().any(|e| e.birth > self.generation),
+            NodeContent::ExtentTree(root) => root.birth > self.generation,
+            NodeContent::Directory(root) => root.is_some_and(|r| r.birth > self.generation),
+            NodeContent::Inline(_) => false,
+        };
+        if young {
+            return Err(FormatError::BadBirth);
         }
         let inline_size = self.size <= MAX_INLINE as u64;
         match &self.content {

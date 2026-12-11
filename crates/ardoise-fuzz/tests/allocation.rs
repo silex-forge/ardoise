@@ -109,7 +109,7 @@ fn object_node_counts_and_sizes_do_not_drive_allocation() {
 fn tree_node_counts_and_name_lengths_do_not_drive_allocation() {
     for level in [0u8, 1, 7, 8, 255] {
         for count in [1u32, 127, 128, 369, 370, u32::MAX] {
-            // Dossier : noms de 255 octets annoncés partout.
+            // Dossier : longueurs de 65 535 octets annoncées partout.
             let mut b = header(BlockKind::DirTree, level, count);
             for x in b[32..].iter_mut() {
                 *x = 0xFF;
@@ -122,12 +122,12 @@ fn tree_node_counts_and_name_lengths_do_not_drive_allocation() {
             // Nom de longueur 1 répété : le plus d'entrées possible.
             let mut b = header(BlockKind::DirTree, level, count);
             let mut at = 32;
-            while at + 11 <= BLOCK_SIZE {
+            while at + 12 <= BLOCK_SIZE {
                 b[at..at + 8].copy_from_slice(&16u64.to_le_bytes());
                 b[at + 8] = 1;
                 b[at + 9] = 1;
-                b[at + 10] = b'a';
-                at += 11;
+                b[at + 11] = b'a';
+                at += 12;
             }
             let p = peak(|| DirNode::decode(&b));
             assert!(

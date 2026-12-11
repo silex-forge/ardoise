@@ -1,9 +1,11 @@
-//! En-tête de 32 octets des nœuds (genres 3, 4, 5 ; conception 5.6).
+//! En-tête de 32 octets des blocs de métadonnées (genres 2 à 7 ;
+//! conception 5.6).
 
 use crate::codec::{Reader, Writer};
 use crate::{Block, BlockKind, FormatError, Pointer};
 
-/// En-tête d'un nœud d'objet ou d'arbre B+.
+/// En-tête d'un bloc de métadonnées : radix, bloc de bits, nœud d'objet ou
+/// d'arbre B+.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeHeader {
     /// Genre du bloc.
@@ -12,22 +14,18 @@ pub struct NodeHeader {
     pub level: u8,
     /// Nombre d'entrées (sens propre au genre).
     pub count: u32,
-    /// Objet propriétaire.
+    /// Objet propriétaire (nœuds) ou position dans l'arbre (radix : premier
+    /// indice couvert ; bloc de bits : numéro de feuille).
     pub object: u64,
     /// Génération d'écriture, égale à la naissance du pointeur.
     pub generation: u64,
 }
 
 impl NodeHeader {
-    /// Lit l'en-tête d'un bloc (genre 3, 4 ou 5 seulement).
+    /// Lit l'en-tête d'un bloc (genres 2 à 7 seulement).
     pub fn read(block: &Block) -> Result<Self, FormatError> {
         let mut r = Reader::new(block);
-        let kind = match r.u8()? {
-            3 => BlockKind::ObjectNode,
-            4 => BlockKind::ExtentTree,
-            5 => BlockKind::DirTree,
-            _ => return Err(FormatError::BadKind),
-        };
+        let kind = BlockKind::from_pointer_byte(r.u8()?)?;
         let level = r.u8()?;
         r.zeros(2)?;
         let count = r.u32()?;
@@ -56,7 +54,8 @@ impl NodeHeader {
     }
 
     /// Accord de l'en-tête avec le pointeur qui désigne le bloc et l'objet
-    /// attendu : genre, niveau, génération d'écriture = naissance, objet.
+    /// (ou la position) attendu : genre, niveau, génération d'écriture =
+    /// naissance, objet.
     pub fn check(&self, ptr: &Pointer, object: u64) -> Result<(), FormatError> {
         if self.kind != ptr.kind
             || self.level != ptr.level

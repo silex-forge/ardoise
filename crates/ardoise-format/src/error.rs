@@ -1,6 +1,6 @@
 //! Erreurs de décodage et de validation du format.
 
-/// Une règle du format v1 n'est pas respectée.
+/// Une règle du format v2 n'est pas respectée.
 ///
 /// Chaque variante désigne une règle de la conception (section 5) ; aucune
 /// ne porte de donnée lue sur le disque, pour rester `Copy` et comparable.
@@ -12,13 +12,13 @@ pub enum FormatError {
     NonZeroReserved,
     /// Signature du superbloc inconnue.
     BadMagic,
-    /// Version du format inconnue.
+    /// Version du format autre que 2 (le montage refuse alors le volume).
     BadVersion,
     /// Algorithme de somme inconnu.
     BadChecksumAlgorithm,
     /// Taille de bloc différente de 4 096.
     BadBlockSize,
-    /// Fonction incompatible inconnue.
+    /// Fonction incompatible inconnue (le montage refuse alors le volume).
     UnknownFeatures,
     /// Nombre de copies des métadonnées différent de 1.
     BadMetadataCopies,
@@ -26,7 +26,7 @@ pub enum FormatError {
     BadSlot,
     /// Copie (primaire, miroir) incohérente avec la position.
     BadCopy,
-    /// Taille du volume hors bornes ou différente de la partition.
+    /// Taille du volume hors bornes ou plus grande que la partition.
     BadVolumeSize,
     /// Génération nulle.
     BadGeneration,
@@ -52,7 +52,8 @@ pub enum FormatError {
     BadKind,
     /// Niveau inattendu.
     BadLevel,
-    /// Génération de naissance nulle ou postérieure à la génération montée.
+    /// Génération de naissance nulle, postérieure à la génération montée ou
+    /// à la naissance du bloc qui contient le pointeur.
     BadBirth,
     /// En-tête de nœud en désaccord avec son pointeur ou son objet.
     HeaderMismatch,
@@ -80,7 +81,8 @@ pub enum FormatError {
     BadEntryCount,
     /// Clés non strictement croissantes.
     KeysOutOfOrder,
-    /// Clé hors de l'intervalle donné par le parent.
+    /// Clé hors de l'intervalle donné par le parent, ou première clé d'un
+    /// sous-arbre différente de la clé qui le désigne.
     KeyOutOfBounds,
     /// Nom invalide.
     BadName,
@@ -88,6 +90,8 @@ pub enum FormatError {
     BadObjectId,
     /// Genre de domaine inconnu.
     BadDomainKind,
+    /// Chiffrement de domaine inconnu (seul « aucun » existe en v2).
+    UnknownCipher,
     /// Usage d'un domaine au-delà de sa limite.
     DomainOverLimit,
     /// Domaine 0 autre que le système (genre, identité 0, sans limite), ou

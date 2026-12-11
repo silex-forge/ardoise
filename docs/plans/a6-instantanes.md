@@ -2,10 +2,10 @@
 
 **Objectif :** livrer les feuillets que le nom annonce : instantanés en
 lecture seule, libération selon la génération de naissance, listes de
-blocs morts par instantané, envoi incrémental. Le format v1 les prépare
+blocs morts par instantané, envoi incrémental. Le format v2 les prépare
 (objet 3, naissance dans chaque pointeur et étendue, conception Q-A4).
 
-**Version :** → **0.7.0**. **Dépendances :** A.5 ; après l'étape 3 de
+**Version :** → **0.8.0**. **Dépendances :** A.5 ; après l'étape 3 de
 Silex (aucun client avant).
 
 ## Points à trancher avant de commencer

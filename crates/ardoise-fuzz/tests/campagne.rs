@@ -82,6 +82,11 @@ fn image_mutations_cover_every_structure() {
         "dir_tree.inner.",
         "extent_tree.header.",
         "extent_tree.leaf.",
+        "graft.pointer",
+        "graft.extent",
+        "object_table.header.",
+        "space_map.header.",
+        "bitmap.header.",
     ] {
         assert!(
             fields.keys().any(|k| k.starts_with(family)),

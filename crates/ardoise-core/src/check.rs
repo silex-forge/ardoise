@@ -1,21 +1,42 @@
-//! Vérification complète d'un volume monté (`ardoise check`).
+//! Vérification complète d'un volume monté (`ardoise check`), en flux.
 //!
 //! Parcours itératif (piles explicites, jamais de récursion) de tout ce que
 //! le superbloc désigne : table des objets, nœuds, arbres, données (sommes
 //! relues), carte d'espace. Vérifie en plus ce qu'une lecture isolée ne peut
 //! pas voir : bloc atteint deux fois, objet orphelin ou en cycle, parents,
 //! comptes de blocs des objets et des domaines, nombre d'entrées des
-//! dossiers, carte d'espace exacte. Travail borné par un budget de blocs,
-//! mémoire bornée par un plafond d'objets.
+//! dossiers, carte d'espace exacte.
+//!
+//! **Travail et mémoire bornés par compteur, indépendamment de l'image** :
+//!
+//! - une carte de bits « atteint », un bit par bloc, tenue par fenêtres de
+//!   32 512 blocs (4 064 octets, celles des feuilles de la carte d'espace)
+//!   créées au premier bloc atteint qu'elles couvrent : au plus N / 8
+//!   octets, et au plus une fenêtre par bloc réellement lu ; chaque bloc est
+//!   marqué **avant** d'être lu, un bloc atteint deux fois est signalé
+//!   (`SharedBlock`) sans être relu ni parcouru ; aucun graphe partagé ne
+//!   peut donc multiplier le travail ;
+//! - une fiche de 24 octets par objet de la table et de 40 par dossier, plus
+//!   16 octets par domaine : chaque fiche correspond à un bloc réellement lu
+//!   (un nœud d'objet, un enregistrement de la table des domaines) ;
+//! - des piles et des tampons de taille constante (au plus 7 niveaux de
+//!   radix, 8 niveaux d'arbre B+, une étendue de 64 Kio).
+//!
+//! La mémoire est débitée d'un compteur avant chaque allocation
+//! ([`CheckLimits::max_memory`], [`Error::MemoryLimit`]) ; les blocs lus,
+//! d'un budget qui ne dépasse jamais 2 N + 4 096 (chaque bloc atteint est lu
+//! une fois, les nœuds de dossier et les blocs de radix de la carte deux
+//! fois, la table des domaines deux fois).
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use ardoise_format::{
-    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DOMAIN_SIZE, DirEntry, DirNode, Domain, Extent,
-    ExtentNode, FIRST_USER_OBJECT, FormatError, MAX_DOMAINS, NodeContent, OBJ_DOMAINS, OBJ_ROOT,
-    ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, bitmap_count, bitmap_get, bitmap_set,
-    blocks_for, check_extent_order, positions, radix_entry, validate_domains,
+    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DOMAIN_SIZE, DirNode, Domain, Extent, ExtentNode,
+    FIRST_USER_OBJECT, FormatError, MAX_DOMAINS, NodeContent, OBJ_DOMAINS, OBJ_ROOT, ObjectKind,
+    ObjectNode, Pointer, RADIX_FANOUT, blocks_for, check_bitmap, check_domain, check_radix,
+    positions, radix_capacity, radix_entry,
 };
 
 use crate::fs::{check_bounds, corrupt};
@@ -24,10 +45,12 @@ use crate::{BlockDevice, Budget, Error, Filesystem};
 /// Plafonds d'une vérification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckLimits {
-    /// Blocs lus au plus.
+    /// Blocs lus au plus ; la vérification se plafonne en outre d'elle-même
+    /// à 2 N + 4 096, qui suffit à tout volume sain.
     pub max_blocks_read: u64,
-    /// Objets suivis au plus (mémoire).
-    pub max_objects: u64,
+    /// Octets de mémoire de travail au plus (carte des blocs atteints,
+    /// fiches des objets, des dossiers et des domaines).
+    pub max_memory: u64,
     /// Erreurs rapportées au plus.
     pub max_errors: usize,
 }
@@ -35,8 +58,8 @@ pub struct CheckLimits {
 impl Default for CheckLimits {
     fn default() -> Self {
         Self {
-            max_blocks_read: 1 << 34,
-            max_objects: 1 << 24,
+            max_blocks_read: u64::MAX,
+            max_memory: 1 << 30,
             max_errors: 100,
         }
     }
@@ -61,14 +84,69 @@ pub struct CheckReport {
     pub used_blocks: u64,
     /// Blocs lus.
     pub blocks_read: u64,
+    /// Octets de mémoire de travail débités au plus fort.
+    pub memory: u64,
+}
+
+/// Octets d'une fenêtre de la carte des blocs atteints : 32 512 bits, la
+/// fenêtre d'une feuille de la carte d'espace.
+const WINDOW: usize = (BITMAP_BITS / 8) as usize;
+/// Mémoire débitée par fenêtre (contenu et nœud de l'arbre qui la range).
+const WINDOW_COST: u64 = WINDOW as u64 + 64;
+
+/// Mémoire de travail d'une vérification, au plus, pour un volume de
+/// `total_blocks` blocs dont `blocks` sont atteints, `objects` objets,
+/// `dirs` dossiers et `domains` domaines : la carte des blocs atteints, puis
+/// 24 octets par objet, 40 par dossier et 16 par domaine (doublés au pire par
+/// la croissance des tableaux), plus une constante.
+#[must_use]
+pub fn memory_bound(total_blocks: u64, blocks: u64, objects: u64, dirs: u64, domains: u64) -> u64 {
+    let windows = total_blocks.div_ceil(BITMAP_BITS).min(blocks);
+    windows
+        .saturating_mul(WINDOW_COST)
+        .saturating_add(objects.saturating_mul(48))
+        .saturating_add(dirs.saturating_mul(80))
+        .saturating_add(domains.saturating_mul(32))
+}
+
+/// Fiche d'un objet de la table.
+#[derive(Clone, Copy, Debug)]
+struct Rec {
+    id: u64,
+    parent: u64,
+    kind: ObjectKind,
+    /// Désigné par une entrée de dossier.
+    referenced: bool,
+    /// Parcours des parents : 0 inconnu, 1 en cours, 2 atteint depuis la
+    /// racine, 3 non atteint.
+    state: u8,
+}
+
+/// Fiche d'un dossier, parcouru après la table.
+#[derive(Clone, Copy, Debug)]
+struct DirRec {
+    id: u64,
+    node: Pointer,
+}
+
+/// Domaine : usage annoncé, usage recompté.
+#[derive(Clone, Copy, Debug)]
+struct DomRec {
+    declared: u64,
+    counted: u64,
 }
 
 struct Ctx<'a, D> {
     fs: &'a Filesystem<D>,
     budget: Budget,
     limits: CheckLimits,
+    memory: u64,
     report: CheckReport,
-    reachable: BTreeSet<u64>,
+    /// Un bit par bloc du volume : atteint ; par fenêtres de 32 512 blocs.
+    visited: BTreeMap<u64, Box<[u8; WINDOW]>>,
+    objects: Vec<Rec>,
+    dirs: Vec<DirRec>,
+    domains: Option<Vec<DomRec>>,
 }
 
 impl<D: BlockDevice> Ctx<'_, D> {
@@ -80,188 +158,446 @@ impl<D: BlockDevice> Ctx<'_, D> {
         }
     }
 
-    /// Marque `[start, start + len)` comme atteint ; un bloc déjà atteint est
-    /// une erreur.
-    fn mark(&mut self, start: u64, len: u64, object: u64) {
-        for b in start..start.saturating_add(len) {
-            if !self.reachable.insert(b) {
-                self.error(corrupt(b, object)(FormatError::SharedBlock));
-                return;
-            }
+    /// Débite `bytes` octets du plafond de mémoire.
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        let m = self.memory.saturating_add(bytes);
+        if m > self.limits.max_memory {
+            return Err(Error::MemoryLimit);
         }
+        self.memory = m;
+        Ok(())
     }
 
+    /// Agrandit `v` d'une place si elle est pleine, en débitant la capacité
+    /// ajoutée (doublement : la capacité reste au plus le double du
+    /// contenu).
+    fn room<T>(&mut self, len: usize, cap: usize) -> Result<usize, Error> {
+        if len < cap {
+            return Ok(0);
+        }
+        let more = cap.max(4);
+        let bytes = (more as u64).saturating_mul(core::mem::size_of::<T>() as u64);
+        self.charge(bytes)?;
+        Ok(more)
+    }
+
+    fn push_object(&mut self, r: Rec) -> Result<(), Error> {
+        let more = self.room::<Rec>(self.objects.len(), self.objects.capacity())?;
+        self.objects.reserve_exact(more);
+        self.objects.push(r);
+        Ok(())
+    }
+
+    fn push_dir(&mut self, r: DirRec) -> Result<(), Error> {
+        let more = self.room::<DirRec>(self.dirs.len(), self.dirs.capacity())?;
+        self.dirs.reserve_exact(more);
+        self.dirs.push(r);
+        Ok(())
+    }
+
+    fn is_visited(&self, b: u64) -> bool {
+        let (w, byte, mask) = place(b);
+        self.visited
+            .get(&w)
+            .and_then(|win| win.get(byte))
+            .is_some_and(|x| x & mask != 0)
+    }
+
+    fn set_visited(&mut self, b: u64) -> Result<(), Error> {
+        let (w, byte, mask) = place(b);
+        if !self.visited.contains_key(&w) {
+            self.charge(WINDOW_COST)?;
+            self.visited.insert(w, Box::new([0u8; WINDOW]));
+        }
+        if let Some(x) = self.visited.get_mut(&w).and_then(|win| win.get_mut(byte)) {
+            *x |= mask;
+        }
+        Ok(())
+    }
+
+    /// Marque `[start, start + len)` comme atteint, **avant** toute lecture.
+    /// Si l'un des blocs l'est déjà, rien n'est marqué, l'erreur est notée et
+    /// la fonction rend faux : l'appelant ne lit ni ne parcourt ce qui suit.
+    /// Les appelants ont vérifié que les blocs sont dans le volume.
+    fn mark(&mut self, start: u64, len: u64, object: u64) -> Result<bool, Error> {
+        let end = start.saturating_add(len);
+        if let Some(b) = (start..end).find(|&b| self.is_visited(b)) {
+            self.error(corrupt(b, object)(FormatError::SharedBlock));
+            return Ok(false);
+        }
+        for b in start..end {
+            self.set_visited(b)?;
+        }
+        Ok(true)
+    }
+
+    /// Lit et vérifie un bloc de métadonnées après l'avoir marqué ; `None`
+    /// (erreur notée) s'il est partagé ou fautif. Seuls `WorkLimit` et
+    /// `MemoryLimit` interrompent la vérification.
     fn meta(
         &mut self,
         ptr: &Pointer,
         kind: BlockKind,
         level: u8,
         object: u64,
-    ) -> Result<Block, Error> {
-        let b = self
+    ) -> Result<Option<Block>, Error> {
+        if let Err(e) = ptr.check(&self.fs.volume(), kind, level) {
+            self.error(corrupt(ptr.block, object)(e));
+            return Ok(None);
+        }
+        if !self.mark(ptr.block, 1, object)? {
+            return Ok(None);
+        }
+        self.read(ptr, kind, level, object)
+    }
+
+    /// Relit un bloc déjà marqué (second passage).
+    fn read(
+        &mut self,
+        ptr: &Pointer,
+        kind: BlockKind,
+        level: u8,
+        object: u64,
+    ) -> Result<Option<Block>, Error> {
+        match self
             .fs
-            .read_meta(ptr, kind, level, object, &mut self.budget)?;
-        self.mark(ptr.block, 1, object);
-        Ok(b)
+            .read_meta(ptr, kind, level, object, &mut self.budget)
+        {
+            Ok(b) => Ok(Some(b)),
+            Err(Error::WorkLimit) => Err(Error::WorkLimit),
+            Err(e) => {
+                self.error(e);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Note une erreur non fatale ; propage `WorkLimit` et `MemoryLimit`.
+    fn soft(&mut self, r: Result<(), Error>) -> Result<(), Error> {
+        match r {
+            Ok(()) => Ok(()),
+            Err(e @ (Error::WorkLimit | Error::MemoryLimit)) => Err(e),
+            Err(e) => {
+                self.error(e);
+                Ok(())
+            }
+        }
     }
 }
 
 /// Vérifie tout le volume monté.
 pub fn check<D: BlockDevice>(fs: &Filesystem<D>, limits: &CheckLimits) -> CheckReport {
+    let sb = *fs.superblock();
+    let derived = sb.total_blocks.saturating_mul(2).saturating_add(4096);
     let mut c = Ctx {
         fs,
-        budget: Budget::new(limits.max_blocks_read),
+        budget: Budget::new(limits.max_blocks_read.min(derived)),
         limits: *limits,
+        memory: 0,
         report: CheckReport::default(),
-        reachable: BTreeSet::new(),
+        visited: BTreeMap::new(),
+        objects: Vec::new(),
+        dirs: Vec::new(),
+        domains: None,
     };
-    let sb = *fs.superblock();
-    for p in positions(sb.total_blocks) {
-        c.reachable.insert(p);
-    }
     if let Err(e) = run(&mut c) {
         c.error(e);
     }
-    c.report.used_blocks = c.reachable.len() as u64;
+    c.report.used_blocks = visited_count(&c.visited);
     c.report.blocks_read = c.budget.used();
+    c.report.memory = c.memory;
     c.report
 }
 
 fn run<D: BlockDevice>(c: &mut Ctx<'_, D>) -> Result<(), Error> {
     let sb = *c.fs.superblock();
-    // 1. Table des objets.
-    let table = radix_walk(
-        c,
-        &sb.object_table,
-        BlockKind::ObjectTable,
-        BlockKind::ObjectNode,
-        0,
-    )?;
-    // 2. Chaque objet : nœud, contenu, données.
-    let mut nodes: BTreeMap<u64, ObjectNode> = BTreeMap::new();
-    let mut edges: Vec<(u64, DirEntry)> = Vec::new();
-    for (id, ptr) in &table {
-        let id = *id;
-        if id == 0 || (id > OBJ_ROOT && id < FIRST_USER_OBJECT) || id >= sb.next_object {
-            c.error(corrupt(ptr.block, id)(FormatError::BadObjectId));
-            continue;
-        }
-        let node = match c.fs.node_at(ptr, id, &mut c.budget) {
-            Ok(n) => n,
-            Err(e) => {
-                c.error(e);
-                continue;
-            }
-        };
-        c.mark(ptr.block, 1, id);
-        match object(c, &node, &mut edges) {
-            Ok(()) => {}
-            Err(e) => c.error(e),
-        }
-        nodes.insert(id, node);
+    for p in positions(sb.total_blocks) {
+        c.set_visited(p)?;
     }
-    c.report.objects = table.len() as u64;
-    structure(c, &nodes, &edges);
-    domains(c, &nodes);
-    // 3. Carte d'espace.
+    object_table(c)?;
+    for required in [OBJ_DOMAINS, OBJ_ROOT] {
+        if find(&c.objects, required).is_none() {
+            c.error(corrupt(0, required)(FormatError::MissingObject));
+        }
+    }
+    let dirs = core::mem::take(&mut c.dirs);
+    for d in &dirs {
+        directory(c, d)?;
+    }
+    reachability(c);
+    domain_usage(c);
     space_map(c)
 }
 
-/// Parcours d'un radix : feuilles rendues par indice, blocs marqués.
-fn radix_walk<D: BlockDevice>(
-    c: &mut Ctx<'_, D>,
-    root: &Pointer,
-    kind: BlockKind,
-    leaf_kind: BlockKind,
-    object: u64,
-) -> Result<Vec<(u64, Pointer)>, Error> {
-    let mut out = Vec::new();
-    let mut stack = alloc::vec![(*root, root.level, 0u64)];
-    while let Some((ptr, level, base)) = stack.pop() {
-        let b = match c.meta(&ptr, kind, level, object) {
-            Ok(b) => b,
-            Err(Error::WorkLimit) => return Err(Error::WorkLimit),
-            Err(e) => {
-                c.error(e);
-                continue;
-            }
+fn find(objects: &[Rec], id: u64) -> Option<usize> {
+    objects.binary_search_by_key(&id, |r| r.id).ok()
+}
+
+/// Table des objets : chaque bloc de radix à sa position, chaque objet
+/// vérifié dans l'ordre croissant des identifiants.
+fn object_table<D: BlockDevice>(c: &mut Ctx<'_, D>) -> Result<(), Error> {
+    let sb = *c.fs.superblock();
+    let root = sb.object_table;
+    let mut stack: Vec<(Pointer, u64)> = alloc::vec![(root, 0)];
+    while let Some((ptr, base)) = stack.pop() {
+        let Some(b) = c.meta(&ptr, BlockKind::ObjectTable, ptr.level, 0)? else {
+            continue;
         };
-        for i in (0..RADIX_FANOUT).rev() {
-            let index = base.saturating_mul(RADIX_FANOUT).saturating_add(i);
-            match radix_entry(&b, i) {
-                Ok(None) => {}
-                Ok(Some(p)) => match level.checked_sub(1) {
-                    Some(l) => stack.push((p, l, index)),
-                    None => {
-                        if let Err(e) = p.check(&c.fs.volume(), leaf_kind, 0) {
-                            c.error(corrupt(ptr.block, object)(e));
-                        } else {
-                            if out.len() as u64 >= c.limits.max_objects {
-                                return Err(Error::WorkLimit);
-                            }
-                            out.push((index, p));
-                        }
-                    }
-                },
-                Err(e) => c.error(corrupt(ptr.block, object)(e)),
+        if let Err(e) = check_radix(&b, &ptr, base) {
+            c.error(corrupt(ptr.block, 0)(e));
+            continue;
+        }
+        let unit = radix_capacity(ptr.level);
+        if ptr.level > 0 {
+            // Enfants empilés en ordre décroissant : dépilés en ordre
+            // croissant.
+            for i in (0..RADIX_FANOUT).rev() {
+                if let Ok(Some(child)) = radix_entry(&b, i) {
+                    stack.push((child, base.saturating_add(i.saturating_mul(unit))));
+                }
+            }
+        } else {
+            // Feuille : objets en ordre croissant (les fiches restent triées).
+            for i in 0..RADIX_FANOUT {
+                if let Ok(Some(child)) = radix_entry(&b, i) {
+                    stack_object(c, base.saturating_add(i), &child)?;
+                }
             }
         }
     }
-    out.sort_by_key(|(i, _)| *i);
-    Ok(out)
+    c.report.objects = c.objects.len() as u64;
+    Ok(())
 }
 
-/// Contenu d'un objet : arbres parcourus, données relues, blocs comptés.
-fn object<D: BlockDevice>(
-    c: &mut Ctx<'_, D>,
-    node: &ObjectNode,
-    edges: &mut Vec<(u64, DirEntry)>,
-) -> Result<(), Error> {
+/// Un objet désigné par la feuille du radix : identifiant, nœud, contenu.
+fn stack_object<D: BlockDevice>(c: &mut Ctx<'_, D>, id: u64, ptr: &Pointer) -> Result<(), Error> {
+    let sb = *c.fs.superblock();
+    if id == 0 || (id > OBJ_ROOT && id < FIRST_USER_OBJECT) || id >= sb.next_object {
+        c.error(corrupt(ptr.block, id)(FormatError::BadObjectId));
+        return Ok(());
+    }
+    if let Err(e) = ptr.check(&c.fs.volume(), BlockKind::ObjectNode, 0) {
+        c.error(corrupt(ptr.block, id)(e));
+        return Ok(());
+    }
+    if !c.mark(ptr.block, 1, id)? {
+        return Ok(());
+    }
+    let node = match c.fs.node_at(ptr, id, &mut c.budget) {
+        Ok(n) => n,
+        Err(Error::WorkLimit) => return Err(Error::WorkLimit),
+        Err(e) => {
+            c.error(e);
+            return Ok(());
+        }
+    };
+    c.push_object(Rec {
+        id,
+        parent: node.parent,
+        kind: node.kind,
+        referenced: false,
+        state: 0,
+    })?;
+    if id == OBJ_DOMAINS {
+        let r = file(c, &node);
+        c.soft(r)?;
+        let r = domain_table(c, &node);
+        c.soft(r)?;
+    } else if node.kind == ObjectKind::Directory {
+        c.report.directories = c.report.directories.saturating_add(1);
+        c.push_dir(DirRec { id, node: *ptr })?;
+    } else {
+        c.report.files = c.report.files.saturating_add(1);
+        c.report.bytes = c.report.bytes.saturating_add(node.size);
+        let r = file(c, &node);
+        c.soft(r)?;
+    }
+    count_domain(c, &node);
+    Ok(())
+}
+
+/// Ajoute les blocs comptés d'un objet à son domaine.
+fn count_domain<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) {
+    let Some(list) = c.domains.as_mut() else {
+        return;
+    };
+    match usize::try_from(node.domain)
+        .ok()
+        .and_then(|i| list.get_mut(i))
+    {
+        Some(d) => d.counted = d.counted.saturating_add(node.blocks),
+        None => c.error(corrupt(0, node.id)(FormatError::UnknownDomain)),
+    }
+}
+
+/// Fichier ou table des domaines : étendues en flux (ordre, taille,
+/// partage vu avant toute lecture), sommes relues, blocs comptés.
+fn file<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) -> Result<(), Error> {
     let id = node.id;
-    let mut blocks = 1u64;
+    let limit = blocks_for(node.size);
+    let mut s = Stream {
+        blocks: 1,
+        end: 0,
+        limit,
+    };
     match &node.content {
-        NodeContent::Directory(root) => {
-            c.report.directories = c.report.directories.saturating_add(1);
-            let mut count = 0u64;
-            if let Some(root) = root {
-                let (entries, tree) = dir_walk(c, root, id)?;
-                blocks = blocks.saturating_add(tree);
-                count = entries.len() as u64;
-                edges.extend(entries.into_iter().map(|e| (id, e)));
-            }
-            if count != node.size {
-                c.error(corrupt(0, id)(FormatError::EntryCountMismatch));
+        NodeContent::Extents(list) => {
+            for e in list {
+                extent(c, &mut s, e, id)?;
             }
         }
-        content => {
-            if node.kind == ObjectKind::File {
-                c.report.files = c.report.files.saturating_add(1);
-                c.report.bytes = c.report.bytes.saturating_add(node.size);
-            }
-            let extents = match content {
-                NodeContent::Extents(list) => list.clone(),
-                NodeContent::ExtentTree(root) => {
-                    let (list, tree) = extent_walk(c, root, node)?;
-                    blocks = blocks.saturating_add(tree);
-                    list
+        NodeContent::ExtentTree(root) => extent_tree(c, &mut s, root, id)?,
+        NodeContent::Inline(_) | NodeContent::Directory(_) => {}
+    }
+    if s.blocks != node.blocks {
+        c.error(corrupt(0, id)(FormatError::UsageMismatch));
+    }
+    Ok(())
+}
+
+/// État du flux des étendues d'un fichier.
+struct Stream {
+    /// Blocs comptés jusqu'ici (nœud compris).
+    blocks: u64,
+    /// Fin logique de l'étendue précédente.
+    end: u64,
+    /// Blocs logiques du fichier.
+    limit: u64,
+}
+
+/// Une étendue : ordre, bornes, partage, lecture et somme.
+fn extent<D: BlockDevice>(
+    c: &mut Ctx<'_, D>,
+    s: &mut Stream,
+    e: &Extent,
+    id: u64,
+) -> Result<(), Error> {
+    if u64::from(e.logical) < s.end {
+        return Err(corrupt(0, id)(FormatError::ExtentsOverlap));
+    }
+    s.end = e.logical_end();
+    if s.end > s.limit {
+        return Err(corrupt(0, id)(FormatError::ExtentBeyondSize));
+    }
+    s.blocks = s.blocks.saturating_add(u64::from(e.length));
+    if let Err(err) = e.check(&c.fs.volume()) {
+        c.error(corrupt(e.physical, id)(err));
+        return Ok(());
+    }
+    if !c.mark(e.physical, u64::from(e.length), id)? {
+        return Ok(());
+    }
+    match c.fs.read_extent(e, id, &mut c.budget) {
+        Ok(_) => Ok(()),
+        Err(Error::WorkLimit) => Err(Error::WorkLimit),
+        Err(err) => {
+            c.error(err);
+            Ok(())
+        }
+    }
+}
+
+/// Arbre d'étendues en profondeur, dans l'ordre des clés ; chaque nœud reçoit
+/// ses bornes `[basse, haute)` et, sauf la racine, doit commencer à sa clé.
+fn extent_tree<D: BlockDevice>(
+    c: &mut Ctx<'_, D>,
+    s: &mut Stream,
+    root: &Pointer,
+    id: u64,
+) -> Result<(), Error> {
+    let mut stack: Vec<(Pointer, u64, Option<u64>, bool)> = alloc::vec![(*root, 0, None, false)];
+    while let Some((ptr, lower, upper, exact)) = stack.pop() {
+        let Some(b) = c.meta(&ptr, BlockKind::ExtentTree, ptr.level, id)? else {
+            continue;
+        };
+        s.blocks = s.blocks.saturating_add(1);
+        let bad = corrupt(ptr.block, id);
+        let (h, en) = ExtentNode::decode(&b).map_err(&bad)?;
+        h.check(&ptr, id).map_err(&bad)?;
+        match en {
+            ExtentNode::Inner(list) => {
+                let keys: Vec<u64> = list.iter().map(|(k, _)| u64::from(*k)).collect();
+                check_bounds(&keys, &lower, upper.as_ref(), exact).map_err(&bad)?;
+                for (i, (key, child)) in list.into_iter().enumerate().rev() {
+                    let next = keys.get(i.saturating_add(1)).copied().or(upper);
+                    stack.push((child, u64::from(key), next, true));
                 }
-                _ => Vec::new(),
-            };
-            check_extent_order(&extents, blocks_for(node.size)).map_err(corrupt(0, id))?;
-            for e in &extents {
-                blocks = blocks.saturating_add(u64::from(e.length));
-                match c.fs.read_extent(e, id, &mut c.budget) {
-                    Ok(_) => c.mark(e.physical, u64::from(e.length), id),
-                    Err(Error::WorkLimit) => return Err(Error::WorkLimit),
-                    Err(err) => {
-                        c.error(err);
-                        if e.check(&c.fs.volume()).is_ok() {
-                            c.mark(e.physical, u64::from(e.length), id);
-                        }
-                    }
+            }
+            ExtentNode::Leaf(list) => {
+                let keys: Vec<u64> = list.iter().map(|e| u64::from(e.logical)).collect();
+                check_bounds(&keys, &lower, upper.as_ref(), exact).map_err(&bad)?;
+                let hi = upper.unwrap_or(u64::MAX);
+                if list.iter().any(|e| e.logical_end() > hi) {
+                    return Err(bad(FormatError::ExtentBeyondSize));
+                }
+                for e in &list {
+                    extent(c, s, e, id)?;
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Table des domaines : lue par étendues de 64 Kio, chaque enregistrement
+/// décodé et gardé en 16 octets.
+fn domain_table<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) -> Result<(), Error> {
+    let bad = corrupt(0, OBJ_DOMAINS);
+    let max = MAX_DOMAINS.saturating_mul(DOMAIN_SIZE as u64);
+    if node.size > max {
+        return Err(bad(FormatError::BadSize));
+    }
+    let mut list: Vec<DomRec> = Vec::new();
+    let mut buf = alloc::vec![0u8; 16 * BLOCK_SIZE];
+    let mut offset = 0u64;
+    while offset < node.size {
+        let n = c.fs.read_content(node, offset, &mut buf, &mut c.budget)?;
+        let chunk = buf.get(..n).unwrap_or(&[]);
+        for rec in chunk.chunks_exact(DOMAIN_SIZE) {
+            let mut a = [0u8; DOMAIN_SIZE];
+            a.copy_from_slice(rec);
+            let d = Domain::decode(&a).map_err(&bad)?;
+            check_domain(list.len(), &d).map_err(&bad)?;
+            let more = c.room::<DomRec>(list.len(), list.capacity())?;
+            list.reserve_exact(more);
+            list.push(DomRec {
+                declared: d.usage,
+                counted: 0,
+            });
+        }
+        if n == 0 {
+            return Err(bad(FormatError::Truncated));
+        }
+        offset = offset.saturating_add(n as u64);
+    }
+    c.domains = Some(list);
+    Ok(())
+}
+
+/// Un dossier : arbre parcouru en flux, chaque entrée confrontée à la fiche
+/// de l'objet qu'elle désigne ; compte coupé à la taille annoncée + 1.
+fn directory<D: BlockDevice>(c: &mut Ctx<'_, D>, d: &DirRec) -> Result<(), Error> {
+    let id = d.id;
+    // Le nœud a déjà été vérifié ; on le relit au lieu de le garder.
+    let node = match c.fs.node_at(&d.node, id, &mut c.budget) {
+        Ok(n) => n,
+        Err(Error::WorkLimit) => return Err(Error::WorkLimit),
+        Err(e) => {
+            c.error(e);
+            return Ok(());
+        }
+    };
+    let NodeContent::Directory(root) = node.content else {
+        return Ok(());
+    };
+    let mut blocks = 1u64;
+    let mut count = 0u64;
+    if let Some(root) = root {
+        let r = dir_tree(c, &root, id, node.size, &mut count, &mut blocks);
+        c.soft(r)?;
+    }
+    if count != node.size {
+        c.error(corrupt(0, id)(FormatError::EntryCountMismatch));
     }
     if blocks != node.blocks {
         c.error(corrupt(0, id)(FormatError::UsageMismatch));
@@ -269,243 +605,309 @@ fn object<D: BlockDevice>(
     Ok(())
 }
 
-/// Parcours complet d'un arbre d'étendues : étendues dans l'ordre, nombre
-/// de nœuds.
-fn extent_walk<D: BlockDevice>(
-    c: &mut Ctx<'_, D>,
-    root: &Pointer,
-    node: &ObjectNode,
-) -> Result<(Vec<Extent>, u64), Error> {
-    let id = node.id;
-    let mut out = Vec::new();
-    let mut nodes = 0u64;
-    // Chaque sous-arbre reçoit ses bornes `[basse, haute)` en blocs
-    // logiques, comme à la lecture (`tree_next_extent`).
-    let mut stack: Vec<(Pointer, u8, u64, Option<u64>)> = alloc::vec![(*root, root.level, 0, None)];
-    while let Some((ptr, level, lower, upper)) = stack.pop() {
-        let b = c.meta(&ptr, BlockKind::ExtentTree, level, id)?;
-        nodes = nodes.saturating_add(1);
-        let bad = corrupt(ptr.block, id);
-        let (h, en) = ExtentNode::decode(&b).map_err(&bad)?;
-        h.check(&ptr, id).map_err(&bad)?;
-        match en {
-            ExtentNode::Inner(list) => {
-                let keys: Vec<u64> = list.iter().map(|(k, _)| u64::from(*k)).collect();
-                check_bounds(&keys, &lower, upper.as_ref()).map_err(&bad)?;
-                for (i, (key, child)) in list.into_iter().enumerate().rev() {
-                    let next = keys.get(i.saturating_add(1)).copied();
-                    stack.push((
-                        child,
-                        level.saturating_sub(1),
-                        u64::from(key),
-                        next.or(upper),
-                    ));
-                }
-            }
-            ExtentNode::Leaf(list) => {
-                let hi = upper.unwrap_or(u64::MAX);
-                if list
-                    .iter()
-                    .any(|e| u64::from(e.logical) < lower || e.logical_end() > hi)
-                {
-                    return Err(bad(FormatError::ExtentBeyondSize));
-                }
-                out.extend(list);
-            }
-        }
-    }
-    Ok((out, nodes))
-}
+/// Nœud de dossier à visiter : pointeur, bornes basse et haute, clé exacte.
+type DirTask = (Pointer, Vec<u8>, Option<Vec<u8>>, bool);
 
-/// Nœud de dossier à visiter : pointeur, niveau, bornes basse et haute.
-type DirTask = (Pointer, u8, Vec<u8>, Option<Vec<u8>>);
-
-/// Parcours complet d'un arbre de dossier : entrées dans l'ordre (vérifié
-/// strictement croissant d'une feuille à l'autre), nombre de nœuds.
-fn dir_walk<D: BlockDevice>(
+fn dir_tree<D: BlockDevice>(
     c: &mut Ctx<'_, D>,
     root: &Pointer,
     id: u64,
-) -> Result<(Vec<DirEntry>, u64), Error> {
-    let mut out: Vec<DirEntry> = Vec::new();
-    let mut nodes = 0u64;
-    // Chaque sous-arbre reçoit ses bornes `[basse, haute)`, comme à la
-    // lecture (`dir_descend`) ; clés triées dans chaque nœud (décodage) et
-    // intervalles disjoints : l'ordre d'une feuille à l'autre en découle.
-    let mut stack: Vec<DirTask> = alloc::vec![(*root, root.level, Vec::new(), None)];
-    while let Some((ptr, level, lower, upper)) = stack.pop() {
-        let b = c.meta(&ptr, BlockKind::DirTree, level, id)?;
-        nodes = nodes.saturating_add(1);
+    size: u64,
+    count: &mut u64,
+    blocks: &mut u64,
+) -> Result<(), Error> {
+    let mut stack: Vec<DirTask> = alloc::vec![(*root, Vec::new(), None, false)];
+    while let Some((ptr, lower, upper, exact)) = stack.pop() {
+        let Some(b) = c.meta(&ptr, BlockKind::DirTree, ptr.level, id)? else {
+            continue;
+        };
+        *blocks = blocks.saturating_add(1);
         let bad = corrupt(ptr.block, id);
         let (h, dn) = DirNode::decode(&b).map_err(&bad)?;
         h.check(&ptr, id).map_err(&bad)?;
         match dn {
             DirNode::Inner(list) => {
-                let keys: Vec<Vec<u8>> = list.iter().map(|(k, _)| k.clone()).collect();
-                check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
-                for (i, (key, child)) in list.into_iter().enumerate().rev() {
-                    let next = keys
-                        .get(i.saturating_add(1))
-                        .cloned()
-                        .or_else(|| upper.clone());
-                    stack.push((child, level.saturating_sub(1), key, next));
+                let keys: Vec<&[u8]> = list.iter().map(|(k, _)| k.as_slice()).collect();
+                check_bounds(&keys, lower.as_slice(), upper.as_deref(), exact).map_err(&bad)?;
+                let nexts: Vec<Option<Vec<u8>>> = (0..list.len())
+                    .map(|i| {
+                        keys.get(i.saturating_add(1))
+                            .map(|k| k.to_vec())
+                            .or_else(|| upper.clone())
+                    })
+                    .collect();
+                for ((key, child), next) in list.into_iter().zip(nexts).rev() {
+                    stack.push((child, key, next, true));
                 }
             }
             DirNode::Leaf(list) => {
                 let keys: Vec<&[u8]> = list.iter().map(|e| e.name.as_slice()).collect();
-                check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
-                out.extend(list);
-            }
-        }
-    }
-    Ok((out, nodes))
-}
-
-/// Arbre des objets : chaque objet ordinaire désigné par une seule entrée,
-/// genre et parent concordants, tout atteint depuis la racine.
-fn structure<D: BlockDevice>(
-    c: &mut Ctx<'_, D>,
-    nodes: &BTreeMap<u64, ObjectNode>,
-    edges: &[(u64, DirEntry)],
-) {
-    for required in [OBJ_DOMAINS, OBJ_ROOT] {
-        if !nodes.contains_key(&required) {
-            c.error(corrupt(0, required)(FormatError::MissingObject));
-        }
-    }
-    let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    let mut referenced: BTreeSet<u64> = BTreeSet::new();
-    for (dir, e) in edges {
-        if !referenced.insert(e.object) {
-            c.error(corrupt(0, e.object)(FormatError::OrphanObject));
-            continue;
-        }
-        match nodes.get(&e.object) {
-            None => c.error(corrupt(0, e.object)(FormatError::MissingObject)),
-            Some(n) => {
-                if n.kind != e.kind {
-                    c.error(corrupt(0, e.object)(FormatError::BadObjectKind));
-                } else if n.parent != *dir {
-                    c.error(corrupt(0, e.object)(FormatError::BadParent));
-                } else {
-                    children.entry(*dir).or_default().push(e.object);
+                check_bounds(&keys, lower.as_slice(), upper.as_deref(), exact).map_err(&bad)?;
+                for e in &list {
+                    *count = count.saturating_add(1);
+                    if *count > size {
+                        // Plus d'entrées que la taille annoncée : on s'arrête
+                        // là (l'erreur de compte suit).
+                        return Ok(());
+                    }
+                    edge(c, id, e.object, e.kind);
                 }
             }
         }
     }
-    // Largeur depuis la racine : chaque objet vu une fois.
-    let mut seen: BTreeSet<u64> = BTreeSet::new();
-    let mut queue = alloc::vec![OBJ_ROOT];
-    seen.insert(OBJ_ROOT);
-    while let Some(d) = queue.pop() {
-        for &child in children.get(&d).map(Vec::as_slice).unwrap_or(&[]) {
-            if seen.insert(child) {
-                queue.push(child);
-            }
-        }
-    }
-    for &id in nodes.keys() {
-        if id >= FIRST_USER_OBJECT && !seen.contains(&id) {
-            c.error(corrupt(0, id)(FormatError::OrphanObject));
-        }
-    }
+    Ok(())
 }
 
-/// Domaines : chaque objet dans un domaine existant, usage = somme des
-/// blocs comptés.
-fn domains<D: BlockDevice>(c: &mut Ctx<'_, D>, nodes: &BTreeMap<u64, ObjectNode>) {
-    let Some(table) = nodes.get(&OBJ_DOMAINS) else {
+/// Entrée `dir → object` : l'objet existe, a le genre annoncé, `dir` pour
+/// parent, et n'est désigné qu'une fois.
+fn edge<D: BlockDevice>(c: &mut Ctx<'_, D>, dir: u64, object: u64, kind: ObjectKind) {
+    let Some(i) = find(&c.objects, object) else {
+        return c.error(corrupt(0, object)(FormatError::MissingObject));
+    };
+    let Some(r) = c.objects.get_mut(i) else {
         return;
     };
-    // Au plus 32 768 domaines (5.12), enregistrements entiers.
-    let len = usize::try_from(table.size).unwrap_or(usize::MAX);
-    let max = usize::try_from(MAX_DOMAINS)
-        .unwrap_or(0)
-        .saturating_mul(DOMAIN_SIZE);
-    if len > max || len % DOMAIN_SIZE != 0 {
-        c.error(corrupt(0, OBJ_DOMAINS)(FormatError::BadSize));
-        return;
-    }
-    let mut raw = alloc::vec![0u8; len];
-    // `raw` a la taille de la table : la lecture le remplit en entier.
-    if let Err(e) = c.fs.read_content(table, 0, &mut raw, &mut c.budget) {
-        return c.error(e);
-    }
-    let mut list = Vec::new();
-    for chunk in raw.chunks_exact(DOMAIN_SIZE) {
-        let mut a = [0u8; DOMAIN_SIZE];
-        a.copy_from_slice(chunk);
-        match Domain::decode(&a) {
-            Ok(d) => list.push(d),
-            Err(e) => return c.error(corrupt(0, OBJ_DOMAINS)(e)),
-        }
-    }
-    if let Err(e) = validate_domains(&list) {
-        return c.error(corrupt(0, OBJ_DOMAINS)(e));
-    }
-    let mut usage = alloc::vec![0u64; list.len()];
-    for n in nodes.values() {
-        match usize::try_from(n.domain)
-            .ok()
-            .and_then(|i| usage.get_mut(i))
-        {
-            Some(u) => *u = u.saturating_add(n.blocks),
-            None => c.error(corrupt(0, n.id)(FormatError::UnknownDomain)),
-        }
-    }
-    for (d, u) in list.iter().zip(&usage) {
-        if d.usage != *u {
-            c.error(corrupt(0, OBJ_DOMAINS)(FormatError::UsageMismatch));
-        }
+    let err = if r.referenced {
+        Some(FormatError::OrphanObject)
+    } else if r.kind != kind {
+        Some(FormatError::BadObjectKind)
+    } else if r.parent != dir {
+        Some(FormatError::BadParent)
+    } else {
+        r.referenced = true;
+        None
+    };
+    if let Some(e) = err {
+        c.error(corrupt(0, object)(e));
     }
 }
 
-/// Carte d'espace : bits à 1 exactement sur les blocs atteints.
+/// Chaque objet ordinaire est atteint depuis la racine : désigné, et ses
+/// parents le sont jusqu'à la racine, sans cycle. Remontée des parents en
+/// deux passes (marquer « en cours », puis propager le verdict) : chaque
+/// fiche reçoit son verdict une fois, sans pile.
+fn reachability<D: BlockDevice>(c: &mut Ctx<'_, D>) {
+    const UNKNOWN: u8 = 0;
+    const WALKING: u8 = 1;
+    const GOOD: u8 = 2;
+    const BAD: u8 = 3;
+    for start in 0..c.objects.len() {
+        // Passe 1 : remonter jusqu'à un verdict ; la fiche qui le décide le
+        // reçoit aussitôt, les autres sont « en cours ».
+        let mut i = start;
+        let verdict = loop {
+            let Some(r) = c.objects.get(i).copied() else {
+                break BAD;
+            };
+            match r.state {
+                GOOD => break GOOD,
+                BAD | WALKING => break BAD,
+                _ => {}
+            }
+            let terminal = if r.id == OBJ_ROOT {
+                Some(GOOD)
+            } else if r.id < FIRST_USER_OBJECT {
+                // Table des domaines : hors de l'arbre, sans verdict utile.
+                Some(GOOD)
+            } else if !r.referenced {
+                Some(BAD)
+            } else {
+                None
+            };
+            if let Some(v) = terminal {
+                set_state(c, i, v);
+                break v;
+            }
+            if let Some(x) = c.objects.get_mut(i) {
+                x.state = WALKING;
+            }
+            match find(&c.objects, r.parent) {
+                Some(p) => i = p,
+                None => break BAD,
+            }
+        };
+        // Passe 2 : propager le verdict le long du même chemin.
+        let mut i = start;
+        while c.objects.get(i).is_some_and(|x| x.state == WALKING) {
+            set_state(c, i, verdict);
+            match c.objects.get(i).and_then(|x| find(&c.objects, x.parent)) {
+                Some(p) => i = p,
+                None => break,
+            }
+        }
+        debug_assert!(c.objects.get(start).is_none_or(|x| x.state != UNKNOWN));
+    }
+}
+
+/// Donne son verdict à la fiche `i` ; un objet ordinaire non atteint est
+/// orphelin.
+fn set_state<D: BlockDevice>(c: &mut Ctx<'_, D>, i: usize, verdict: u8) {
+    let Some(x) = c.objects.get_mut(i) else {
+        return;
+    };
+    x.state = verdict;
+    let id = x.id;
+    if verdict == 3 && id >= FIRST_USER_OBJECT {
+        c.error(corrupt(0, id)(FormatError::OrphanObject));
+    }
+}
+
+/// Usage de chaque domaine : la somme des blocs comptés de ses objets.
+fn domain_usage<D: BlockDevice>(c: &mut Ctx<'_, D>) {
+    let Some(list) = c.domains.take() else {
+        return;
+    };
+    if list.iter().any(|d| d.declared != d.counted) {
+        c.error(corrupt(0, OBJ_DOMAINS)(FormatError::UsageMismatch));
+    }
+}
+
+/// Carte d'espace : premier passage pour marquer ses propres blocs (radix
+/// lus, feuilles marquées sans être lues), second pour comparer chaque
+/// feuille aux blocs atteints, fenêtre par fenêtre.
 fn space_map<D: BlockDevice>(c: &mut Ctx<'_, D>) -> Result<(), Error> {
     let sb = *c.fs.superblock();
-    let leaves = radix_walk(c, &sb.space_map, BlockKind::SpaceMap, BlockKind::Bitmap, 0)?;
-    let mut bitmaps: BTreeMap<u64, Block> = BTreeMap::new();
-    for (index, ptr) in &leaves {
-        match c.meta(ptr, BlockKind::Bitmap, 0, 0) {
-            Ok(b) => {
-                bitmaps.insert(*index, b);
-            }
-            Err(Error::WorkLimit) => return Err(Error::WorkLimit),
-            Err(e) => c.error(e),
-        }
-    }
-    let mismatch = corrupt(0, 0)(FormatError::SpaceMapMismatch);
-    let mut set = 0u64;
-    for (index, b) in &bitmaps {
-        set = set.saturating_add(bitmap_count(b));
-        let base = index.saturating_mul(BITMAP_BITS);
-        let mut want = [0u8; BLOCK_SIZE];
-        // Les blocs atteints sont tous < N (pointeurs et étendues vérifiés).
-        for blk in c.reachable.range(base..base.saturating_add(BITMAP_BITS)) {
-            bitmap_set(&mut want, blk.saturating_sub(base), true);
-        }
-        if want != *b {
-            let first = (0..BITMAP_BITS)
-                .find(|&i| bitmap_get(&want, i) != bitmap_get(b, i))
-                .unwrap_or(0);
-            c.error(corrupt(base.saturating_add(first), 0)(
-                FormatError::SpaceMapMismatch,
-            ));
+    let leaves = sb.total_blocks.div_ceil(BITMAP_BITS);
+    let mut stack: Vec<(Pointer, u64)> = alloc::vec![(sb.space_map, 0)];
+    // Premier passage : chaque bloc de la carte compté une fois. À la
+    // première faute, la carte est fautive : la comparer ne dirait rien de
+    // plus, et une faute par entrée inonderait le rapport.
+    while let Some((ptr, base)) = stack.pop() {
+        let Some(b) = c.meta(&ptr, BlockKind::SpaceMap, ptr.level, 0)? else {
+            return Ok(());
+        };
+        if let Err(e) = check_radix(&b, &ptr, base) {
+            c.error(corrupt(ptr.block, 0)(e));
             return Ok(());
         }
+        let unit = radix_capacity(ptr.level);
+        for i in (0..RADIX_FANOUT).rev() {
+            let Ok(Some(child)) = radix_entry(&b, i) else {
+                continue;
+            };
+            let index = base.saturating_add(i.saturating_mul(unit));
+            if ptr.level > 0 {
+                stack.push((child, index));
+            } else if index >= leaves {
+                c.error(corrupt(ptr.block, 0)(FormatError::SpaceMapMismatch));
+                return Ok(());
+            } else if let Err(e) = child.check(&c.fs.volume(), BlockKind::Bitmap, 0) {
+                c.error(corrupt(ptr.block, 0)(e));
+                return Ok(());
+            } else if !c.mark(child.block, 1, 0)? {
+                return Ok(());
+            }
+        }
     }
-    // Blocs atteints dans une feuille absente (« tous libres »).
-    if c.reachable
-        .iter()
-        .any(|b| !bitmaps.contains_key(&(b / BITMAP_BITS)))
-    {
-        c.error(mismatch);
+    // Second passage : feuilles dans l'ordre, comparées aux blocs atteints.
+    let mut next_leaf = 0u64;
+    let mut stack: Vec<(Pointer, u64)> = alloc::vec![(sb.space_map, 0)];
+    while let Some((ptr, base)) = stack.pop() {
+        let Some(b) = c.read(&ptr, BlockKind::SpaceMap, ptr.level, 0)? else {
+            return Ok(());
+        };
+        // Relu : le périphérique pourrait rendre autre chose (M2).
+        if let Err(e) = check_radix(&b, &ptr, base) {
+            c.error(corrupt(ptr.block, 0)(e));
+            return Ok(());
+        }
+        let unit = radix_capacity(ptr.level);
+        if ptr.level > 0 {
+            for i in (0..RADIX_FANOUT).rev() {
+                if let Ok(Some(child)) = radix_entry(&b, i) {
+                    stack.push((child, base.saturating_add(i.saturating_mul(unit))));
+                }
+            }
+            continue;
+        }
+        // Feuilles en ordre croissant.
+        for i in 0..RADIX_FANOUT {
+            let Ok(Some(child)) = radix_entry(&b, i) else {
+                continue;
+            };
+            let index = base.saturating_add(i);
+            // Feuilles absentes avant celle-ci : « tous libres ».
+            if let Some(first) = gap_first_set(c, next_leaf, index) {
+                c.error(corrupt(first, 0)(FormatError::SpaceMapMismatch));
+                return Ok(());
+            }
+            let Some(leaf) = c.read(&child, BlockKind::Bitmap, 0, 0)? else {
+                return Ok(());
+            };
+            if let Err(e) = check_bitmap(&leaf, &child, index) {
+                c.error(corrupt(child.block, 0)(e));
+                return Ok(());
+            }
+            if let Some(first) = window_first_set(c, index, Some(&leaf)) {
+                c.error(corrupt(first, 0)(FormatError::SpaceMapMismatch));
+                return Ok(());
+            }
+            next_leaf = index.saturating_add(1);
+        }
+    }
+    if let Some(first) = gap_first_set(c, next_leaf, leaves) {
+        c.error(corrupt(first, 0)(FormatError::SpaceMapMismatch));
         return Ok(());
     }
-    // Chaque feuille égale les blocs atteints qu'elle couvre et aucun bloc
-    // atteint n'est hors des feuilles : `set` est le nombre de blocs atteints.
-    if set != sb.used_blocks {
-        c.error(mismatch);
+    // Chaque feuille égale sa fenêtre, aucune fenêtre sans feuille n'a de bloc
+    // atteint : les blocs alloués sont exactement les blocs atteints.
+    if visited_count(&c.visited) != sb.used_blocks {
+        c.error(corrupt(0, 0)(FormatError::SpaceMapMismatch));
     }
     Ok(())
+}
+
+/// Fenêtre, octet et masque du bloc `b` dans la carte des blocs atteints.
+fn place(b: u64) -> (u64, usize, u8) {
+    let w = b / BITMAP_BITS;
+    let bit = b % BITMAP_BITS;
+    // `bit` < 32 512 : l'octet tient dans une fenêtre.
+    let byte = usize::try_from(bit / 8).unwrap_or(WINDOW);
+    (w, byte, 1u8 << (bit % 8))
+}
+
+/// Blocs atteints.
+fn visited_count(v: &BTreeMap<u64, Box<[u8; WINDOW]>>) -> u64 {
+    v.values()
+        .flat_map(|w| w.iter())
+        .map(|b| u64::from(b.count_ones()))
+        .sum()
+}
+
+/// Premier bloc atteint dans les fenêtres `[from, to)`, que la carte dit
+/// « tous libres » (feuilles absentes) : seules les fenêtres créées sont
+/// regardées.
+fn gap_first_set<D: BlockDevice>(c: &Ctx<'_, D>, from: u64, to: u64) -> Option<u64> {
+    if from >= to {
+        return None;
+    }
+    c.visited
+        .range(from..to)
+        .find_map(|(&f, _)| window_first_set(c, f, None))
+}
+
+/// Premier bloc de la fenêtre de la feuille `f` où la carte (`leaf`, ou
+/// « tous libres ») diffère des blocs atteints.
+fn window_first_set<D: BlockDevice>(c: &Ctx<'_, D>, f: u64, leaf: Option<&Block>) -> Option<u64> {
+    let seen = c.visited.get(&f);
+    if seen.is_none() && leaf.is_none() {
+        return None;
+    }
+    let header = ardoise_format::HEADER_SIZE;
+    for j in 0..WINDOW {
+        let s = seen.and_then(|w| w.get(j)).copied().unwrap_or(0);
+        let want = leaf
+            .and_then(|l| l.get(header.saturating_add(j)))
+            .copied()
+            .unwrap_or(0);
+        if s != want {
+            let bit = (s ^ want).trailing_zeros();
+            return Some(
+                f.saturating_mul(BITMAP_BITS)
+                    .saturating_add((j as u64).saturating_mul(8))
+                    .saturating_add(u64::from(bit)),
+            );
+        }
+    }
+    None
 }

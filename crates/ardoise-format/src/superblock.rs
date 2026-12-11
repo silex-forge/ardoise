@@ -11,7 +11,13 @@ use crate::{
 /// Signature d'un superbloc.
 pub const MAGIC: [u8; 8] = *b"ARDOISE\0";
 /// Version du format.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+/// Fonctions incompatibles connues de ce lecteur (aucune en v2) : un bit
+/// inconnu interdit de monter le volume.
+pub const KNOWN_INCOMPAT: u32 = 0;
+/// Fonctions « lecture seule compatible » connues (aucune en v2) : un bit
+/// inconnu permet de lire, interdit d'écrire.
+pub const KNOWN_RO_COMPAT: u32 = 0;
 /// Algorithme de somme 1 : CRC32C.
 pub const CHECKSUM_CRC32C: u8 = 1;
 /// Début de la somme du superbloc.
@@ -22,7 +28,12 @@ const SUM_OFFSET: usize = BLOCK_SIZE - 8;
 pub struct Superblock {
     /// Copie miroir (blocs N − 2, N − 1) plutôt que primaire (0, 1).
     pub mirror: bool,
-    /// Nombre de blocs du volume.
+    /// Fonctions « lecture seule compatible » (bits inconnus permis : le
+    /// volume se lit, ne s'écrit pas).
+    pub ro_compat: u32,
+    /// Fonctions compatibles (bits inconnus ignorés, conservés).
+    pub compat: u32,
+    /// Nombre de blocs du volume (au plus la taille de la partition).
     pub total_blocks: u64,
     /// Génération validée.
     pub generation: u64,
@@ -47,6 +58,12 @@ impl Superblock {
     #[must_use]
     pub const fn slot(&self) -> u8 {
         (self.generation % 2) as u8
+    }
+
+    /// Le volume porte une fonction que ce lecteur ne sait pas écrire.
+    #[must_use]
+    pub const fn read_only_features(&self) -> bool {
+        self.ro_compat & !KNOWN_RO_COMPAT != 0
     }
 
     /// Bloc où cette copie s'écrit.
@@ -114,6 +131,8 @@ impl Superblock {
         w.u16(0)?;
         w.u32(4096)?;
         w.u32(0)?;
+        w.u32(self.ro_compat)?;
+        w.u32(self.compat)?;
         w.u64(self.total_blocks)?;
         w.u64(self.generation)?;
         w.put(&self.uuid)?;
@@ -131,7 +150,11 @@ impl Superblock {
     }
 
     /// Décode la copie lue au bloc `position` d'une partition de
-    /// `partition_blocks` blocs : somme, puis chaque règle.
+    /// `partition_blocks` blocs : somme, puis chaque règle, dans l'ordre de
+    /// la conception (5.4). Une version autre que 2 ou une fonction
+    /// incompatible inconnue rendent [`FormatError::BadVersion`] et
+    /// [`FormatError::UnknownFeatures`] : le montage refuse alors le volume
+    /// entier au lieu de se replier sur une génération plus ancienne.
     pub fn decode(
         block: &Block,
         position: u64,
@@ -161,9 +184,11 @@ impl Superblock {
         if r.u32()? != 4096 {
             return Err(FormatError::BadBlockSize);
         }
-        if r.u32()? != 0 {
+        if r.u32()? & !KNOWN_INCOMPAT != 0 {
             return Err(FormatError::UnknownFeatures);
         }
+        let ro_compat = r.u32()?;
+        let compat = r.u32()?;
         let total_blocks = r.u64()?;
         let generation = r.u64()?;
         let uuid = r.array::<16>()?;
@@ -174,7 +199,7 @@ impl Superblock {
         let reserved_blocks = r.u64()?;
         let used_blocks = r.u64()?;
         r.zero_tail()?;
-        if total_blocks != partition_blocks {
+        if total_blocks > partition_blocks {
             return Err(FormatError::BadVolumeSize);
         }
         if generation == 0 {
@@ -190,6 +215,8 @@ impl Superblock {
         }
         let s = Self {
             mirror: want_mirror,
+            ro_compat,
+            compat,
             total_blocks,
             generation,
             uuid,

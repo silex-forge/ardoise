@@ -6,7 +6,7 @@ exploration exhaustive sur un disque simulé ; quotas exacts au bloc ;
 lots atomiques sur plusieurs fichiers ; lecture seule au premier échec ;
 vérification en ligne.
 
-**Version :** tâches → 0.2.k ; fin du jalon → **0.3.0**.
+**Version :** tâches → 0.3.k (après la relecture n° 1) ; fin du jalon → **0.4.0**.
 
 **Taille visée (hors tests) :** `ardoise-core` (écriture) < 2 000 lignes
 de plus ; `ardoise-sim` sans borne (développement) ; outil < 300 de plus.

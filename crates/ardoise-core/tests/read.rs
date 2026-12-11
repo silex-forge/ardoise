@@ -305,22 +305,76 @@ fn mount_report_tells_degraded_copies() {
 }
 
 #[test]
-fn partition_size_must_match() {
+fn a_grown_partition_still_mounts() {
+    // Relecture n° 1, I7 : agrandir la partition laisse le volume à sa taille
+    // (miroirs aux deux derniers blocs du volume), lisible et sain.
     let dev = image(&[("f", b"z")], 128);
-    let mut bigger = MemDevice::new(129);
-    for i in 0..128 {
+    for extra in [1u64, 7, 1000] {
+        let mut bigger = MemDevice::new(128 + extra);
+        for i in 0..128 {
+            let mut b = [0u8; 4096];
+            dev.read_block(i, &mut b).unwrap();
+            *bigger.block_mut(i).unwrap() = b;
+        }
+        let fs = Filesystem::mount(bigger).unwrap();
+        assert_eq!(fs.superblock().total_blocks, 128);
+        assert!(!fs.report().degraded(), "{:?}", fs.report());
+        let (id, _) = fs.resolve(b"f", &mut budget()).unwrap();
+        assert_eq!(read_all(&fs, id), b"z");
+        let r = check(&fs, &CheckLimits::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+    }
+    // Plus petite que le volume : rien ne se monte.
+    let mut smaller = MemDevice::new(127);
+    for i in 0..127 {
         let mut b = [0u8; 4096];
         dev.read_block(i, &mut b).unwrap();
-        *bigger.block_mut(i).unwrap() = b;
+        *smaller.block_mut(i).unwrap() = b;
     }
     assert_eq!(
-        Filesystem::mount(bigger).err(),
+        Filesystem::mount(smaller).err(),
         Some(Error::NoValidSuperblock)
     );
     assert_eq!(
         Filesystem::mount(MemDevice::new(10)).err(),
         Some(Error::NoValidSuperblock)
     );
+}
+
+#[test]
+fn a_newer_format_or_unknown_incompatible_feature_refuses_the_volume() {
+    // Une copie d'une autre version, ou à fonction incompatible inconnue,
+    // même dans la case la plus ancienne : le volume entier est refusé, sans
+    // repli sur une autre génération (relecture n° 1, I4).
+    use ardoise_format::crc32c::crc32c;
+    let dev = image(&[("f", b"z")], 128);
+    for (pos, off, val) in [
+        (1u64, 8usize, 3u8),
+        (127, 8, 3),
+        (1, 20, 1),
+        (127, 23, 0x80),
+    ] {
+        let mut d = dev.clone();
+        let b = d.block_mut(pos).unwrap();
+        b[off] = val;
+        let s = u64::from(crc32c(&b[..4088]));
+        b[4088..].copy_from_slice(&s.to_le_bytes());
+        assert_eq!(
+            Filesystem::mount(d).err(),
+            Some(Error::Unsupported),
+            "bloc {pos}, octet {off}"
+        );
+    }
+    // Lecture seule compatible inconnue : le volume se monte, et le dit.
+    let mut d = dev.clone();
+    for pos in [1u64, 127] {
+        let b = d.block_mut(pos).unwrap();
+        b[24] = 1;
+        let s = u64::from(crc32c(&b[..4088]));
+        b[4088..].copy_from_slice(&s.to_le_bytes());
+    }
+    let fs = Filesystem::mount(d).unwrap();
+    assert!(fs.superblock().read_only_features());
 }
 
 #[test]

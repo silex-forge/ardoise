@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ardoise_core::{
     BlockDevice, Budget, BuildOptions, CheckLimits, CopyState, Dir, Entry, Error, Filesystem,
-    IoError, MemDevice, build, check,
+    IoError, MemDevice, build, check, memory_bound,
 };
 use ardoise_format::{
-    BLOCK_SIZE, Block, DirNode, ExtentNode, OBJ_ROOT, ObjectKind, ObjectNode, Superblock, positions,
+    BLOCK_SIZE, Block, DirNode, ExtentNode, MAX_DOMAINS, OBJ_ROOT, ObjectKind, ObjectNode,
+    Superblock, positions,
 };
 
 use crate::layout::{BlockCount, ItemKind, Layout};
@@ -93,9 +94,10 @@ impl BlockDevice for Counting<'_> {
 #[must_use]
 pub fn sample_image(rng: &mut Rng, objects: usize, large: bool) -> (Dir, MemDevice) {
     let mut tree = forest::tree(rng, objects, 3, large);
-    // Une fois sur huit : nœuds internes de dossier, et parfois un arbre
-    // d'étendues.
-    if rng.one_in(8) {
+    // Une fois sur six : nœuds internes de dossier, et parfois un arbre
+    // d'étendues (assez souvent pour que les greffes de la mutation
+    // structurelle laissent à chaque genre sa part).
+    if rng.one_in(6) {
         let n = 40 + rng.index(120);
         let big = rng.one_in(3);
         forest::widen(rng, &mut tree, n, big);
@@ -159,8 +161,9 @@ pub fn inspect(dev: &MemDevice, tree: &Dir) -> (String, bool) {
         Ok(fs) => fs,
         Err(e) => return (format!("mount:{}", label(&e)), true),
     };
+    // Deux primaires, puis deux miroirs par taille annoncée (au plus deux).
     assert!(
-        counting.reads() <= 4,
+        counting.reads() <= 6,
         "montage : {} lectures",
         counting.reads()
     );
@@ -172,14 +175,18 @@ pub fn inspect(dev: &MemDevice, tree: &Dir) -> (String, bool) {
             .iter()
             .any(|c| matches!(c, CopyState::Invalid(_) | CopyState::Io));
     let limits = CheckLimits {
-        max_blocks_read: 8 * total + 64,
-        max_objects: 1 << 16,
+        max_memory: 1 << 28,
         max_errors: 8,
+        ..CheckLimits::default()
     };
     let before = counting.reads();
     let r = check(&fs, &limits);
     let used = counting.reads() - before;
-    assert!(used <= limits.max_blocks_read, "check : {used} lectures");
+    // Travail et mémoire bornés par la taille du volume, quoi qu'il dise.
+    assert!(used <= 2 * total + 4096, "check : {used} lectures");
+    assert_eq!(used, r.blocks_read, "check : lectures non débitées");
+    let bound = memory_bound(total, r.used_blocks, r.objects, r.directories, MAX_DOMAINS);
+    assert!(r.memory <= bound, "check : {} octets > {bound}", r.memory);
     let mut first = r.errors.first().map(label);
     detected |= !r.errors.is_empty();
     // Lecture de tout ce que l'arborescence d'origine contient.

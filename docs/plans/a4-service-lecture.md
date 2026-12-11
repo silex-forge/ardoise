@@ -5,7 +5,7 @@ et sert des poignées de dossier aux étiquettes sans état ; toute donnée
 est vérifiée à la lecture ; sans disque valide, Silex continue sans
 fichiers. Correspond au jalon 3.3 de Silex.
 
-**Version :** → **0.5.0**.
+**Version :** → **0.6.0**.
 
 **Dépendances :**
 

@@ -3,9 +3,12 @@
 //! souvent, les sommes sont recalculées jusqu'au superbloc.
 
 use ardoise_core::MemDevice;
-use ardoise_format::{BLOCK_SIZE, DirNode, ExtentNode, NodeContent, ObjectNode, radix_entry};
+use ardoise_format::{
+    BLOCK_SIZE, DOMAIN_SIZE, DirNode, ExtentNode, HEADER_SIZE, NodeContent, ObjectNode,
+    RADIX_FANOUT, dir_inner_entry_size, dir_leaf_entry_size, radix_entry,
+};
 
-use crate::layout::{BlockCount, ItemKind, Layout, resum_superblock};
+use crate::layout::{BlockCount, ItemKind, Layout, Parent, resum_superblock};
 use crate::rng::Rng;
 
 /// Champ d'une structure : nom, octet de début dans le bloc, largeur, et
@@ -134,19 +137,23 @@ pub fn superblock_fields(rng: &mut Rng) -> Vec<Field> {
         f("superblock.copies", 13, 1, true),
         f("superblock.reserved", 14, 2, true),
         f("superblock.block_size", 16, 4, true),
-        f("superblock.features", 20, 4, true),
-        f("superblock.total_blocks", 24, 8, true),
-        f("superblock.generation", 32, 8, false),
-        f("superblock.uuid", 40, 16, false),
-        f("superblock.next_object", 120, 8, false),
-        f("superblock.commit_time", 128, 8, false),
-        f("superblock.reserved_blocks", 136, 8, false),
-        f("superblock.used_blocks", 144, 8, true),
-        f("superblock.tail", 152 + 8 * rng.index(491), 8, true),
+        f("superblock.incompat", 20, 4, true),
+        // Lecture seule compatible et compatible : inconnues, elles laissent
+        // monter (en lecture seule pour la première).
+        f("superblock.ro_compat", 24, 4, false),
+        f("superblock.compat", 28, 4, false),
+        f("superblock.total_blocks", 32, 8, true),
+        f("superblock.generation", 40, 8, false),
+        f("superblock.uuid", 48, 16, false),
+        f("superblock.next_object", 128, 8, false),
+        f("superblock.commit_time", 136, 8, false),
+        f("superblock.reserved_blocks", 144, 8, false),
+        f("superblock.used_blocks", 152, 8, true),
+        f("superblock.tail", 160 + 8 * rng.index(491), 8, true),
         f("superblock.checksum", 4088, 8, false),
     ];
-    pointer_fields(ptr_names!("superblock.object_table"), 56, &mut v);
-    pointer_fields(ptr_names!("superblock.space_map"), 88, &mut v);
+    pointer_fields(ptr_names!("superblock.object_table"), 64, &mut v);
+    pointer_fields(ptr_names!("superblock.space_map"), 96, &mut v);
     v
 }
 
@@ -156,12 +163,20 @@ pub fn item_fields(rng: &mut Rng, kind: ItemKind, b: &[u8; BLOCK_SIZE], len: u64
     let mut v = Vec::new();
     match kind {
         ItemKind::ObjectTable | ItemKind::SpaceMap => {
-            let used: Vec<usize> = (0..128u64)
+            if rng.one_in(4) {
+                if kind == ItemKind::ObjectTable {
+                    header_fields(hdr_names!("object_table"), &mut v);
+                } else {
+                    header_fields(hdr_names!("space_map"), &mut v);
+                }
+                return v;
+            }
+            let used: Vec<usize> = (0..RADIX_FANOUT)
                 .filter(|&i| matches!(radix_entry(b, i), Ok(Some(_))))
                 .map(|i| i as usize)
                 .collect();
             if !used.is_empty() && !rng.one_in(4) {
-                let base = rng.pick(&used) * 32;
+                let base = HEADER_SIZE + rng.pick(&used) * 32;
                 if kind == ItemKind::ObjectTable {
                     pointer_fields(ptr_names!("object_table.entry"), base, &mut v);
                 } else {
@@ -173,13 +188,26 @@ pub fn item_fields(rng: &mut Rng, kind: ItemKind, b: &[u8; BLOCK_SIZE], len: u64
                 } else {
                     "space_map.null_entry"
                 };
-                let free: Vec<usize> = (0..128).filter(|i| !used.contains(i)).collect();
+                let free: Vec<usize> = (0..RADIX_FANOUT as usize)
+                    .filter(|i| !used.contains(i))
+                    .collect();
                 if let Some(&i) = free.get(rng.index(free.len().max(1))) {
-                    v.push(f(name, i * 32 + rng.index(32), 1, true));
+                    v.push(f(name, HEADER_SIZE + i * 32 + rng.index(32), 1, true));
                 }
             }
         }
-        ItemKind::Bitmap => v.push(f("bitmap.byte", rng.index(BLOCK_SIZE), 1, true)),
+        ItemKind::Bitmap => {
+            if rng.one_in(4) {
+                header_fields(hdr_names!("bitmap"), &mut v);
+            } else {
+                v.push(f(
+                    "bitmap.byte",
+                    HEADER_SIZE + rng.index(BLOCK_SIZE - HEADER_SIZE),
+                    1,
+                    true,
+                ));
+            }
+        }
         ItemKind::Data => {
             let off = rng.index((len as usize * BLOCK_SIZE).min(BLOCK_SIZE));
             v.push(f("data.byte", off, 1, false));
@@ -202,14 +230,17 @@ pub fn item_fields(rng: &mut Rng, kind: ItemKind, b: &[u8; BLOCK_SIZE], len: u64
             if let Ok(n) = ObjectNode::decode(b) {
                 match &n.content {
                     NodeContent::Inline(d) if kind == ItemKind::DomainNode => {
-                        let base = 96 + 32 * rng.index(d.len() / 32);
+                        let base = 96 + DOMAIN_SIZE * rng.index(d.len() / DOMAIN_SIZE);
                         v.extend([
                             f("domain.limit", base, 8, false),
                             f("domain.usage", base + 8, 8, true),
-                            f("domain.identity", base + 16, 8, false),
-                            f("domain.kind", base + 24, 1, false),
-                            f("domain.reserved", base + 25, 3, true),
-                            f("domain.key", base + 28, 4, true),
+                            f("domain.user", base + 16, 8, false),
+                            f("domain.application", base + 24, 8, false),
+                            f("domain.kind", base + 32, 1, false),
+                            f("domain.cipher", base + 33, 1, true),
+                            f("domain.reserved", base + 34, 2, true),
+                            f("domain.key_slot", base + 36, 4, true),
+                            f("domain.tail", base + 40 + 8 * rng.index(11), 8, true),
                         ]);
                     }
                     NodeContent::Inline(d) => {
@@ -260,27 +291,35 @@ pub fn item_fields(rng: &mut Rng, kind: ItemKind, b: &[u8; BLOCK_SIZE], len: u64
             match DirNode::decode(b) {
                 Ok((_, DirNode::Leaf(list))) => {
                     let k = rng.index(list.len());
-                    let base = 32 + list[..k].iter().map(|e| 10 + e.name.len()).sum::<usize>();
+                    let base = 32
+                        + list[..k]
+                            .iter()
+                            .map(|e| dir_leaf_entry_size(e.name.len()))
+                            .sum::<usize>();
                     let nlen = list[k].name.len();
                     v.extend([
                         f("dir_tree.leaf.object", base, 8, true),
                         f("dir_tree.leaf.kind", base + 8, 1, true),
-                        f("dir_tree.leaf.name_len", base + 9, 1, false),
-                        f("dir_tree.leaf.name", base + 10 + rng.index(nlen), 1, false),
+                        f("dir_tree.leaf.name_len", base + 9, 2, false),
+                        f("dir_tree.leaf.name", base + 11 + rng.index(nlen), 1, false),
                     ]);
                 }
                 Ok((_, DirNode::Inner(list))) => {
                     let k = rng.index(list.len());
-                    let base = 32 + list[..k].iter().map(|(n, _)| 33 + n.len()).sum::<usize>();
+                    let base = 32
+                        + list[..k]
+                            .iter()
+                            .map(|(n, _)| dir_inner_entry_size(n.len()))
+                            .sum::<usize>();
                     let nlen = list[k].0.len();
-                    v.push(f("dir_tree.inner.name_len", base, 1, false));
+                    v.push(f("dir_tree.inner.name_len", base, 2, false));
                     v.push(f(
                         "dir_tree.inner.name",
-                        base + 1 + rng.index(nlen),
+                        base + 2 + rng.index(nlen),
                         1,
                         false,
                     ));
-                    pointer_fields(ptr_names!("dir_tree.inner.child"), base + 1 + nlen, &mut v);
+                    pointer_fields(ptr_names!("dir_tree.inner.child"), base + 2 + nlen, &mut v);
                 }
                 Err(_) => {}
             }
@@ -327,9 +366,57 @@ fn value(rng: &mut Rng, old: &[u8], total: u64, next_object: u64) -> Vec<u8> {
     out
 }
 
+/// Mutation **structurelle** (relecture n° 1, I7) : le pointeur (ou
+/// l'étendue, bloc logique gardé) d'un élément est remplacé par celui d'un
+/// autre, sommes recalculées jusqu'au superbloc. Engendre partages, DAG,
+/// pointeurs croisés et remontants, cycles apparents. Toujours stricte :
+/// l'ancien sous-arbre n'est plus atteint mais reste marqué dans la carte,
+/// le nouveau l'est deux fois — une image saine n'en sort jamais.
+fn graft(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout) -> Option<Mutation> {
+    let slots: Vec<(u64, usize, bool)> = layout
+        .items
+        .values()
+        .filter_map(|it| match it.parent {
+            Parent::Pointer(b, off) => Some((b, off, false)),
+            Parent::Extent(b, off) => Some((b, off, true)),
+            Parent::Superblock(_) => None,
+        })
+        .collect();
+    if slots.len() < 2 {
+        return None;
+    }
+    let (to_block, to_off, to_extent) = *rng.pick(&slots);
+    let (from_block, from_off, from_extent) = *rng.pick(&slots);
+    let src = *dev.block(from_block)?;
+    // Une étendue garde son bloc logique (l'ordre du fichier reste juste) ;
+    // un pointeur reçoit un pointeur, une étendue une étendue.
+    let (start, name) = match (to_extent, from_extent) {
+        (false, false) => (0, "graft.pointer"),
+        (true, true) => (4, "graft.extent"),
+        _ => return None,
+    };
+    let piece = src.get(from_off + start..from_off + 32)?.to_vec();
+    let dst = dev.block_mut(to_block)?;
+    let old = dst.get(to_off + start..to_off + 32)?.to_vec();
+    dst.get_mut(to_off + start..to_off + 32)?
+        .copy_from_slice(&piece);
+    layout.refresh(dev, to_block);
+    Some(Mutation {
+        block: to_block,
+        field: f(name, to_off + start, 32 - start, true),
+        fixup: true,
+        changed: piece != old,
+    })
+}
+
 /// Applique une mutation ciblée à une image saine dont `layout` est la
 /// carte.
 pub fn mutate(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout, next_object: u64) -> Mutation {
+    if rng.one_in(10)
+        && let Some(m) = graft(rng, dev, layout)
+    {
+        return m;
+    }
     let total = dev.block_count_u64();
     let on_sb = rng.one_in(8) || layout.items.is_empty();
     let (block, fields) = if on_sb {

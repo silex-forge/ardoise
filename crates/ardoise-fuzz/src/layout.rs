@@ -97,13 +97,13 @@ impl Layout {
         l.radix(
             dev,
             sb.object_table,
-            Parent::Superblock(56),
+            Parent::Superblock(64),
             ItemKind::ObjectTable,
         );
         l.radix(
             dev,
             sb.space_map,
-            Parent::Superblock(88),
+            Parent::Superblock(96),
             ItemKind::SpaceMap,
         );
         l
@@ -130,7 +130,7 @@ impl Layout {
                 let Ok(Some(child)) = radix_entry(&b, i) else {
                     continue;
                 };
-                let at = Parent::Pointer(p.block, (i as usize) * 32);
+                let at = Parent::Pointer(p.block, 32 + (i as usize) * 32);
                 if p.level > 0 {
                     stack.push((child, at));
                 } else if kind == ItemKind::SpaceMap {

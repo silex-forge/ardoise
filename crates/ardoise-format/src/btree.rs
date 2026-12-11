@@ -16,7 +16,7 @@ use crate::{
 pub enum ExtentNode {
     /// Feuille : 1 à 127 étendues triées.
     Leaf(Vec<Extent>),
-    /// Interne : 1 à 101 couples (premier bloc logique du sous-arbre, enfant).
+    /// Interne : 2 à 101 couples (premier bloc logique du sous-arbre, enfant).
     Inner(Vec<(u32, Pointer)>),
 }
 
@@ -36,20 +36,22 @@ pub struct DirEntry {
 pub enum DirNode {
     /// Feuille : entrées triées par nom.
     Leaf(Vec<DirEntry>),
-    /// Interne : couples (plus petit nom du sous-arbre, enfant).
+    /// Interne : au moins 2 couples (plus petit nom du sous-arbre, enfant).
     Inner(Vec<(Vec<u8>, Pointer)>),
 }
 
-/// Taille d'une entrée de feuille de dossier pour un nom de `len` octets.
+/// Taille d'une entrée de feuille de dossier pour un nom de `len` octets :
+/// objet (8), genre (1), longueur (2), nom.
 #[must_use]
 pub const fn dir_leaf_entry_size(len: usize) -> usize {
-    10usize.saturating_add(len)
+    11usize.saturating_add(len)
 }
 
-/// Taille d'une entrée interne de dossier pour un nom de `len` octets.
+/// Taille d'une entrée interne de dossier pour un nom de `len` octets :
+/// longueur (2), nom, pointeur (32).
 #[must_use]
 pub const fn dir_inner_entry_size(len: usize) -> usize {
-    (1 + POINTER_SIZE).saturating_add(len)
+    (2 + POINTER_SIZE).saturating_add(len)
 }
 
 /// Place disponible pour les entrées d'un nœud.
@@ -63,12 +65,34 @@ fn check_level(level: u8) -> Result<(), FormatError> {
     }
 }
 
-fn check_child(p: &Pointer, kind: BlockKind, level: u8) -> Result<(), FormatError> {
+fn check_child(
+    p: &Pointer,
+    kind: BlockKind,
+    level: u8,
+    generation: u64,
+) -> Result<(), FormatError> {
     if p.kind != kind {
         return Err(FormatError::BadKind);
     }
     if Some(p.level) != level.checked_sub(1) {
         return Err(FormatError::BadLevel);
+    }
+    // Copie sur écriture : un enfant n'est jamais plus jeune que le nœud qui
+    // le désigne (réécrire l'enfant réécrit le chemin jusqu'à la racine).
+    if p.birth > generation {
+        return Err(FormatError::BadBirth);
+    }
+    Ok(())
+}
+
+/// Un nœud interne a au moins deux enfants (un seul : la hauteur est de
+/// trop) et au plus `max`.
+fn check_inner_count(n: usize, max: usize) -> Result<(), FormatError> {
+    if n < 2 {
+        return Err(FormatError::BadEntryCount);
+    }
+    if n > max {
+        return Err(FormatError::NodeOverflow);
     }
     Ok(())
 }
@@ -103,8 +127,9 @@ fn read_header(block: &Block, kind: BlockKind) -> Result<(NodeHeader, usize), Fo
 }
 
 impl ExtentNode {
-    /// Vérifie le nœud, de niveau `level`.
-    pub fn validate(&self, level: u8) -> Result<(), FormatError> {
+    /// Vérifie le nœud, de niveau `level`, écrit à la génération
+    /// `generation`.
+    pub fn validate(&self, level: u8, generation: u64) -> Result<(), FormatError> {
         check_level(level)?;
         match self {
             Self::Leaf(list) => {
@@ -117,17 +142,15 @@ impl ExtentNode {
                 if list.len() > EXTENT_LEAF_MAX {
                     return Err(FormatError::NodeOverflow);
                 }
+                if list.iter().any(|e| e.birth > generation) {
+                    return Err(FormatError::BadBirth);
+                }
                 check_extent_order(list, u64::MAX)
             }
             Self::Inner(list) => {
-                if list.is_empty() {
-                    return Err(FormatError::BadEntryCount);
-                }
-                if list.len() > EXTENT_INNER_MAX {
-                    return Err(FormatError::NodeOverflow);
-                }
+                check_inner_count(list.len(), EXTENT_INNER_MAX)?;
                 for (i, (key, child)) in list.iter().enumerate() {
-                    check_child(child, BlockKind::ExtentTree, level)?;
+                    check_child(child, BlockKind::ExtentTree, level, generation)?;
                     if i > 0 && list.get(i.saturating_sub(1)).is_some_and(|(k, _)| k >= key) {
                         return Err(FormatError::KeysOutOfOrder);
                     }
@@ -139,7 +162,7 @@ impl ExtentNode {
 
     /// Encode le nœud (objet propriétaire, génération d'écriture, niveau).
     pub fn encode(&self, object: u64, generation: u64, level: u8) -> Result<Block, FormatError> {
-        self.validate(level)?;
+        self.validate(level, generation)?;
         let mut b = [0u8; BLOCK_SIZE];
         let count = match self {
             Self::Leaf(l) => l.len(),
@@ -194,7 +217,7 @@ impl ExtentNode {
             Self::Inner(list)
         };
         r.zero_tail()?;
-        node.validate(h.level)?;
+        node.validate(h.level, h.generation)?;
         Ok((h, node))
     }
 }
@@ -218,8 +241,9 @@ fn check_keys<'a>(keys: impl Iterator<Item = (&'a [u8], usize)>) -> Result<(), F
 }
 
 impl DirNode {
-    /// Vérifie le nœud, de niveau `level`.
-    pub fn validate(&self, level: u8) -> Result<(), FormatError> {
+    /// Vérifie le nœud, de niveau `level`, écrit à la génération
+    /// `generation`.
+    pub fn validate(&self, level: u8, generation: u64) -> Result<(), FormatError> {
         check_level(level)?;
         match self {
             Self::Leaf(list) => {
@@ -243,15 +267,13 @@ impl DirNode {
                 }
             }
             Self::Inner(list) => {
-                if list.is_empty() {
-                    return Err(FormatError::BadEntryCount);
-                }
+                check_inner_count(list.len(), usize::MAX)?;
                 check_keys(
                     list.iter()
                         .map(|(n, _)| (n.as_slice(), dir_inner_entry_size(n.len()))),
                 )?;
                 for (_, child) in list {
-                    check_child(child, BlockKind::DirTree, level)?;
+                    check_child(child, BlockKind::DirTree, level, generation)?;
                 }
             }
         }
@@ -260,7 +282,7 @@ impl DirNode {
 
     /// Encode le nœud (objet propriétaire, génération d'écriture, niveau).
     pub fn encode(&self, object: u64, generation: u64, level: u8) -> Result<Block, FormatError> {
-        self.validate(level)?;
+        self.validate(level, generation)?;
         let mut b = [0u8; BLOCK_SIZE];
         let count = match self {
             Self::Leaf(l) => l.len(),
@@ -274,13 +296,13 @@ impl DirNode {
                 for e in list {
                     w.u64(e.object)?;
                     w.u8(e.kind as u8)?;
-                    w.u8(u8::try_from(e.name.len()).map_err(|_| FormatError::BadName)?)?;
+                    w.u16(u16::try_from(e.name.len()).map_err(|_| FormatError::BadName)?)?;
                     w.put(&e.name)?;
                 }
             }
             Self::Inner(list) => {
                 for (name, child) in list {
-                    w.u8(u8::try_from(name.len()).map_err(|_| FormatError::BadName)?)?;
+                    w.u16(u16::try_from(name.len()).map_err(|_| FormatError::BadName)?)?;
                     w.put(name)?;
                     w.put(&Pointer::encode(Some(child)))?;
                 }
@@ -292,7 +314,9 @@ impl DirNode {
     /// Décode et valide un nœud.
     pub fn decode(block: &Block) -> Result<(NodeHeader, Self), FormatError> {
         let (h, n) = read_header(block, BlockKind::DirTree)?;
-        // Une entrée fait au moins 11 octets : borne avant toute allocation.
+        // Une entrée fait au moins 12 octets : borne avant toute allocation.
+        // La longueur d'un nom tient sur 16 bits (place des noms chiffrés,
+        // 5.13) ; lue, elle ne pilote aucune allocation au-delà du bloc.
         if n > NODE_SPACE.checked_div(dir_leaf_entry_size(1)).unwrap_or(0) {
             return Err(FormatError::BadEntryCount);
         }
@@ -303,7 +327,7 @@ impl DirNode {
             for _ in 0..n {
                 let object = r.u64()?;
                 let kind = ObjectKind::from_byte(r.u8()?)?;
-                let len = usize::from(r.u8()?);
+                let len = usize::from(r.u16()?);
                 let name = r.take(len)?.to_vec();
                 list.push(DirEntry { name, object, kind });
             }
@@ -311,7 +335,7 @@ impl DirNode {
         } else {
             let mut list = Vec::with_capacity(n);
             for _ in 0..n {
-                let len = usize::from(r.u8()?);
+                let len = usize::from(r.u16()?);
                 let name = r.take(len)?.to_vec();
                 let child = Pointer::decode(&r.array::<POINTER_SIZE>()?)?
                     .ok_or(FormatError::MissingPointer)?;
@@ -320,7 +344,7 @@ impl DirNode {
             Self::Inner(list)
         };
         r.zero_tail()?;
-        node.validate(h.level)?;
+        node.validate(h.level, h.generation)?;
         Ok((h, node))
     }
 }

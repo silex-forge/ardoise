@@ -5,7 +5,7 @@ de blocs partagé entre fils, des lectures concurrentes mesurées, `check`
 et `scrub` parallèles, et le protocole `silex-proto-fs` 1.0 encodé,
 décodé et fuzzé.
 
-**Version :** → **0.4.0**. **Dépendances :** A.2 ; l'explorateur
+**Version :** → **0.5.0**. **Dépendances :** A.2 ; l'explorateur
 d'entrelacements de Basalte s'il existe en crate (sinon : fils réels et
 propriétés, écart noté).
 

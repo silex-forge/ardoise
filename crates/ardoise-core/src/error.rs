@@ -7,8 +7,13 @@ use ardoise_format::FormatError;
 pub enum Error {
     /// Le périphérique a échoué.
     Io,
-    /// Aucune des quatre copies du superbloc n'est valide.
+    /// Aucune copie du superbloc n'est valide.
     NoValidSuperblock,
+    /// Une copie du superbloc, à somme et signature justes, est d'une autre
+    /// version du format ou porte une fonction incompatible inconnue : le
+    /// volume a été écrit par un logiciel plus récent, et se replier sur une
+    /// génération plus ancienne perdrait ce qu'il a validé.
+    Unsupported,
     /// Un bloc ne respecte pas le format : l'objet concerné est illisible,
     /// le reste du volume ne l'est pas.
     Corrupted {
@@ -29,4 +34,6 @@ pub enum Error {
     InvalidName,
     /// Budget de blocs lus épuisé.
     WorkLimit,
+    /// Plafond de mémoire d'une vérification complète atteint.
+    MemoryLimit,
 }

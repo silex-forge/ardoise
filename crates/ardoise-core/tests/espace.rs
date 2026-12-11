@@ -82,21 +82,30 @@ fn allocated<D: BlockDevice>(fs: &Filesystem<D>, blk: u64) -> bool {
 
 #[test]
 fn every_size_around_leaf_boundaries_builds_a_sane_volume() {
-    let mut sizes = vec![
-        64u64,
-        65,
-        66,
-        MAX_VOLUME_BLOCKS - 2,
-        MAX_VOLUME_BLOCKS - 1,
-        MAX_VOLUME_BLOCKS,
-    ];
+    let mut sizes = vec![64u64, 65, 66];
+    // Les plus grands volumes (2⁴⁰ blocs) dépassent sous Miri le plafond de
+    // durée ; leurs bords sont vérifiés hors de Miri.
+    if !cfg!(miri) {
+        sizes.extend([
+            MAX_VOLUME_BLOCKS - 2,
+            MAX_VOLUME_BLOCKS - 1,
+            MAX_VOLUME_BLOCKS,
+        ]);
+    }
     let multiples: &[u64] = if cfg!(miri) {
         &[1]
     } else {
         &[1, 2, 3, 127, 128, 129, 1 << 20]
     };
     for &k in multiples {
-        for d in [-2i64, -1, 0, 1, 2] {
+        // Sous Miri, les seuls voisins immédiats de chaque bord (le test
+        // complet dépasse le plafond de durée sur une machine chargée).
+        let around: &[i64] = if cfg!(miri) {
+            &[-1, 0, 1]
+        } else {
+            &[-2, -1, 0, 1, 2]
+        };
+        for &d in around {
             sizes.push((k * BITMAP_BITS).checked_add_signed(d).unwrap());
         }
     }

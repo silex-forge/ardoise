@@ -5,7 +5,7 @@ sert `apply`, les domaines (`create_domain_dir`, `clear_domain`), `scrub`
 par pas, et passe en lecture seule au premier échec. Correspond au jalon
 3.4 de Silex.
 
-**Version :** → **0.6.0**.
+**Version :** → **0.7.0**.
 
 **Dépendances :**
 

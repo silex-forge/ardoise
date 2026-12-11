@@ -1,4 +1,4 @@
-//! Structures du format v1 : aller-retour, et refus de chaque règle de la
+//! Structures du format v2 : aller-retour, et refus de chaque règle de la
 //! conception (section 5), à la borne et à la borne + 1.
 
 use ardoise_format::*;
@@ -183,17 +183,23 @@ fn extent_check_against_volume() {
 // ---------------------------------------------------------------- domaine
 
 #[test]
-fn domain_round_trip_and_rules() {
+fn domain_round_trip_layout_and_rules() {
     let d = Domain {
         limit: 100,
         usage: 100,
-        identity: 42,
+        user: 42,
+        application: 0x0102_0304_0506_0708,
         kind: DomainKind::Data,
-        key: 0,
     };
     let b = d.encode();
+    assert_eq!(b.len(), 128);
     assert_eq!(Domain::decode(&b), Ok(d));
-    assert_eq!(b[24], 3);
+    assert_eq!(&b[0..8], &100u64.to_le_bytes());
+    assert_eq!(&b[8..16], &100u64.to_le_bytes());
+    assert_eq!(&b[16..24], &42u64.to_le_bytes());
+    assert_eq!(&b[24..32], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(b[32], 3);
+    assert!(b[33..].iter().all(|&x| x == 0));
     let mut over = d;
     over.usage = 101;
     assert_eq!(
@@ -201,12 +207,27 @@ fn domain_round_trip_and_rules() {
         Err(FormatError::DomainOverLimit)
     );
     let mut b2 = b;
-    b2[24] = 5;
+    b2[32] = 5;
     assert_eq!(Domain::decode(&b2), Err(FormatError::BadDomainKind));
-    for i in 25..32 {
+    // Chiffrement : algorithme et emplacement de clé ; seul « aucun » est
+    // connu.
+    for i in [33usize, 36, 39] {
         let mut b2 = b;
         b2[i] = 1;
-        assert!(Domain::decode(&b2).is_err(), "octet {i}");
+        assert_eq!(
+            Domain::decode(&b2),
+            Err(FormatError::UnknownCipher),
+            "octet {i}"
+        );
+    }
+    for i in [34usize, 35, 40, 47, 48, 100, 127] {
+        let mut b2 = b;
+        b2[i] = 1;
+        assert_eq!(
+            Domain::decode(&b2),
+            Err(FormatError::NonZeroReserved),
+            "octet {i}"
+        );
     }
 }
 
@@ -230,4 +251,48 @@ fn names() {
     }
     assert!(validate_name(b"...").is_ok());
     assert!(validate_name(b".a").is_ok());
+}
+
+/// Mutations v2 de `domain.rs` : le domaine 0 est le système (genre 0,
+/// utilisateur 0, application 0, sans limite), et lui seul.
+#[test]
+fn domain_zero_is_the_system_and_only_it() {
+    let system = Domain {
+        limit: u64::MAX,
+        usage: 3,
+        user: 0,
+        application: 0,
+        kind: DomainKind::System,
+    };
+    assert_eq!(check_domain(0, &system), Ok(()));
+    for bad in [
+        Domain {
+            kind: DomainKind::Data,
+            ..system
+        },
+        Domain { user: 1, ..system },
+        Domain {
+            application: 1,
+            ..system
+        },
+        Domain {
+            limit: u64::MAX - 1,
+            ..system
+        },
+    ] {
+        assert_eq!(
+            check_domain(0, &bad),
+            Err(FormatError::BadSystemDomain),
+            "{bad:?}"
+        );
+    }
+    let app = Domain {
+        limit: 10,
+        usage: 0,
+        user: 1000,
+        application: 7,
+        kind: DomainKind::Data,
+    };
+    assert_eq!(check_domain(1, &app), Ok(()));
+    assert_eq!(check_domain(1, &system), Err(FormatError::BadSystemDomain));
 }
