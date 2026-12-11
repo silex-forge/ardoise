@@ -1,0 +1,239 @@
+//! Superbloc (conception 5.4).
+
+use crate::codec::{Reader, Writer};
+use crate::crc32c::crc32c;
+use crate::radix::radix_capacity;
+use crate::{
+    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, FIRST_USER_OBJECT, FormatError, MAX_RADIX_HEIGHT,
+    MAX_VOLUME_BLOCKS, MIN_VOLUME_BLOCKS, OBJECT_ID_LIMIT, POINTER_SIZE, Pointer, Volume,
+};
+
+/// Signature d'un superbloc.
+pub const MAGIC: [u8; 8] = *b"ARDOISE\0";
+/// Version du format.
+pub const VERSION: u16 = 1;
+/// Algorithme de somme 1 : CRC32C.
+pub const CHECKSUM_CRC32C: u8 = 1;
+/// Début de la somme du superbloc.
+const SUM_OFFSET: usize = BLOCK_SIZE - 8;
+
+/// Superbloc décodé et validé.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Superblock {
+    /// Copie miroir (blocs N − 2, N − 1) plutôt que primaire (0, 1).
+    pub mirror: bool,
+    /// Nombre de blocs du volume.
+    pub total_blocks: u64,
+    /// Génération validée.
+    pub generation: u64,
+    /// UUID du volume.
+    pub uuid: [u8; 16],
+    /// Racine de la table des objets.
+    pub object_table: Pointer,
+    /// Racine de la carte d'espace.
+    pub space_map: Pointer,
+    /// Prochain identifiant d'objet.
+    pub next_object: u64,
+    /// Heure de la validation (ns UTC).
+    pub commit_time: u64,
+    /// Blocs réservés au système et aux validations.
+    pub reserved_blocks: u64,
+    /// Blocs alloués.
+    pub used_blocks: u64,
+}
+
+impl Superblock {
+    /// Case de la génération : 0 si paire, 1 si impaire.
+    #[must_use]
+    pub const fn slot(&self) -> u8 {
+        (self.generation % 2) as u8
+    }
+
+    /// Bloc où cette copie s'écrit.
+    #[must_use]
+    pub fn location(&self) -> u64 {
+        position(self.total_blocks, self.slot(), self.mirror)
+    }
+
+    /// Géométrie du volume monté sur ce superbloc.
+    #[must_use]
+    pub const fn volume(&self) -> Volume {
+        Volume {
+            total_blocks: self.total_blocks,
+            generation: self.generation,
+        }
+    }
+
+    /// Règles propres au contenu (tout sauf la position et la somme).
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if self.total_blocks < MIN_VOLUME_BLOCKS || self.total_blocks > MAX_VOLUME_BLOCKS {
+            return Err(FormatError::BadVolumeSize);
+        }
+        if self.generation == 0 {
+            return Err(FormatError::BadGeneration);
+        }
+        if self.reserved_blocks > self.total_blocks / 2 {
+            return Err(FormatError::BadReservedBlocks);
+        }
+        if self.used_blocks > self.total_blocks {
+            return Err(FormatError::BadUsedBlocks);
+        }
+        let vol = self.volume();
+        let ot = &self.object_table;
+        if ot.level >= MAX_RADIX_HEIGHT {
+            return Err(FormatError::BadLevel);
+        }
+        ot.check(&vol, BlockKind::ObjectTable, ot.level)?;
+        if self.next_object < FIRST_USER_OBJECT
+            || self.next_object > OBJECT_ID_LIMIT
+            || self.next_object > radix_capacity(ot.level.saturating_add(1))
+        {
+            return Err(FormatError::BadNextObject);
+        }
+        let sm = &self.space_map;
+        if sm.level >= MAX_RADIX_HEIGHT
+            || radix_capacity(sm.level.saturating_add(1)).saturating_mul(BITMAP_BITS)
+                < self.total_blocks
+        {
+            return Err(FormatError::BadLevel);
+        }
+        sm.check(&vol, BlockKind::SpaceMap, sm.level)
+    }
+
+    /// Encode le superbloc, somme comprise.
+    pub fn encode(&self) -> Result<Block, FormatError> {
+        self.validate()?;
+        let mut b = [0u8; BLOCK_SIZE];
+        let mut w = Writer::new(&mut b);
+        w.put(&MAGIC)?;
+        w.u16(VERSION)?;
+        w.u8(CHECKSUM_CRC32C)?;
+        w.u8(self.slot())?;
+        w.u8(u8::from(self.mirror))?;
+        w.u8(1)?;
+        w.u16(0)?;
+        w.u32(4096)?;
+        w.u32(0)?;
+        w.u64(self.total_blocks)?;
+        w.u64(self.generation)?;
+        w.put(&self.uuid)?;
+        w.put(&Pointer::encode(Some(&self.object_table)))?;
+        w.put(&Pointer::encode(Some(&self.space_map)))?;
+        w.u64(self.next_object)?;
+        w.u64(self.commit_time)?;
+        w.u64(self.reserved_blocks)?;
+        w.u64(self.used_blocks)?;
+        let sum = crc32c(b.get(..SUM_OFFSET).unwrap_or(&[]));
+        if let Some(tail) = b.get_mut(SUM_OFFSET..) {
+            tail.copy_from_slice(&u64::from(sum).to_le_bytes());
+        }
+        Ok(b)
+    }
+
+    /// Décode la copie lue au bloc `position` d'une partition de
+    /// `partition_blocks` blocs : somme, puis chaque règle.
+    pub fn decode(
+        block: &Block,
+        position: u64,
+        partition_blocks: u64,
+    ) -> Result<Self, FormatError> {
+        let (body, sum) = block.split_at(SUM_OFFSET);
+        let mut rs = Reader::new(sum);
+        if rs.checksum().ok() != Some(crc32c(body)) {
+            return Err(FormatError::BadSuperblockChecksum);
+        }
+        let mut r = Reader::new(body);
+        if r.array::<8>()? != MAGIC {
+            return Err(FormatError::BadMagic);
+        }
+        if r.u16()? != VERSION {
+            return Err(FormatError::BadVersion);
+        }
+        if r.u8()? != CHECKSUM_CRC32C {
+            return Err(FormatError::BadChecksumAlgorithm);
+        }
+        let slot = r.u8()?;
+        let copy = r.u8()?;
+        if r.u8()? != 1 {
+            return Err(FormatError::BadMetadataCopies);
+        }
+        r.zeros(2)?;
+        if r.u32()? != 4096 {
+            return Err(FormatError::BadBlockSize);
+        }
+        if r.u32()? != 0 {
+            return Err(FormatError::UnknownFeatures);
+        }
+        let total_blocks = r.u64()?;
+        let generation = r.u64()?;
+        let uuid = r.array::<16>()?;
+        let object_table = r.array::<POINTER_SIZE>()?;
+        let space_map = r.array::<POINTER_SIZE>()?;
+        let next_object = r.u64()?;
+        let commit_time = r.u64()?;
+        let reserved_blocks = r.u64()?;
+        let used_blocks = r.u64()?;
+        r.zero_tail()?;
+        if total_blocks != partition_blocks {
+            return Err(FormatError::BadVolumeSize);
+        }
+        if generation == 0 {
+            return Err(FormatError::BadGeneration);
+        }
+        let (want_slot, want_mirror) =
+            expected_position(total_blocks, position).ok_or(FormatError::BadSlot)?;
+        if slot > 1 || u64::from(slot) != generation % 2 || slot != want_slot {
+            return Err(FormatError::BadSlot);
+        }
+        if copy > 1 || (copy == 1) != want_mirror {
+            return Err(FormatError::BadCopy);
+        }
+        let s = Self {
+            mirror: want_mirror,
+            total_blocks,
+            generation,
+            uuid,
+            object_table: Pointer::decode(&object_table)?.ok_or(FormatError::MissingPointer)?,
+            space_map: Pointer::decode(&space_map)?.ok_or(FormatError::MissingPointer)?,
+            next_object,
+            commit_time,
+            reserved_blocks,
+            used_blocks,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+/// Bloc d'une copie : case 0 ou 1, primaire ou miroir.
+#[must_use]
+pub fn position(total_blocks: u64, slot: u8, mirror: bool) -> u64 {
+    let base = if mirror {
+        total_blocks.saturating_sub(2)
+    } else {
+        0
+    };
+    base.saturating_add(u64::from(slot & 1))
+}
+
+/// Les quatre positions des superblocs, dans l'ordre (0, 1, N − 2, N − 1).
+#[must_use]
+pub fn positions(total_blocks: u64) -> [u64; 4] {
+    [
+        0,
+        1,
+        total_blocks.saturating_sub(2),
+        total_blocks.saturating_sub(1),
+    ]
+}
+
+/// Case et copie attendues à une position ; `None` si ce n'en est pas une.
+fn expected_position(total_blocks: u64, position: u64) -> Option<(u8, bool)> {
+    match position {
+        0 => Some((0, false)),
+        1 => Some((1, false)),
+        p if p == total_blocks.saturating_sub(2) => Some((0, true)),
+        p if p == total_blocks.saturating_sub(1) => Some((1, true)),
+        _ => None,
+    }
+}

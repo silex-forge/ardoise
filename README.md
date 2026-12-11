@@ -8,12 +8,14 @@ de fichiers `fs` de Silex.
 L'ardoise est la pierre sur laquelle on écrit, et elle se délite en
 feuillets : les instantanés, que le format prépare dès la version 1.
 
-**État : 0.1.0 — projet et conception.** La conception (frontière, modèle
+**État : 0.1.1 — jalon A.1 en cours.** La conception (frontière, modèle
 de menace, idées reprises d'ext4, btrfs, ZFS, bcachefs, XFS, F2FS et APFS,
 format v1 spécifié à l'octet, questions de l'étape 3 tranchées), les
-questions ouvertes et le découpage en jalons sont écrits. **Aucun code
-de système de fichiers n'existe encore** : les crates sont des squelettes
-vides ; le jalon A.1 (format et lecture sur l'hôte) commence.
+questions ouvertes et le découpage en jalons sont écrits. `ardoise-format`
+code le format v1 à l'octet (CRC32C, superblocs, pointeurs, nœuds,
+étendues, radix, arbres B+) et refuse toute règle violée ; le montage, la
+lecture, l'outil hôte et le fuzzing des images (reste du jalon A.1)
+arrivent.
 
 ## Place dans Silex
 

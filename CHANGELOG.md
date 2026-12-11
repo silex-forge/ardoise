@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1 — 2026-12-11 · « Chaque octet à sa place »
+
+Jalon A.1, tâches 1 à 5 : `ardoise-format` code le format v1 à l'octet.
+
+- CRC32C logiciel (8 tables calculées à la compilation, 8 octets par pas) et version bit à bit de référence ; validé contre la RFC 3720 (annexe B.4 : 32 zéros, 32 × `FF`, suites croissante et décroissante, commande READ) et la valeur de contrôle `123456789` ; égalité des deux versions sur toutes les longueurs et toutes les coupures d'un calcul incrémental.
+- Structures : pointeur de 32 octets, en-tête de nœud, étendue, enregistrement de domaine, superbloc (somme, position, case, copie, couverture des radix), nœud d'objet (quatre rangements, règles croisées d'identité, de parent, de taille, d'étendues), blocs de radix et de bits, nœuds d'arbres B+ d'étendues et de dossier, noms.
+- Chaque décodeur vérifie chaque règle de la conception (section 5) et rend une erreur typée (`FormatError`, 43 variantes) ; chaque encodeur valide avant d'écrire. Lecteur et écrivain d'octets bornés (`codec`), aucune indexation ni arithmétique non vérifiée (seule exception : la recherche dans les tables de CRC32C, indice masqué sur un octet, douze fois plus rapide sous Miri).
+- 34 tests : dispositions à l'octet, allers-retours, refus de chaque règle à la borne et à la borne + 1.
+
 ## 0.1.0 — 2026-12-11 · « La pierre et ses feuillets »
 
 Naissance du projet : Ardoise, le système de fichiers de Silex.
