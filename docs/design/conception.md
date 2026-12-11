@@ -306,7 +306,9 @@ Rangements :
   racine (genre 5), nul pour un dossier vide (alors taille = 0).
 
 Genres et rangements : un fichier et la table prennent 0, 1 ou 2 ; un
-dossier prend 3. Taille d'un fichier < 2³² × 4 096 ; d'un dossier ≤ 65 536.
+dossier prend 3. Taille d'un fichier ≤ 2³² × 4 096 octets (au plus 2³² blocs,
+cohérent avec le bloc logique de 32 bits des étendues) ; d'un dossier ≤
+65 536.
 
 ### 5.10 Arbres B+ (genres 4 et 5)
 
@@ -348,9 +350,11 @@ Enregistrement de domaine (32 octets) : `limite u64` (blocs ;
 `u64::MAX` = sans limite), `usage u64` (blocs comptés), `identité u64`
 (attribuée par `permd`, 0 pour le système), `genre u8` (0 système,
 1 `config`, 2 `cache`, 3 `data`, 4 `user`), réservé `3 × u8`, `clé u32`
-(0 en v1 : chiffrement futur). Le domaine 0 est le système, sans limite.
-`usage ≤ limite` ; la taille de la table est un multiple de 32 et au moins
-32. Tout objet ordinaire désigne un domaine existant.
+(0 en v1 : chiffrement futur). Le domaine 0 est le système : genre 0,
+identité 0, limite `u64::MAX` ; aucun autre domaine n'est de genre 0
+(`BadSystemDomain`). `usage ≤ limite` ; la taille de la table est un
+multiple de 32, au moins 32 et au plus 1 Mio (32 768 domaines). Tout objet
+ordinaire désigne un domaine existant.
 
 Réserve (Q-A2) : `r = min(max(2 % de N, 4 096), 262 144, N / 8)` blocs
 (16 Mio ≤ r ≤ 1 Gio sur un volume d'au moins 128 Mio). Seuls le domaine
@@ -371,7 +375,7 @@ peut donc jamais échouer faute de place.
 | Profondeur d'un arbre B+ | 8 | `MAX_TREE_DEPTH` |
 | Nom | 1 à 255 octets | `MAX_NAME_LEN` |
 | Entrées d'un dossier | 65 536 | `MAX_DIR_ENTRIES` |
-| Domaines | 2³² | — |
+| Domaines | 32 768 (table de 1 Mio) | `MAX_DOMAINS` |
 
 ## 6. Cohérence après coupure
 

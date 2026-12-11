@@ -47,6 +47,8 @@ pub const BITMAP_BITS: u64 = 32768;
 pub const MAX_NAME_LEN: usize = 255;
 /// Plus d'entrées dans un dossier.
 pub const MAX_DIR_ENTRIES: u64 = 65536;
+/// Domaines de quota d'un volume, au plus (table de 1 Mio).
+pub const MAX_DOMAINS: u64 = 32768;
 
 /// Taille d'un pointeur.
 pub const POINTER_SIZE: usize = 32;

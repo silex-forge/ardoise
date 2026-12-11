@@ -108,7 +108,7 @@ const USAGE: &str = "usage :
   ardoise mkfs <dossier> <image> [--blocks N] [--uuid HEX32] [--time NS]
   ardoise ls <image> [chemin]
   ardoise cat <image> <chemin>
-  ardoise check <image>";
+  ardoise check <image>     (sortie : 0 sain, 1 corrompu, 2 erreur, 3 superblocs dégradés)";
 
 fn describe(e: Error) -> String {
     match e {
@@ -132,19 +132,46 @@ fn mount(path: &str) -> Result<Filesystem<FileDevice>, String> {
     Filesystem::mount(dev).map_err(|e| format!("{path} : {}", describe(e)))
 }
 
-/// Échappe un nom pour l'affichage : contrôles C0, C1, DEL et contrôles de
-/// direction (U+200E/F, U+202A–U+202E, U+2066–U+2069) deviennent `\u{…}`.
+/// Caractères invisibles ou trompeurs à l'affichage : contrôles C0, C1 et
+/// DEL, toute la catégorie Unicode `Cf` (format : contrôles de direction,
+/// largeur nulle, U+FEFF, U+00AD, étiquettes…), `Zl` et `Zp` (U+2028,
+/// U+2029) et les sélecteurs de variante.
+const HIDDEN: &[(u32, u32)] = &[
+    (0x00, 0x1F),
+    (0x7F, 0x9F),
+    (0xAD, 0xAD),
+    (0x600, 0x605),
+    (0x61C, 0x61C),
+    (0x6DD, 0x6DD),
+    (0x70F, 0x70F),
+    (0x890, 0x891),
+    (0x8E2, 0x8E2),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+    (0xE0100, 0xE01EF),
+];
+
+/// Échappe un nom pour l'affichage : chaque caractère de [`HIDDEN`] et la
+/// barre oblique inverse deviennent `\u{…}`.
 fn escape(name: &[u8]) -> String {
     let s = String::from_utf8_lossy(name);
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         let c = u32::from(ch);
-        let hidden = c < 0x20
-            || (0x7F..=0x9F).contains(&c)
-            || c == 0x200E
-            || c == 0x200F
-            || (0x202A..=0x202E).contains(&c)
-            || (0x2066..=0x2069).contains(&c);
+        let hidden = HIDDEN.iter().any(|&(a, b)| (a..=b).contains(&c));
         if hidden || ch == '\\' {
             out.push_str(&format!("\\u{{{c:x}}}"));
         } else {
@@ -203,8 +230,9 @@ fn cat(args: &[String]) -> Result<ExitCode, String> {
     let mut buf = vec![0u8; 1 << 20];
     let mut offset = 0u64;
     loop {
+        // Un budget par lecture : un fichier sain de toute taille se lit.
         let n = fs
-            .read_at(id, offset, &mut buf, &mut budget)
+            .read_at(id, offset, &mut buf, &mut Budget::new(COMMAND_BUDGET))
             .map_err(|e| format!("{path} : {}", describe(e)))?;
         if n == 0 {
             break;
@@ -239,8 +267,9 @@ fn check_cmd(args: &[String]) -> Result<ExitCode, String> {
         };
         println!("superbloc {name} : {s}");
     }
-    if fs.report().disagreement {
-        println!("attention : un primaire et son miroir diffèrent");
+    let degraded = fs.report().degraded();
+    if degraded {
+        println!("attention : copies de superbloc dégradées (à réparer par scrub)");
     }
     let r = check(&fs, &CheckLimits::default());
     println!(
@@ -253,11 +282,15 @@ fn check_cmd(args: &[String]) -> Result<ExitCode, String> {
     if r.truncated {
         println!("(d'autres erreurs ont été tues)");
     }
-    Ok(if r.errors.is_empty() {
+    // 0 sain ; 1 arbre corrompu ; 3 arbre sain, superblocs dégradés.
+    Ok(if !r.errors.is_empty() {
+        ExitCode::from(1)
+    } else if degraded {
+        println!("arbre sain, superblocs dégradés");
+        ExitCode::from(3)
+    } else {
         println!("sain");
         ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
     })
 }
 
@@ -391,4 +424,36 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
         report.used_blocks
     );
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn invisible_and_misleading_characters_are_escaped() {
+        for c in [
+            '\u{0}',
+            '\u{1f}',
+            '\u{7f}',
+            '\u{9f}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{e0100}',
+        ] {
+            let s = c.to_string();
+            assert_eq!(escape(s.as_bytes()), format!("\\u{{{:x}}}", u32::from(c)));
+        }
+        assert_eq!(escape("été/\\".as_bytes()), "été/\\u{5c}");
+    }
 }

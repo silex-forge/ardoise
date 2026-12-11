@@ -48,7 +48,7 @@ détectée.
 
 ## État, honnêtement
 
-**0.2.1 — jalon A.1 fini : Ardoise lit, elle n'écrit pas encore en ligne.**
+**0.2.2 — jalon A.1 fini : Ardoise lit, elle n'écrit pas encore en ligne.**
 
 | Fait | Pas encore |
 |---|---|
@@ -82,7 +82,10 @@ sain
 
 Puis `ardoise cat ardoise.img design/conception.md` relit un fichier en
 vérifiant la somme de chaque étendue. Abîmez un octet de l'image et
-relancez `check` : il dit quel bloc, quel objet, quelle règle.
+relancez `check` : il dit quel bloc, quel objet, quelle règle. Code de
+sortie : 0 sain, 1 arbre corrompu, 2 image illisible ou commande fautive,
+3 arbre sain mais copies de superbloc dégradées (refusée, illisible, ou
+miroir qui ne dit pas la même chose que son primaire).
 
 ## Chiffres mesurés
 
@@ -121,7 +124,7 @@ sans aucune dépendance tierce ; TDD strict, tests de mutation, fuzzing.
 ./check.sh            # fmt, clippy, tests, doc, no_std, lecteur indépendant, fuzzing court, Miri
 ./check.sh --no-miri  # sans Miri
 scripts/mutations.sh ardoise-format                        # campagne de mutations
-cargo run --release -p ardoise-fuzz -- image --seconds 60  # fuzzing d'images hostiles
+cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- image --seconds 60  # fuzzing d'images hostiles
 cargo run --release -p ardoise-fuzz --bin ardoise-mesure   # débits
 python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendant
 ```

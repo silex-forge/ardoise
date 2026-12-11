@@ -1,7 +1,7 @@
 //! Enregistrement de domaine de quota, 32 octets (conception 5.11).
 
 use crate::codec::{Reader, Writer};
-use crate::{DOMAIN_SIZE, DomainKind, FormatError};
+use crate::{DOMAIN_SIZE, DomainKind, FormatError, MAX_DOMAINS};
 
 /// Domaine de quota : limite et usage en blocs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,4 +58,25 @@ impl Domain {
             .and_then(|()| w.u32(self.key));
         b
     }
+}
+
+/// Règles de la table entière (5.11) : de 1 à [`MAX_DOMAINS`] domaines ; le
+/// domaine 0 est le système (genre système, identité 0, sans limite) ;
+/// aucun autre n'est de genre système.
+pub fn validate_domains(list: &[Domain]) -> Result<(), FormatError> {
+    if list.is_empty() || list.len() as u64 > MAX_DOMAINS {
+        return Err(FormatError::BadSize);
+    }
+    for (i, d) in list.iter().enumerate() {
+        let system = d.kind == DomainKind::System;
+        let ok = if i == 0 {
+            system && d.identity == 0 && d.limit == u64::MAX
+        } else {
+            !system
+        };
+        if !ok {
+            return Err(FormatError::BadSystemDomain);
+        }
+    }
+    Ok(())
 }

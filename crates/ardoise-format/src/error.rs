@@ -90,6 +90,9 @@ pub enum FormatError {
     BadDomainKind,
     /// Usage d'un domaine au-delà de sa limite.
     DomainOverLimit,
+    /// Domaine 0 autre que le système (genre, identité 0, sans limite), ou
+    /// domaine système ailleurs qu'en 0.
+    BadSystemDomain,
     /// Entrées trop grandes pour un nœud (encodage).
     NodeOverflow,
     /// Bloc atteint deux fois depuis le superbloc (vérification complète).

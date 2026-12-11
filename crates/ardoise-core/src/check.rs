@@ -13,9 +13,9 @@ use alloc::vec::Vec;
 
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DOMAIN_SIZE, DirEntry, DirNode, Domain, Extent,
-    ExtentNode, FIRST_USER_OBJECT, FormatError, NodeContent, OBJ_DOMAINS, OBJ_ROOT, ObjectKind,
-    ObjectNode, Pointer, RADIX_FANOUT, bitmap_count, bitmap_get, bitmap_set, blocks_for,
-    check_extent_order, positions, radix_entry,
+    ExtentNode, FIRST_USER_OBJECT, FormatError, MAX_DOMAINS, NodeContent, OBJ_DOMAINS, OBJ_ROOT,
+    ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, bitmap_count, bitmap_get, bitmap_set,
+    blocks_for, check_extent_order, positions, radix_entry, validate_domains,
 };
 
 use crate::fs::{check_bounds, corrupt};
@@ -417,9 +417,12 @@ fn domains<D: BlockDevice>(c: &mut Ctx<'_, D>, nodes: &BTreeMap<u64, ObjectNode>
     let Some(table) = nodes.get(&OBJ_DOMAINS) else {
         return;
     };
+    // Au plus 32 768 domaines (5.12), enregistrements entiers.
     let len = usize::try_from(table.size).unwrap_or(usize::MAX);
-    if len > 1 << 20 {
-        // Plus de 32 768 domaines : hors de ce que la vérification suit.
+    let max = usize::try_from(MAX_DOMAINS)
+        .unwrap_or(0)
+        .saturating_mul(DOMAIN_SIZE);
+    if len > max || len % DOMAIN_SIZE != 0 {
         c.error(corrupt(0, OBJ_DOMAINS)(FormatError::BadSize));
         return;
     }
@@ -436,6 +439,9 @@ fn domains<D: BlockDevice>(c: &mut Ctx<'_, D>, nodes: &BTreeMap<u64, ObjectNode>
             Ok(d) => list.push(d),
             Err(e) => return c.error(corrupt(0, OBJ_DOMAINS)(e)),
         }
+    }
+    if let Err(e) = validate_domains(&list) {
+        return c.error(corrupt(0, OBJ_DOMAINS)(e));
     }
     let mut usage = alloc::vec![0u64; list.len()];
     for n in nodes.values() {

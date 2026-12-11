@@ -153,10 +153,23 @@ fn extent_node_counts_are_decoded_up_to_their_bound() {
     }
 }
 
-/// btree.rs : borne du nombre d'entrées de `DirNode::decode` changée en `==`.
+/// btree.rs : borne du nombre d'entrées de `DirNode::decode` changée en `==`
+/// ou en `>=` (relecture n° 1, m9 : à la borne exacte, l'erreur rendue est
+/// celle du contenu, pas celle du compte).
 #[test]
 fn dir_node_count_beyond_the_space_is_refused_first() {
     let max = u32::try_from(NODE_SPACE / 11).unwrap();
+    for (level, want) in [
+        (0u8, FormatError::BadObjectKind),
+        (1, FormatError::MissingPointer),
+    ] {
+        let b = announced(BlockKind::DirTree, level, max);
+        assert_eq!(
+            DirNode::decode(&b).map(|_| ()),
+            Err(want),
+            "{max} annoncées, niveau {level}"
+        );
+    }
     for n in [max + 1, max + 2, u32::MAX] {
         for level in [0u8, 1] {
             let b = announced(BlockKind::DirTree, level, n);
@@ -431,4 +444,29 @@ fn tree_nodes_beyond_the_depth_limit_are_refused() {
         inner.encode(40, 3, MAX_TREE_DEPTH).map(|_| ()),
         Err(FormatError::BadLevel)
     );
+}
+
+/// domain.rs : bornes de `validate_domains` (relecture n° 1, I3) : de 1 à
+/// 32 768 domaines.
+#[test]
+fn domain_table_holds_one_to_32768_domains() {
+    let system = Domain {
+        limit: u64::MAX,
+        usage: 0,
+        identity: 0,
+        kind: DomainKind::System,
+        key: 0,
+    };
+    let user = Domain {
+        limit: 0,
+        kind: DomainKind::User,
+        ..system
+    };
+    let mut list = vec![system];
+    list.resize(usize::try_from(MAX_DOMAINS).unwrap(), user);
+    assert_eq!(validate_domains(&list), Ok(()));
+    list.push(user);
+    assert_eq!(validate_domains(&list), Err(FormatError::BadSize), "32769");
+    assert_eq!(validate_domains(&[]), Err(FormatError::BadSize), "vide");
+    assert_eq!(validate_domains(&[system]), Ok(()));
 }

@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+default-run = "ardoise-fuzz"
 
 [dependencies]
 ardoise-core = { path = "../ardoise-core" }

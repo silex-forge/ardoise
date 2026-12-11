@@ -29,7 +29,7 @@ mod volume;
 pub use btree::{
     DirEntry, DirNode, ExtentNode, NODE_SPACE, dir_inner_entry_size, dir_leaf_entry_size,
 };
-pub use domain::Domain;
+pub use domain::{Domain, validate_domains};
 pub use error::FormatError;
 pub use extent::Extent;
 pub use header::NodeHeader;

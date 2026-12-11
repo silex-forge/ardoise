@@ -11,7 +11,7 @@ use ardoise_format::{
     EXTENT_INNER_MAX, EXTENT_LEAF_MAX, Extent, ExtentNode, FIRST_USER_OBJECT, FormatError,
     MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS,
     MIN_VOLUME_BLOCKS, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind,
-    ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set_range, blocks_for,
+    ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for,
     dir_inner_entry_size, dir_leaf_entry_size, encode_radix, radix_height_for, validate_name,
 };
 
@@ -515,8 +515,13 @@ fn space_map<D: BlockDeviceMut>(
         let base = leaf.saturating_mul(BITMAP_BITS);
         let rel = |blk: u64| blk.saturating_sub(base);
         bitmap_set_range(&mut b, 0, rel(end));
-        if total.saturating_sub(2) >= base {
-            bitmap_set_range(&mut b, rel(total.saturating_sub(2)), rel(total));
+        // Les deux miroirs peuvent tomber dans deux feuilles différentes
+        // (N − 1 multiple de 32 768) : chaque feuille pose ceux qu'elle
+        // couvre (`bitmap_set` ignore un bit hors de la feuille).
+        for blk in [total.saturating_sub(2), total.saturating_sub(1)] {
+            if let Some(i) = blk.checked_sub(base) {
+                bitmap_set(&mut b, i, true);
+            }
         }
         leaves.push((leaf, w.meta(&b, BlockKind::Bitmap, 0)?));
     }
@@ -530,9 +535,11 @@ fn space_map<D: BlockDeviceMut>(
 /// Feuilles de la carte qui ont au moins un bit à 1.
 fn leaf_set(end: u64, total: u64) -> Vec<u64> {
     let mut v: Vec<u64> = (0..end.div_ceil(BITMAP_BITS)).collect();
-    let last = total.saturating_sub(2) / BITMAP_BITS;
-    if v.last() != Some(&last) {
-        v.push(last);
+    for blk in [total.saturating_sub(2), total.saturating_sub(1)] {
+        let leaf = blk / BITMAP_BITS;
+        if v.last() < Some(&leaf) {
+            v.push(leaf);
+        }
     }
     v
 }

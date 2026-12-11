@@ -45,6 +45,19 @@ pub struct MountReport {
     pub disagreement: bool,
 }
 
+impl MountReport {
+    /// Volume dégradé, à réparer par `scrub` : une copie refusée ou
+    /// illisible, ou un primaire et son miroir qui ne disent pas la même
+    /// chose (contenus différents, génération différente, l'un écrit et
+    /// l'autre vide).
+    #[must_use]
+    pub fn degraded(&self) -> bool {
+        let [p0, p1, m0, m1] = self.copies;
+        let broken = |c: CopyState| matches!(c, CopyState::Invalid(_) | CopyState::Io);
+        self.disagreement || self.copies.into_iter().any(broken) || p0 != m0 || p1 != m1
+    }
+}
+
 /// Métadonnées d'un objet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {
@@ -560,6 +573,11 @@ impl<D: BlockDevice> Filesystem<D> {
                 return Err(Error::NotADirectory);
             }
             cur = self.lookup(cur.0, comp, budget)?;
+        }
+        // Le genre rendu est celui du nœud, pas seulement celui de l'entrée
+        // (5.10 : ils doivent être égaux).
+        if cur.0 != OBJ_ROOT && self.node(cur.0, budget)?.kind != cur.1 {
+            return Err(corrupt(0, cur.0)(FormatError::BadObjectKind));
         }
         Ok(cur)
     }

@@ -269,6 +269,41 @@ fn mount_picks_the_highest_valid_copy() {
     assert!(fs.report().disagreement);
 }
 
+/// Relecture n° 1, m5 : `check` compare les copies ; une copie refusée,
+/// illisible, divergente ou en retard sur son jumeau dégrade le volume.
+#[test]
+fn mount_report_tells_degraded_copies() {
+    use CopyState::{Empty, Invalid, Io, Valid};
+    let report = |copies, disagreement| MountReport {
+        copies,
+        disagreement,
+    };
+    let bad = Invalid(FormatError::BadMagic);
+    for (copies, disagreement, want) in [
+        ([Empty, Valid(1), Empty, Valid(1)], false, false),
+        ([Valid(2), Valid(1), Valid(2), Valid(1)], false, false),
+        ([Valid(2), Valid(1), Valid(2), Valid(1)], true, true),
+        ([Empty, bad, Empty, Valid(1)], false, true),
+        ([Empty, Valid(1), Empty, bad], false, true),
+        ([Io, Valid(1), Empty, Valid(1)], false, true),
+        ([Empty, Valid(1), Io, Valid(1)], false, true),
+        // Primaire et miroir illisibles tous deux : égaux entre eux, mais
+        // dégradés.
+        ([Io, Valid(1), Io, Valid(1)], false, true),
+        ([bad, Valid(1), bad, Valid(1)], false, true),
+        ([Valid(2), Valid(1), Empty, Valid(1)], false, true),
+        ([Empty, Valid(1), Valid(2), Valid(1)], false, true),
+        ([Valid(2), Valid(1), Valid(4), Valid(1)], false, true),
+        ([Empty, Valid(3), Empty, Valid(1)], false, true),
+    ] {
+        assert_eq!(
+            report(copies, disagreement).degraded(),
+            want,
+            "{copies:?} {disagreement}"
+        );
+    }
+}
+
 #[test]
 fn partition_size_must_match() {
     let dev = image(&[("f", b"z")], 128);
