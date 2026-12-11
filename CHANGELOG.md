@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-11 · « La vitrine »
+
+Le dépôt devient public : README refait, première intégration continue verte.
+
+- README : ce qu'est Ardoise, ce qu'elle reprend d'ext4, de btrfs et de ZFS et ce qu'elle écarte (journal, clés hachées, déduplication, liens), état honnête (lecture seulement), essai de l'outil en trois commandes, chiffres mesurés.
+- Intégration continue : la première exécution (0.2.0) est entièrement verte ; tag `v0.2.0` et sa publication.
+- Miri : `read_at_offsets_and_end_of_file` passe de 414 s à 140 s sous Miri (plafond de 300 s en intégration continue). Sous Miri, il garde un fichier par forme (vide, en ligne, une étendue, deux étendues) et les positions qui franchissent une frontière de bloc, d'étendue ou de fin ; `gros` et `d/été.txt` restent relus en entier sous Miri par `round_trip_every_file`, et les débuts de lecture 1, 4 096, 65 536 et `len / 2` sont des positions intérieures que 4 095, 4 097 et 65 535 franchissent déjà. Hors Miri, rien ne change.
+
 ## 0.2.0 — 2026-12-11 · « La pierre se lit »
 
 Fin du jalon A.1 (format et lecture, sur l'hôte) : vecteurs figés, lecteur indépendant, mesures, campagnes de mutations.

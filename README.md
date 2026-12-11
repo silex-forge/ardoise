@@ -1,83 +1,127 @@
 # Ardoise
 
-Ardoise est le **système de fichiers du système d'exploitation Silex** :
-son format sur disque, son cœur (montage, lecture vérifiée, copie sur
-écriture, lots atomiques, quotas), son outil hôte et, à terme, le service
-de fichiers `fs` de Silex.
+**Le système de fichiers de Silex : chaque bloc vérifié, chaque coupure
+survécue, chaque image traitée en ennemie.**
+
+Ardoise est le système de fichiers du système d'exploitation
+[Silex](https://github.com/silex-forge/silex), un micro-noyau à capacités écrit
+en Rust. Elle range tout l'arbre en **copie sur écriture** : rien n'est
+jamais réécrit en place, sauf le superbloc ; un volume est toujours dans
+une génération validée, l'ancienne ou la nouvelle, jamais entre les deux.
+Pas de journal à rejouer, pas de `fsck` après une coupure.
 
 L'ardoise est la pierre sur laquelle on écrit, et elle se délite en
 feuillets : les instantanés, que le format prépare dès la version 1.
 
-**État : 0.2.0 — jalon A.1 fini (format et lecture, sur l'hôte).**
-`ardoise-format` code le format v1 à l'octet ; `ardoise-core` monte un
-volume (quatre copies du superbloc), lit fichiers et dossiers en
-vérifiant chaque somme sous un budget de blocs lus, construit une image
-hors ligne et vérifie un volume entier ; l'outil `ardoise` fait `mkfs`,
-`ls`, `cat` et `check` ; `ardoise-fuzz` mute chaque champ de chaque
-structure d'images saines et prouve l'absence de panique, le travail et
-l'allocation bornés ; une image de référence figée est relue à l'identique
-par un lecteur Python indépendant. **Rien n'écrit encore en ligne** : la
-copie sur écriture, les lots atomiques, les quotas et la preuve des
-coupures sont le jalon A.2 ; il n'y a pas encore de cache (A.3), ni de
-service sur Silex (A.4).
+## Ce qu'elle reprend, ce qu'elle écarte
+
+Ardoise n'invente presque rien : elle choisit dans quarante ans de
+systèmes de fichiers, et dit pourquoi
+([conception, section 3](docs/design/conception.md#3-idées-reprises-de-lexistant)).
+
+| Idée | Vient de | Dans Ardoise |
+|---|---|---|
+| Copie sur écriture de tout l'arbre | ZFS, btrfs | **oui** : la cohérence après coupure par construction |
+| Somme dans le **pointeur parent** | ZFS | **oui** : une écriture déchirée, perdue ou mal dirigée se voit, CRC32C partout |
+| Génération de naissance dans chaque pointeur | ZFS (« birth txg ») | **oui** : instantanés et `scrub` incrémental possibles sans changer le format |
+| Étendues | ext4, XFS | **oui**, de 16 blocs au plus, chacune avec sa somme |
+| Superblocs multiples | ext4, btrfs | **oui** : deux cases alternées et leurs miroirs en fin de volume |
+| Données courtes dans le nœud | ext4 (`inline_data`), btrfs | **oui**, jusqu'à 3 072 octets |
+| Réserve d'espace | btrfs, ext4 | **oui** : 2 %, pour qu'une suppression passe toujours |
+| Quotas par projet | XFS, btrfs | **oui**, en *domaines* comptés exactement au bloc |
+| Journal | ext3/4, XFS | **non** : la copie sur écriture le rend inutile |
+| Clés de dossier hachées | ext4 (`htree`), btrfs | **non** : la clé est le nom lui-même, aucune collision fabriquée |
+| Déduplication | ZFS | **non** : sa table coûte trop de mémoire pour ce qu'elle rend |
+| Liens physiques et symboliques | Unix | **non** : une poignée de dossier confine par construction |
+| `.` et `..` côté serveur | Unix | **non** : aucun chemin ne remonte |
+
+## Une image est une entrée hostile
+
+Une somme juste n'authentifie rien : n'importe qui peut fabriquer une
+image dont les sommes concordent. Ardoise vérifie donc **chaque** champ,
+borne chaque descente par un niveau qui décroît strictement, débite chaque
+lecture d'un budget, et n'alloue jamais en proportion d'une valeur lue.
+Le banc `ardoise-fuzz` mute 107 champs d'images saines (sommes
+recalculées pour atteindre les contrôles profonds) et exige : jamais de
+panique, travail et mémoire bornés, toute mutation d'un champ strict
+détectée.
+
+## État, honnêtement
+
+**0.2.1 — jalon A.1 fini : Ardoise lit, elle n'écrit pas encore en ligne.**
+
+| Fait | Pas encore |
+|---|---|
+| format v1 à l'octet (`ardoise-format`), décodeurs stricts | écriture en ligne, lots atomiques, quotas, preuve des coupures (A.2) |
+| montage sur quatre copies du superbloc, lecture vérifiée sous budget | cache des blocs et des dossiers (A.3) |
+| construction d'image hors ligne (`mkfs`), vérification complète (`check`) | service `fs` sur Silex (A.4, A.5) |
+| fuzzing d'images hostiles, mutations, Miri | instantanés (A.6) |
+| image de référence figée, relue à l'identique par un lecteur Python indépendant | CRC32C matériel |
+
+## Essayer en trois commandes
+
+Il faut Rust 1.96 (la chaîne est fixée par `rust-toolchain.toml`).
+
+```sh
+cargo run --release -p ardoise -- mkfs docs ardoise.img   # une image du dossier docs
+cargo run --release -p ardoise -- ls ardoise.img design   # lister
+cargo run --release -p ardoise -- check ardoise.img       # tout relire, tout vérifier
+```
+
+```text
+ardoise.img : 137 blocs (548 Kio), 13 objets, 35 blocs utilisés
+d                design
+d                plans
+-         32702  conception.md
+-          2953  questions-ouvertes.md
+volume : 137 blocs, génération 1, 35 blocs utilisés, réserve 17
+…
+13 objets, 9 fichiers, 3 dossiers, 51967 octets, 35 blocs atteints, 31 blocs lus
+sain
+```
+
+Puis `ardoise cat ardoise.img design/conception.md` relit un fichier en
+vérifiant la somme de chaque étendue. Abîmez un octet de l'image et
+relancez `check` : il dit quel bloc, quel objet, quelle règle.
+
+## Chiffres mesurés
+
+`ardoise-mesure`, profil release, volume de 64 Mio en mémoire, sur une
+machine partagée (deux cœurs, `nice`) : ordres de grandeur, pas un banc.
+
+| Mesure | Résultat |
+|---|---|
+| CRC32C logiciel | ≈ 680 Mio/s |
+| `mkfs` (64 Mio, 2 000 petits fichiers) | 0,16 s, ≈ 410 Mio/s |
+| lecture séquentielle, chaque étendue vérifiée | ≈ 380 Mio/s |
+| `check` complet (18 427 blocs) | 0,15 s, ≈ 470 Mio/s |
+| recherche dans un dossier de 2 000 entrées | 83 µs, sans cache — le point faible, traité par le cache de dossiers |
+| taille du code hors tests | ≈ 3 400 lignes, pour une cible de 5 500 avec l'écriture |
+| tests | 96, tous aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
 
 ## Place dans Silex
 
-Silex est un système d'exploitation en Rust à micro-noyau à capacités
-(x86_64, UEFI), découpé en projets à noms de pierres, chacun dans son
-dépôt :
+Silex est découpé en projets à noms de pierres, chacun dans son dépôt :
+Silex (l'assemblage), Basalte (le noyau), Galet (le chargeur), Jaspe (la
+boîte à outils graphique), Pyrite (le compilateur et la bibliothèque
+standard), Géode (les applications) et **Ardoise** (les fichiers).
 
-| Projet | Rôle |
-|---|---|
-| Silex | le système qui assemble |
-| Basalte | le noyau |
-| Galet | le chargeur de démarrage |
-| Jaspe | la boîte à outils graphique |
-| Pyrite | le compilateur Rust et la bibliothèque standard |
-| Géode | le répertoire d'applications |
-| **Ardoise** | le système de fichiers |
-
-Ardoise tient le format, le cœur, l'outil hôte, le service `fs` et son
-protocole `silex-proto-fs`. Elle ne décide pas **qui** reçoit quel
-dossier (c'est `permd`, dans Silex) : elle fournit le mécanisme
-(poignées de dossier, domaines de quota). La table de partitions et le
-service de blocs sont dans Silex.
-
-## Principes
+Ardoise tient le format, le cœur, l'outil hôte et, à terme, le service
+`fs` et son protocole. Elle ne décide pas **qui** reçoit quel dossier
+(c'est `permd`, dans Silex) : elle fournit le mécanisme (poignées de
+dossier, domaines de quota).
 
 Priorités, dans l'ordre : **sécurité, performance, légèreté, qualité,
-stabilité, beauté**.
-
-- **Copie sur écriture** de tout l'arbre : un volume est toujours dans une
-  génération validée, l'ancienne ou la nouvelle, jamais entre les deux ;
-  ni journal à rejouer, ni `fsck` après une coupure.
-- **Sommes partout** : CRC32C de chaque bloc de métadonnées rangé dans le
-  pointeur parent, et de chaque étendue de données (≤ 64 Kio) ; une
-  corruption rend `Corrupted`, jamais des données fausses.
-- **Une image est une entrée hostile** : une somme juste n'authentifie
-  rien ; chaque champ est vérifié, chaque descente est bornée par un
-  niveau qui décroît strictement, chaque opération a un budget de blocs
-  lus ; jamais de panique.
-- **Pas de chemin côté serveur** : un nom n'est jamais `.` ni `..` ; une
-  poignée de dossier confine par construction ; pas de liens.
-- **Quotas par application** : domaines comptés au bloc, réserve de 2 %
-  pour que la suppression passe toujours.
-- Bibliothèques `no_std` + `alloc`, sans `unsafe`, sans aucune dépendance
-  tierce ; TDD strict, tests de mutation, fuzzing des images hostiles,
-  exploration des coupures.
+stabilité, beauté**. Bibliothèques `no_std` + `alloc`, sans `unsafe`,
+sans aucune dépendance tierce ; TDD strict, tests de mutation, fuzzing.
 
 ## Construire et vérifier
 
 ```sh
-./check.sh            # fmt, clippy, tests, doc, no_std, fuzzing court, Miri
+./check.sh            # fmt, clippy, tests, doc, no_std, lecteur indépendant, fuzzing court, Miri
 ./check.sh --no-miri  # sans Miri
-scripts/mutations.sh ardoise-format   # campagne de mutations
-
-cargo run --release -p ardoise -- mkfs <dossier> image.img
-cargo run --release -p ardoise -- ls image.img [chemin]
-cargo run --release -p ardoise -- cat image.img <chemin>
-cargo run --release -p ardoise -- check image.img
-cargo run --release -p ardoise-fuzz -- image --seconds 60
+scripts/mutations.sh ardoise-format                        # campagne de mutations
+cargo run --release -p ardoise-fuzz -- image --seconds 60  # fuzzing d'images hostiles
 cargo run --release -p ardoise-fuzz --bin ardoise-mesure   # débits
 python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendant
 ```

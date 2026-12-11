@@ -78,26 +78,42 @@ fn root_listing_is_sorted_by_bytes() {
     assert_eq!(st.kind, ObjectKind::Directory);
 }
 
+/// Lectures à des positions choisies. Sous Miri (plafond de 300 s en
+/// intégration continue), chaque lecture vérifie une étendue de 64 Kio :
+/// on garde un fichier par forme (vide, en ligne, une étendue, deux
+/// étendues) et les positions qui franchissent une frontière. Les formes
+/// écartées restent couvertes sous Miri : `gros` et `d/été.txt` sont relus
+/// en entier par `round_trip_every_file` ; les positions 1, 4 096, 65 536
+/// et `len / 2` sont des débuts de lecture à l'intérieur d'un bloc ou d'une
+/// étendue que 4 095, 4 097 et 65 535 franchissent déjà.
 #[test]
 fn read_at_offsets_and_end_of_file() {
     let (dev, files) = sample();
     let fs = Filesystem::mount(dev).unwrap();
+    let light = ["vide", "un", "ligne3072", "etendue3073", "d/sous/profond"];
     for (path, content) in &files {
+        if cfg!(miri) && !light.contains(&path.as_str()) {
+            continue;
+        }
         let (id, _) = fs.resolve(path.as_bytes(), &mut budget()).unwrap();
         let len = content.len();
-        let points = [
-            0,
-            1,
-            4095,
-            4096,
-            4097,
-            65535,
-            65536,
-            len / 2,
-            len.saturating_sub(1),
-            len,
-            len + 1,
-        ];
+        let points: Vec<usize> = if cfg!(miri) {
+            vec![0, 4095, 4097, 65535, len.saturating_sub(1), len, len + 1]
+        } else {
+            vec![
+                0,
+                1,
+                4095,
+                4096,
+                4097,
+                65535,
+                65536,
+                len / 2,
+                len.saturating_sub(1),
+                len,
+                len + 1,
+            ]
+        };
         for &off in &points {
             let mut buf = vec![0xEEu8; 9000];
             let n = fs.read_at(id, off as u64, &mut buf, &mut budget()).unwrap();
