@@ -1,0 +1,9 @@
+# Chaîne stable d'Ardoise (fmt, clippy, tests), la même que les projets frères.
+# Miri passe par la chaîne nocturne figée de check.sh (MIRI_TOOLCHAIN,
+# nightly-2026-12-06).
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy"]
+# Cible sans `std` : la porte de qualité y construit les bibliothèques.
+targets = ["x86_64-unknown-none"]
+profile = "minimal"

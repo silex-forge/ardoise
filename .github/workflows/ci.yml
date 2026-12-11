@@ -1,0 +1,82 @@
+# Intégration continue d'Ardoise : les mêmes étapes que ./check.sh, en
+# travaux parallèles (vérifications sur la chaîne stable ; Miri sur la
+# chaîne nocturne figée, un travail par crate, 20 minutes au plus chacun).
+name: CI
+
+# Pas de déclencheur sur les tags : un tag ne se pose que sur un SHA déjà
+# vert de main, le refaire coûterait des minutes pour rien.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Une exécution remplacée par une plus récente sur la même référence est
+# annulée.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Chaîne nocturne figée qui porte Miri : la même que dans check.sh.
+  MIRI_TOOLCHAIN: nightly-2026-12-06
+
+jobs:
+  check:
+    name: fmt, clippy, tests, doc, no_std, fuzzing court
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      # Sans argument, rustup installe la chaîne de rust-toolchain.toml
+      # (1.96.0, rustfmt, clippy, cible x86_64-unknown-none).
+      - name: Chaîne de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: ./check.sh --no-miri
+        env:
+          CARGO_BUILD_JOBS: "4"
+          RUST_TEST_THREADS: "4"
+          FUZZ_JOBS: "4"
+        run: ./check.sh --no-miri
+
+  miri:
+    name: Miri (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    # Un travail par crate : chacun reste sous 20 minutes (plafond par test
+    # dans check.sh, MIRI_TEST_SECONDS).
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [ardoise-format, ardoise-core]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne nocturne et Miri
+        run: |
+          rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
+          cargo "+$MIRI_TOOLCHAIN" miri setup
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: miri-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: ./check.sh --miri-only ${{ matrix.crate }}
+        env:
+          REQUIRE_MIRI: "1"
+          MIRI_JOBS: "4"
+          MIRI_TEST_SECONDS: "300"
+        run: ./check.sh --miri-only "${{ matrix.crate }}"

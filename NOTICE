@@ -1,0 +1,13 @@
+Ardoise
+Copyright (c) les auteurs d'Ardoise — MIT OR Apache-2.0
+(voir LICENSE-MIT et LICENSE-APACHE)
+
+Ardoise est le système de fichiers du système Silex. Ce dépôt contient son
+code (crates sous `crates/`), sa documentation et ses vecteurs de test. Il
+ne copie aucun code tiers et n'a aucune dépendance tierce, ni à
+l'exécution ni pour les tests : CRC32C est écrit dans le dépôt (table
+calculée à la compilation) et validé contre les valeurs publiques de la
+RFC 3720 (annexe B.4) et la valeur de contrôle du catalogue de CRC de
+référence. Les systèmes de fichiers et travaux cités (ext4, btrfs, ZFS,
+bcachefs, XFS, F2FS, APFS, Fuchsia, Redox, Plan 9, articles d'OSDI et
+d'ATC) le sont par référence, sans copie de leur code.

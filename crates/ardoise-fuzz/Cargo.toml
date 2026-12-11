@@ -1,0 +1,15 @@
+[package]
+name = "ardoise-fuzz"
+description = "Propriétés, fuzzing déterministe d'images hostiles et mesures d'Ardoise sur l'hôte"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ardoise-core = { path = "../ardoise-core" }
+ardoise-format = { path = "../ardoise-format" }
+
+[lints]
+workspace = true

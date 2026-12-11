@@ -1,0 +1,15 @@
+# Construction Rust
+/target/
+**/*.rs.bk
+
+# Campagnes de mutations
+/mutants.out*/
+
+# Images produites localement par l'outil ou les mesures
+/*.img
+
+# Éditeurs et système
+.idea/
+.vscode/
+*.swp
+.DS_Store

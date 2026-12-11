@@ -1,0 +1,15 @@
+[package]
+name = "ardoise"
+description = "Outil hôte d'Ardoise : créer, lister, lire et vérifier une image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ardoise-core = { path = "../ardoise-core" }
+ardoise-format = { path = "../ardoise-format" }
+
+[lints]
+workspace = true

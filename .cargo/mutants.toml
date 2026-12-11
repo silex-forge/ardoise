@@ -1,0 +1,6 @@
+# Campagne de mutations (règles communes, porte de qualité) :
+#   taskset -c 12-15 nice -n 15 cargo mutants -p ardoise-format -j 2
+#   taskset -c 12-15 nice -n 15 cargo mutants -p ardoise-core -j 2
+# Seuls les tests de la crate mutée comptent (pas --test-workspace) : une
+# mutation qu'aucun test de la crate ne tue est une lacune de ses tests.
+additional_cargo_args = ["--all-features"]

@@ -1,0 +1,44 @@
+# Ardoise : système de fichiers de Silex.
+# Les bibliothèques sont pures (`no_std` + `alloc`, sans `unsafe`) et
+# testées sur l'hôte. Aucune dépendance tierce, ni à l'exécution ni pour
+# les tests.
+[workspace]
+resolver = "3"
+members = [
+    "crates/ardoise",
+    "crates/ardoise-core",
+    "crates/ardoise-format",
+    "crates/ardoise-fuzz",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.96"
+publish = false
+
+# `unsafe_code` est refusé partout ; les bibliothèques le verrouillent en plus
+# par `#![forbid(unsafe_code)]` dans leur source.
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+
+# Les tests gardent les vérifications de débordement : toute arithmétique
+# fautive panique pendant les propriétés et le fuzzing au lieu de boucler.
+[profile.test]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true
+debug = 1
