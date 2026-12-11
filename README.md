@@ -56,13 +56,13 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.3.0 — format v2 : Ardoise lit, elle n'écrit pas encore en ligne.**
+**0.3.1 — format v2 : Ardoise lit, elle n'écrit pas encore en ligne.**
 
 | Fait | Pas encore |
 |---|---|
 | format v2 à l'octet (`ardoise-format`), décodeurs stricts, bits de fonctionnalité | écriture en ligne, lots atomiques, quotas, preuve des coupures (A.2) |
 | montage sur quatre copies du superbloc, lecture vérifiée sous budget | cache des blocs et des dossiers (A.3) |
-| construction d'image hors ligne (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
+| construction d'image hors ligne en flux (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
 | fuzzing d'images hostiles, mutations, Miri | instantanés (A.6) |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | CRC32C matériel |
 | place du chiffrement par utilisateur × application réservée (contenus et noms), refusée tant qu'il n'est pas écrit | chiffrement authentifié (jalon 3.9 de Silex) |
@@ -90,7 +90,7 @@ sain
 Puis `ardoise cat ardoise.img design/conception.md` relit un fichier en
 vérifiant la somme de chaque étendue. Abîmez un octet de l'image et
 relancez `check` : il dit quel bloc, quel objet, quelle règle. Code de
-sortie : 0 sain, 1 arbre corrompu, 2 image illisible ou commande fautive,
+sortie : 0 sain, 1 arbre corrompu, 2 image illisible, commande fautive ou sortie fermée,
 3 arbre sain mais copies de superbloc dégradées (refusée, illisible, ou
 miroir qui ne dit pas la même chose que son primaire).
 
@@ -103,11 +103,12 @@ machine partagée (deux cœurs, `nice`) : ordres de grandeur, pas un banc.
 |---|---|
 | CRC32C logiciel | ≈ 730 Mio/s |
 | `mkfs` (64 Mio, 2 000 petits fichiers) | 0,21 s, ≈ 310 Mio/s |
+| mémoire de `mkfs` (un fichier de 256 Mio) | 13,7 Mio au plus fort (259 Mio en 0.3.0) |
 | lecture séquentielle, chaque étendue vérifiée | ≈ 440 Mio/s |
 | `check` complet en flux (18 430 blocs) | 0,13 s, ≈ 570 Mio/s |
 | recherche dans un dossier de 2 000 entrées | 106 µs, sans cache — le point faible, traité par le cache de dossiers |
 | taille du code hors tests (format et cœur) | ≈ 3 600 lignes, pour une cible de 5 500 avec l'écriture |
-| tests | 123, tous aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
+| tests | 132, tous aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
 
 ## Place dans Silex
 

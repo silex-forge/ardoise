@@ -29,6 +29,28 @@ MIRI_PACKAGES=(ardoise-format ardoise-core)
 
 step() { printf '\n== %s\n' "$*"; }
 
+# En sortant, pour quelque raison que ce soit, la porte arrête les tâches
+# qu'elle a lancées (et leur `timeout`, qui relaie à cargo) : aucun test
+# orphelin ne continue à occuper les cœurs.
+stop_jobs() {
+    local p
+    for p in $(jobs -p); do
+        pkill -TERM -P "$p" 2>/dev/null || true
+        kill -TERM "$p" 2>/dev/null || true
+    done
+}
+trap stop_jobs EXIT
+trap 'exit 143' TERM INT
+
+# Un fichier de travail relu par la porte : fichier ordinaire (ni lien, ni
+# périphérique, ni tube) d'au plus 1 Mio.
+regular_bounded() {
+    if [[ ! -f "$1" || -L "$1" ]] || (($(stat -c %s "$1") > 1048576)); then
+        echo "fichier de travail refusé (pas un fichier ordinaire borné) : $1" >&2
+        return 1
+    fi
+}
+
 MODE="${1:-}"
 case "$MODE" in
     "" | --no-miri) ;;
@@ -87,9 +109,23 @@ if [[ "$MODE" != "--miri-only" ]]; then
     # jamais plus indulgent qu'Ardoise, identique sur tout volume sain.
     step "lecteur indépendant : corpus d'images mutées"
     rm -rf target/corpus
+    corpus_images="${CORPUS_IMAGES:-300}"
     cargo run --release --quiet -p ardoise-fuzz --bin ardoise-corpus -- \
-        target/corpus "${CORPUS_IMAGES:-300}"
-    python3 -I outils/lire.py --corpus target/corpus
+        target/corpus "$corpus_images"
+    # Autant d'images et de verdicts que demandé, tous relus.
+    for ext in img txt; do
+        n="$(find target/corpus -name "*.$ext" | wc -l)"
+        if ((n != corpus_images)); then
+            echo "corpus : $n fichiers .$ext pour $corpus_images images" >&2
+            exit 1
+        fi
+    done
+    corpus_out="$(python3 -I outils/lire.py --corpus target/corpus)"
+    echo "$corpus_out"
+    grep -q "^corpus : $corpus_images images, 0 désaccords" <<<"$corpus_out" || {
+        echo "corpus : toutes les images n'ont pas été relues" >&2
+        exit 1
+    }
 
     # Fuzzing maison, déterministe : chaque cible tourne FUZZ_SECONDS
     # secondes, FUZZ_JOBS à la fois ; un échec affiche la graine du cas et
@@ -99,23 +135,35 @@ if [[ "$MODE" != "--miri-only" ]]; then
         cargo build --release --quiet -p ardoise-fuzz --bin ardoise-fuzz
         fuzz_jobs="${FUZZ_JOBS:-2}"
         status=0
+        fuzz_targets="$(target/release/ardoise-fuzz --list)"
+        if [[ -z "$fuzz_targets" ]]; then
+            echo "fuzzing : aucune cible listée" >&2
+            exit 1
+        fi
+        # Chaque cible réussie laisse un fichier : un code perdu (deux
+        # cibles finies ensemble, un seul `wait -n`) ne passe pas pour vert.
+        fuzz_work="target/fuzz-check"
+        rm -rf "$fuzz_work"
+        mkdir -p "$fuzz_work"
         while IFS= read -r target; do
             while (($(jobs -rp | wc -l) >= fuzz_jobs)); do
                 wait -n || status=1
             done
             (
                 ulimit -v "${FUZZ_MEMORY_KIB:-2097152}"
-                exec timeout "$((${FUZZ_SECONDS:-20} + 120))" \
-                    target/release/ardoise-fuzz "$target" --seconds "${FUZZ_SECONDS:-20}"
+                timeout "$((${FUZZ_SECONDS:-20} + 120))" \
+                    target/release/ardoise-fuzz "$target" --seconds "${FUZZ_SECONDS:-20}" &&
+                    : >"$fuzz_work/$target.ok"
             ) &
-        done < <(target/release/ardoise-fuzz --list)
-        while (($(jobs -rp | wc -l) > 0)); do
-            wait -n || status=1
-        done
-        if ((status != 0)); then
-            echo "fuzzing : au moins une cible a échoué" >&2
+        done <<<"$fuzz_targets"
+        wait
+        fuzz_expected="$(wc -l <<<"$fuzz_targets")"
+        fuzz_done="$(find "$fuzz_work" -maxdepth 1 -type f -name '*.ok' | wc -l)"
+        if ((status != 0 || fuzz_done != fuzz_expected)); then
+            echo "fuzzing : $fuzz_done cibles réussies sur $fuzz_expected" >&2
             exit 1
         fi
+        echo "fuzzing : $fuzz_done cibles réussies sur $fuzz_expected"
     fi
 fi
 
@@ -146,22 +194,45 @@ miri() {
             [[ -f "$t" ]] && targets+=("--test=$(basename "$t" .rs)")
         done
         for target in "${targets[@]}"; do
-            "${cargo[@]}" -p "$pkg" "$target" -- --list --format terse 2>/dev/null \
-                | sed -n 's/: test$//p' \
-                | while IFS= read -r name; do
-                    printf '%s\t%s\t%s\n' "$pkg" "$target" "$name"
-                done >>"$work/list"
+            # Une liste qui échoue ou qui est vide fait échouer la porte :
+            # jamais moins de tests que n'en compte la cible.
+            local listed
+            listed="$("${cargo[@]}" -p "$pkg" "$target" -- --list --format terse)" || {
+                echo "Miri : liste des tests de $pkg $target impossible" >&2
+                return 1
+            }
+            listed="$(printf '%s\n' "$listed" | sed -n 's/: test$//p')"
+            if [[ -z "$listed" ]]; then
+                # Une bibliothèque peut n'avoir aucun test unitaire ; un
+                # fichier de tests, jamais.
+                [[ "$target" == "--lib" ]] && continue
+                echo "Miri : aucun test listé pour $pkg $target" >&2
+                return 1
+            fi
+            printf '%s\n' "$listed" | while IFS= read -r name; do
+                printf '%s\t%s\t%s\n' "$pkg" "$target" "$name"
+            done >>"$work/list"
         done
     done
     run_one() {
         local start=$SECONDS log
         log="$work/$(printf '%s' "$1$2$3" | tr -c 'A-Za-z0-9_' '_').log"
-        timeout "$limit" "${cargo[@]}" -p "$1" "$2" -- --exact "$3" >"$log" 2>&1 || {
+        # Réussi seulement si le test a tourné (ou est ignoré sous Miri, ce
+        # qu'il dit) et que le journal le montre : un code 0 sans résultat
+        # (disque plein, filtre qui ne trouve rien) est un échec.
+        if timeout "$limit" "${cargo[@]}" -p "$1" "$2" -- --exact "$3" >"$log" 2>&1 &&
+            grep -Eq 'test result: ok\. (1 passed|0 passed; 0 failed; 1 ignored)' "$log"; then
+            echo "$((SECONDS - start)) s  $1 $2 $3" >>"$work/times"
+        else
             echo "$1 $2 $3" >>"$work/failed"
-            return
-        }
-        echo "$((SECONDS - start)) s  $1 $2 $3" >>"$work/times"
+        fi
     }
+    : >"$work/failed"
+    regular_bounded "$work/list" || return 1
+    if [[ ! -s "$work/list" ]]; then
+        echo "Miri : aucun test listé" >&2
+        return 1
+    fi
     echo "$(wc -l <"$work/list") tests sous Miri, $jobs à la fois, $limit s au plus chacun"
     while IFS=$'\t' read -r pkg target name; do
         while (($(jobs -rp | wc -l) >= jobs)); do
@@ -170,10 +241,28 @@ miri() {
         run_one "$pkg" "$target" "$name" &
     done <"$work/list"
     wait
+    # Les fichiers de travail relus doivent être des fichiers ordinaires de
+    # taille bornée : un lien vers un périphérique (`/dev/full`, `/dev/zero`)
+    # se lirait sans fin.
+    for f in list times failed; do
+        regular_bounded "$work/$f" || return 1
+    done
     echo "Les plus lents :"
     # sed lit toute l'entrée : avec head, sort pourrait mourir de SIGPIPE et
-    # pipefail ferait échouer le script alors que tout est vert.
-    sort -rn "$work/times" | sed -n 1,8p
+    # pipefail ferait échouer le script alors que tout est vert. L'entrée
+    # est bornée deux fois (vérifiée ci-dessus, et `head -c`).
+    head -c 1048576 "$work/times" | sort -rn | sed -n 1,8p
+    # Chaque test listé a un résultat écrit, réussi ou en échec : un
+    # résultat perdu (écriture refusée, processus tué) fait échouer.
+    local expected done_ok done_bad=0
+    expected="$(wc -l <"$work/list")"
+    done_ok="$(wc -l <"$work/times")"
+    done_bad="$(wc -l <"$work/failed")"
+    if ((expected == 0 || done_ok + done_bad != expected)); then
+        echo "Miri : $expected tests listés, $done_ok réussis et $done_bad en échec : résultats manquants" >&2
+        return 1
+    fi
+    echo "Miri : $done_ok tests sur $expected réussis"
     if [[ -s "$work/failed" ]]; then
         echo "Échecs sous Miri (ou plafond de durée dépassé) :" >&2
         while IFS= read -r f; do

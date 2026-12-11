@@ -20,8 +20,9 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ardoise_core::{
-    BlockDevice, BlockDeviceMut, Budget, BuildOptions, CheckLimits, CopyState, Dir, Entry, Error,
-    Filesystem, IoError, MAX_LIST, build, check, default_reserve,
+    BlockDevice, BlockDeviceMut, Budget, BuildError, BuildOptions, CheckLimits, ContentSource,
+    CopyState, Dir, Entry, Error, Filesystem, IoError, MAX_LIST, build_with, check,
+    default_reserve,
 };
 use ardoise_format::{BLOCK_SIZE, BLOCK_SIZE_U64, Block, MIN_VOLUME_BLOCKS, ObjectKind};
 
@@ -89,10 +90,11 @@ fn main() -> ExitCode {
         Some("ls") => ls(rest),
         Some("cat") => cat(rest),
         Some("check") => check_cmd(rest),
-        Some("--version") => {
-            println!("ardoise {}", env!("CARGO_PKG_VERSION"));
-            Ok(ExitCode::SUCCESS)
-        }
+        Some("--version") => say(
+            &mut io::stdout().lock(),
+            format_args!("ardoise {}", env!("CARGO_PKG_VERSION")),
+        )
+        .map(|()| ExitCode::SUCCESS),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -249,14 +251,24 @@ fn cat(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Écrit une ligne ; une sortie fermée (tube) devient une erreur, jamais
+/// une panique.
+fn say(out: &mut impl Write, line: std::fmt::Arguments<'_>) -> Result<(), String> {
+    writeln!(out, "{line}").map_err(|e| format!("sortie : {e}"))
+}
+
 fn check_cmd(args: &[String]) -> Result<ExitCode, String> {
     let image = args.first().ok_or(USAGE)?;
     let fs = mount(image)?;
     let sb = fs.superblock();
-    println!(
-        "volume : {} blocs, génération {}, {} blocs utilisés, réserve {}",
-        sb.total_blocks, sb.generation, sb.used_blocks, sb.reserved_blocks
-    );
+    let mut out = io::stdout().lock();
+    say(
+        &mut out,
+        format_args!(
+            "volume : {} blocs, génération {}, {} blocs utilisés, réserve {}",
+            sb.total_blocks, sb.generation, sb.used_blocks, sb.reserved_blocks
+        ),
+    )?;
     let names = [
         "0 (case 0)",
         "1 (case 1)",
@@ -270,40 +282,72 @@ fn check_cmd(args: &[String]) -> Result<ExitCode, String> {
             CopyState::Invalid(e) => format!("refusé : {e:?}"),
             CopyState::Io => "illisible".to_string(),
         };
-        println!("superbloc {name} : {s}");
+        say(&mut out, format_args!("superbloc {name} : {s}"))?;
     }
     let degraded = fs.report().degraded();
     if degraded {
-        println!("attention : copies de superbloc dégradées (à réparer par scrub)");
+        say(
+            &mut out,
+            format_args!("attention : copies de superbloc dégradées (à réparer par scrub)"),
+        )?;
     }
     let r = check(&fs, &CheckLimits::default());
-    println!(
-        "{} objets, {} fichiers, {} dossiers, {} octets, {} blocs atteints, {} blocs lus",
-        r.objects, r.files, r.directories, r.bytes, r.used_blocks, r.blocks_read
-    );
+    say(
+        &mut out,
+        format_args!(
+            "{} objets, {} fichiers, {} dossiers, {} octets, {} blocs atteints, {} blocs lus",
+            r.objects, r.files, r.directories, r.bytes, r.used_blocks, r.blocks_read
+        ),
+    )?;
     for e in &r.errors {
-        println!("erreur : {}", describe(*e));
+        say(&mut out, format_args!("erreur : {}", describe(*e)))?;
     }
     if r.truncated {
-        println!("(d'autres erreurs ont été tues)");
+        say(&mut out, format_args!("(d'autres erreurs ont été tues)"))?;
     }
     // 0 sain ; 1 arbre corrompu ; 3 arbre sain, superblocs dégradés.
     Ok(if !r.errors.is_empty() {
         ExitCode::from(1)
     } else if degraded {
-        println!("arbre sain, superblocs dégradés");
+        say(&mut out, format_args!("arbre sain, superblocs dégradés"))?;
         ExitCode::from(3)
     } else {
-        println!("sain");
+        say(&mut out, format_args!("sain"))?;
         ExitCode::SUCCESS
     })
 }
 
+/// Contenus des fichiers de l'hôte, lus au moment de les écrire
+/// (relecture n° 1, m1) : la clé d'un contenu est son indice dans `paths`.
+struct HostFiles {
+    paths: Vec<PathBuf>,
+    /// Dernier fichier ouvert (les morceaux d'un fichier se suivent).
+    open: Option<(u64, File)>,
+}
+
+impl ContentSource for HostFiles {
+    fn read(&mut self, key: u64, offset: u64, buf: &mut [u8]) -> Result<(), BuildError> {
+        if self.open.as_ref().is_none_or(|(k, _)| *k != key) {
+            let path = usize::try_from(key)
+                .ok()
+                .and_then(|i| self.paths.get(i))
+                .ok_or(BuildError::Io)?;
+            self.open = Some((key, File::open(path).map_err(|_| BuildError::Io)?));
+        }
+        let (_, f) = self.open.as_ref().ok_or(BuildError::Io)?;
+        // Un fichier raccourci depuis l'inventaire échoue ici (fin de
+        // fichier) ; un fichier allongé est pris à sa taille d'inventaire.
+        f.read_exact_at(buf, offset).map_err(|_| BuildError::Io)
+    }
+}
+
 /// Lit une arborescence de l'hôte, sans suivre les liens symboliques
-/// (refusés : Ardoise n'en a pas), par une pile explicite.
-fn read_tree(root: &Path) -> Result<(Dir, u64), String> {
+/// (refusés : Ardoise n'en a pas), par une pile explicite. Seuls noms et
+/// tailles sont gardés ; les contenus sont lus par `HostFiles`.
+fn read_tree(root: &Path) -> Result<(Dir, HostFiles, u64), String> {
     let mut stats = 0u64;
     let mut out = Dir::new();
+    let mut paths = Vec::new();
     // Pile de (chemin sur l'hôte, chemin des noms depuis la racine).
     let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(root.to_path_buf(), Vec::new())];
     while let Some((dir, names)) = stack.pop() {
@@ -329,11 +373,16 @@ fn read_tree(root: &Path) -> Result<(Dir, u64), String> {
                 sub.push(name);
                 stack.push((path, sub));
             } else if ty.is_file() {
-                let data = std::fs::read(&path).map_err(|e| format!("{} : {e}", path.display()))?;
+                let size = item
+                    .metadata()
+                    .map_err(|e| format!("{} : {e}", path.display()))?
+                    .len();
                 stats = stats
                     .saturating_add(1)
-                    .saturating_add((data.len() as u64).div_ceil(BLOCK_SIZE_U64));
-                entries.insert(name, Entry::File(data));
+                    .saturating_add(size.div_ceil(BLOCK_SIZE_U64));
+                let key = paths.len() as u64;
+                paths.push(path);
+                entries.insert(name, Entry::Stream { size, key });
             } else {
                 return Err(format!("{} : type de fichier refusé", path.display()));
             }
@@ -341,7 +390,7 @@ fn read_tree(root: &Path) -> Result<(Dir, u64), String> {
         }
         target.entries = entries;
     }
-    Ok((out, stats))
+    Ok((out, HostFiles { paths, open: None }, stats))
 }
 
 fn parse_hex16(s: &str) -> Result<[u8; 16], String> {
@@ -380,7 +429,7 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
             _ => return Err(format!("option inconnue : {flag}")),
         }
     }
-    let (tree, estimate) = read_tree(Path::new(src))?;
+    let (tree, mut files, estimate) = read_tree(Path::new(src))?;
     // Estimation : blocs nécessaires, plus un quart, plus la réserve.
     let total = blocks.unwrap_or_else(|| {
         let need = estimate
@@ -408,7 +457,7 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
     };
     let mut dev =
         FileDevice::create(Path::new(image), total).map_err(|e| format!("{image} : {e}"))?;
-    let report = build(
+    let report = build_with(
         &mut dev,
         &tree,
         &BuildOptions {
@@ -417,23 +466,62 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
             time,
             reserved_blocks: None,
         },
+        &mut files,
     )
     .map_err(|e| {
         let _ = std::fs::remove_file(image);
         format!("{image} : {e:?}")
     })?;
-    println!(
-        "{image} : {total} blocs ({} Kio), {} objets, {} blocs utilisés",
-        total.saturating_mul(BLOCK_SIZE as u64) / 1024,
-        report.objects,
-        report.used_blocks
-    );
+    say(
+        &mut io::stdout().lock(),
+        format_args!(
+            "{image} : {total} blocs ({} Kio), {} objets, {} blocs utilisés",
+            total.saturating_mul(BLOCK_SIZE as u64) / 1024,
+            report.objects,
+            report.used_blocks
+        ),
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::escape;
+    use super::{ContentSource, Entry, escape, read_tree};
+
+    /// Relecture n° 1, m1 : l'inventaire ne lit aucun contenu (un fichier
+    /// creux de 8 Gio est inventorié sans mémoire), et les contenus se
+    /// lisent ensuite par morceaux, à leur place.
+    #[test]
+    fn the_inventory_keeps_names_and_sizes_only() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/essais-mkfs")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sous")).unwrap();
+        let big = std::fs::File::create(dir.join("creux")).unwrap();
+        big.set_len(8 << 30).unwrap();
+        std::fs::write(dir.join("sous/petit"), b"bonjour").unwrap();
+        let (tree, mut files, estimate) = read_tree(&dir).unwrap();
+        let Some(Entry::Stream { size, key }) = tree.entries.get(&b"creux"[..]) else {
+            panic!("{tree:?}");
+        };
+        assert_eq!(*size, 8 << 30);
+        assert!(estimate > (8 << 30) / 4096);
+        let mut buf = [1u8; 4];
+        files.read(*key, (8 << 30) - 4, &mut buf).unwrap();
+        assert_eq!(buf, [0; 4]);
+        let Some(Entry::Dir(sous)) = tree.entries.get(&b"sous"[..]) else {
+            panic!("{tree:?}");
+        };
+        let Some(Entry::Stream { size: 7, key }) = sous.entries.get(&b"petit"[..]) else {
+            panic!("{sous:?}");
+        };
+        let mut buf = [0u8; 3];
+        files.read(*key, 4, &mut buf).unwrap();
+        assert_eq!(&buf, b"our");
+        // Au-delà de la fin : erreur, pas de zéros inventés.
+        assert!(files.read(*key, 6, &mut buf).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn invisible_and_misleading_characters_are_escaped() {

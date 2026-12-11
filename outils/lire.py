@@ -517,6 +517,21 @@ def read(raw):
         return 1, f"{type(e).__name__} : {e}"
 
 
+def slurp(path, limit, mode="rb"):
+    """Lit un fichier ordinaire (ni lien, ni périphérique, ni tube) d'au
+    plus `limit` octets ; refuse le reste au lieu de lire sans fin."""
+    import os
+    import stat
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+        raise SystemExit(f"{path} : pas un fichier ordinaire d'au plus {limit} octets")
+    with open(path, mode) as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise SystemExit(f"{path} : plus de {limit} octets")
+    return data
+
+
 def corpus(path):
     """Compare ce lecteur aux verdicts d'Ardoise sur un corpus
     (`ardoise-corpus`). Règles : une liste rendue ici égale celle
@@ -528,10 +543,9 @@ def corpus(path):
     faults = 0
     tally = {}
     for name in names:
-        with open(os.path.join(path, name + ".img"), "rb") as f:
-            raw = f.read()
-        with open(os.path.join(path, name + ".txt"), encoding="utf-8") as f:
-            verdict, sound, rust = f.read().split("\n", 2)
+        raw = slurp(os.path.join(path, name + ".img"), 64 << 20)
+        text = slurp(os.path.join(path, name + ".txt"), 16 << 20).decode("utf-8")
+        verdict, sound, rust = text.split("\n", 2)
         code, out = read(raw)
         tally[(verdict, code)] = tally.get((verdict, code), 0) + 1
         bad = None
@@ -557,8 +571,7 @@ def main():
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    with open(sys.argv[1], "rb") as f:
-        raw = f.read()
+    raw = slurp(sys.argv[1], 1 << 30)
     code, out = read(raw)
     if code == 0:
         sys.stdout.write(out)

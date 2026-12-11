@@ -377,6 +377,8 @@ fn roundtrip(seed: u64) -> Outcome {
                 let want: Vec<Vec<u8>> = d.entries.keys().cloned().collect();
                 assert_eq!(names, want);
             }
+            // Le banc ne construit qu'en mémoire.
+            Entry::Stream { .. } => unreachable!("contenu en flux dans le banc"),
         }
     }
     Outcome::plain(if large { "large" } else { "ok" })

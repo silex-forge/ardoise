@@ -19,7 +19,8 @@ mod fs;
 
 pub use budget::Budget;
 pub use build::{
-    BUILD_GENERATION, BuildError, BuildOptions, BuildReport, Dir, Entry, build, default_reserve,
+    BUILD_GENERATION, BuildError, BuildOptions, BuildReport, ContentSource, Dir, Entry, build,
+    build_with, default_reserve,
 };
 pub use check::{CheckLimits, CheckReport, check, memory_bound};
 pub use device::{BlockDevice, BlockDeviceMut, IoError, MemDevice};

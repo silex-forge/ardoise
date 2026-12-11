@@ -7,13 +7,13 @@ use alloc::vec::Vec;
 
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
-    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DirEntry, DirNode, Domain, DomainKind,
-    EXTENT_INNER_MAX, EXTENT_LEAF_MAX, Extent, ExtentNode, FIRST_USER_OBJECT, FormatError,
-    MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS,
-    MIN_VOLUME_BLOCKS, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind,
-    ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for,
-    dir_inner_entry_size, dir_leaf_entry_size, encode_radix, radix_capacity, radix_height_for,
-    seal_bitmap, validate_name,
+    BITMAP_BITS, BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Domain,
+    DomainKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, Extent, ExtentNode, FIRST_USER_OBJECT,
+    FormatError, MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS,
+    MAX_VOLUME_BLOCKS, MIN_VOLUME_BLOCKS, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT,
+    OBJECT_ID_LIMIT, ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set,
+    bitmap_set_range, blocks_for, dir_inner_entry_size, dir_leaf_entry_size, encode_radix,
+    radix_capacity, radix_height_for, seal_bitmap, validate_name,
 };
 
 /// Entrées d'un bloc de radix, pour les tableaux de la construction.
@@ -30,6 +30,16 @@ pub const BUILD_GENERATION: u64 = 1;
 pub enum Entry {
     /// Fichier et son contenu.
     File(Vec<u8>),
+    /// Fichier de `size` octets dont le contenu est lu de la source
+    /// ([`ContentSource`]) sous la clé `key`, par morceaux d'au plus une
+    /// étendue, au moment de l'écrire : seuls noms et tailles restent en
+    /// mémoire (relecture n° 1, m1).
+    Stream {
+        /// Taille en octets.
+        size: u64,
+        /// Clé du contenu dans la source.
+        key: u64,
+    },
     /// Dossier.
     Dir(Dir),
 }
@@ -102,6 +112,25 @@ impl From<FormatError> for BuildError {
     }
 }
 
+/// Source des contenus désignés par [`Entry::Stream`].
+pub trait ContentSource {
+    /// Remplit `buf` des octets `offset..offset + buf.len()` du contenu
+    /// `key` ; un contenu plus court que sa taille annoncée est une erreur.
+    ///
+    /// # Errors
+    /// [`BuildError::Io`] si la source ne peut pas rendre ces octets.
+    fn read(&mut self, key: u64, offset: u64, buf: &mut [u8]) -> Result<(), BuildError>;
+}
+
+/// Pas de source : tout contenu désigné est refusé.
+struct NoSource;
+
+impl ContentSource for NoSource {
+    fn read(&mut self, _key: u64, _offset: u64, _buf: &mut [u8]) -> Result<(), BuildError> {
+        Err(BuildError::Io)
+    }
+}
+
 /// Réserve par défaut : `min(max(2 % de N, 4 096), 262 144, N / 8)`.
 #[must_use]
 pub fn default_reserve(total_blocks: u64) -> u64 {
@@ -145,23 +174,38 @@ impl<D: BlockDeviceMut> Writer<'_, D> {
         })
     }
 
-    /// Écrit les données d'un fichier en étendues de 16 blocs au plus.
-    fn data(&mut self, content: &[u8]) -> Result<Vec<Extent>, BuildError> {
+    /// Écrit les `size` octets d'un fichier en étendues de 16 blocs au
+    /// plus ; `fill(offset, morceau)` rend chaque morceau d'au plus une
+    /// étendue (64 Kio), dans un seul tampon réemployé.
+    fn data(
+        &mut self,
+        size: u64,
+        mut fill: impl FnMut(u64, &mut [u8]) -> Result<(), BuildError>,
+    ) -> Result<Vec<Extent>, BuildError> {
         let mut out = Vec::new();
-        let per = usize::from(MAX_EXTENT_BLOCKS).saturating_mul(BLOCK_SIZE);
-        for (i, chunk) in content.chunks(per).enumerate() {
-            let blocks = blocks_for(chunk.len() as u64);
+        let per = u64::from(MAX_EXTENT_BLOCKS).saturating_mul(BLOCK_SIZE_U64);
+        let mut chunk = alloc::vec![0u8; usize::from(MAX_EXTENT_BLOCKS).saturating_mul(BLOCK_SIZE)];
+        let mut offset = 0u64;
+        let mut i = 0u64;
+        while offset < size {
+            let len = per.min(size.saturating_sub(offset));
+            let n = usize::try_from(len).map_err(|_| BuildError::FileTooLarge)?;
+            let part = chunk.get_mut(..n).ok_or(BuildError::FileTooLarge)?;
+            fill(offset, part)?;
+            let blocks = blocks_for(len);
             let at = self.alloc(blocks)?;
             let mut sum = ardoise_format::crc32c::Crc32c::new();
-            for (j, part) in chunk.chunks(BLOCK_SIZE).enumerate() {
+            for (j, piece) in part.chunks(BLOCK_SIZE).enumerate() {
                 let mut b = [0u8; BLOCK_SIZE];
-                if let Some(dst) = b.get_mut(..part.len()) {
-                    dst.copy_from_slice(part);
+                if let Some(dst) = b.get_mut(..piece.len()) {
+                    dst.copy_from_slice(piece);
                 }
                 sum.update(&b);
                 self.write(at.saturating_add(j as u64), &b)?;
             }
-            let logical = (i as u64).saturating_mul(u64::from(MAX_EXTENT_BLOCKS));
+            let logical = i.saturating_mul(u64::from(MAX_EXTENT_BLOCKS));
+            i = i.saturating_add(1);
+            offset = offset.saturating_add(len);
             out.push(Extent {
                 logical: u32::try_from(logical).map_err(|_| BuildError::FileTooLarge)?,
                 length: u16::try_from(blocks).map_err(|_| BuildError::FileTooLarge)?,
@@ -183,15 +227,35 @@ struct Pending<'t> {
 
 enum Node<'t> {
     File(&'t [u8]),
+    Stream(u64, u64),
     Dir(&'t Dir),
     Domains(Vec<u8>),
 }
 
-/// Construit l'image de `root` sur `dev` (génération 1).
+/// Construit l'image de `root` sur `dev` (génération 1). Un
+/// [`Entry::Stream`] y est refusé ([`BuildError::Io`]) : voir
+/// [`build_with`].
+///
+/// # Errors
+/// Voir [`BuildError`].
 pub fn build<D: BlockDeviceMut>(
     dev: &mut D,
     root: &Dir,
     opts: &BuildOptions,
+) -> Result<BuildReport, BuildError> {
+    build_with(dev, root, opts, &mut NoSource)
+}
+
+/// Construit l'image de `root` sur `dev` (génération 1), en lisant les
+/// contenus [`Entry::Stream`] de `src` au moment de les écrire.
+///
+/// # Errors
+/// Voir [`BuildError`].
+pub fn build_with<D: BlockDeviceMut>(
+    dev: &mut D,
+    root: &Dir,
+    opts: &BuildOptions,
+    src: &mut dyn ContentSource,
 ) -> Result<BuildReport, BuildError> {
     let total = opts.total_blocks;
     if !(MIN_VOLUME_BLOCKS..=MAX_VOLUME_BLOCKS).contains(&total) || dev.block_count() != total {
@@ -229,6 +293,12 @@ pub fn build<D: BlockDeviceMut>(
                     // Au-delà de 2³² blocs, l'étendue refuse le bloc
                     // logique (`FileTooLarge`).
                     Entry::File(c) => Node::File(c),
+                    Entry::Stream { size, key } => {
+                        if blocks_for(*size) > MAX_FILE_BLOCKS {
+                            return Err(BuildError::FileTooLarge);
+                        }
+                        Node::Stream(*size, *key)
+                    }
                     Entry::Dir(sub) => Node::Dir(sub),
                 };
                 if next >= OBJECT_ID_LIMIT {
@@ -265,11 +335,16 @@ pub fn build<D: BlockDeviceMut>(
         let mut blocks = 1u64;
         let (kind, size, content) = match &p.entry {
             Node::File(c) => {
-                let (size, content) = file_content(w, c, p.id, &mut blocks)?;
+                let (size, content) = file_content(w, Source::Bytes(c), p.id, &mut blocks)?;
+                (ObjectKind::File, size, content)
+            }
+            Node::Stream(size, key) => {
+                let from = Source::Stream(*size, *key, &mut *src);
+                let (size, content) = file_content(w, from, p.id, &mut blocks)?;
                 (ObjectKind::File, size, content)
             }
             Node::Domains(c) => {
-                let (size, content) = file_content(w, c, p.id, &mut blocks)?;
+                let (size, content) = file_content(w, Source::Bytes(c), p.id, &mut blocks)?;
                 (ObjectKind::DomainTable, size, content)
             }
             Node::Dir(d) => {
@@ -282,7 +357,7 @@ pub fn build<D: BlockDeviceMut>(
                         name: name.clone(),
                         object: first.saturating_add(k as u64),
                         kind: match e {
-                            Entry::File(_) => ObjectKind::File,
+                            Entry::File(_) | Entry::Stream { .. } => ObjectKind::File,
                             Entry::Dir(_) => ObjectKind::Directory,
                         },
                     })
@@ -357,18 +432,51 @@ pub fn build<D: BlockDeviceMut>(
     })
 }
 
+/// D'où vient le contenu d'un fichier.
+enum Source<'a> {
+    /// En mémoire.
+    Bytes(&'a [u8]),
+    /// Taille, clé et source.
+    Stream(u64, u64, &'a mut dyn ContentSource),
+}
+
+impl Source<'_> {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Bytes(c) => c.len() as u64,
+            Self::Stream(size, _, _) => *size,
+        }
+    }
+
+    /// Octets `offset..offset + buf.len()`.
+    fn fill(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), BuildError> {
+        match self {
+            Self::Bytes(c) => {
+                let start = usize::try_from(offset).map_err(|_| BuildError::FileTooLarge)?;
+                let end = start.saturating_add(buf.len());
+                buf.copy_from_slice(c.get(start..end).ok_or(BuildError::Io)?);
+                Ok(())
+            }
+            Self::Stream(_, key, src) => src.read(*key, offset, buf),
+        }
+    }
+}
+
 /// Données d'un fichier : en ligne, liste d'étendues ou arbre d'étendues.
 fn file_content<D: BlockDeviceMut>(
     w: &mut Writer<'_, D>,
-    c: &[u8],
+    mut c: Source<'_>,
     id: u64,
     blocks: &mut u64,
 ) -> Result<(u64, NodeContent), BuildError> {
-    let size = c.len() as u64;
-    if c.len() <= MAX_INLINE {
-        return Ok((size, NodeContent::Inline(c.to_vec())));
+    let size = c.size();
+    if size <= MAX_INLINE as u64 {
+        let mut data =
+            alloc::vec![0u8; usize::try_from(size).map_err(|_| BuildError::FileTooLarge)?];
+        c.fill(0, &mut data)?;
+        return Ok((size, NodeContent::Inline(data)));
     }
-    let extents = w.data(c)?;
+    let extents = w.data(size, |offset, buf| c.fill(offset, buf))?;
     *blocks = blocks.saturating_add(blocks_for(size));
     if extents.len() <= MAX_NODE_EXTENTS {
         return Ok((size, NodeContent::Extents(extents)));

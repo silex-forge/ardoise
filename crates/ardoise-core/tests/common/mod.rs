@@ -29,7 +29,7 @@ pub fn tree(spec: &[(&str, &[u8])]) -> Dir {
                     .or_insert_with(|| Entry::Dir(Dir::new()));
                 d = match e {
                     Entry::Dir(d) => d,
-                    Entry::File(_) => panic!("{path}"),
+                    Entry::File(_) | Entry::Stream { .. } => panic!("{path}"),
                 };
             }
         }
