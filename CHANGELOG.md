@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 — 2026-12-11 · « Le banc des coupures »
+
+- **`ardoise-sim`**, première tâche du jalon A.2 : un disque en mémoire (`SimDisk`, `no_std`, sans `unsafe`) qui tient le journal de chaque écriture et de chaque vidage réussis. Pour une coupure placée après n'importe quel événement, `cut_states` énumère les volumes qu'un vrai disque peut laisser : ce qui précède le dernier vidage réussi est arrivé ; chaque bloc écrit depuis garde son ancienne valeur ou prend l'une quelconque de ses valeurs en attente (réordonnancement entre deux vidages : une écriture plus ancienne du même bloc peut l'emporter) ; une écriture en attente peut arriver déchirée, ses 1 à 7 premiers secteurs de 512 octets neufs.
+- Le produit des choix est énuméré en entier tant qu'il tient dans le budget (`Limits::max_choices`) ; au-delà, « tout perdu », « tout arrivé », puis un échantillon déterministe (xorshift64*, état `(graine ^ coupure·φ) | 1`, jamais nul) : une coupure en défaut se rejoue à partir de la graine, de la coupure et du rang.
+- Échecs injectés : le n-ième appel à `write_block` échoue sans rien écrire, le n-ième `flush` échoue sans rien rendre durable.
+- Tests : 19 (journal, coupure avant tout et au-delà du journal, perte, réordonnancement, valeurs identiques fusionnées, combinaisons, budget exact et dépassé, budget nul, déchirures au secteur près, échecs injectés, échantillon figé et réparti). Mutations : 56 mutants, 43 tués, 12 non viables, 1 délai dépassé (itérateur sans fin, tué). Construit pour `x86_64-unknown-none` dans la porte ; hors Miri (outil de développement sans `unsafe`).
+
 ## 0.3.1 — 2026-12-11 · « Par morceaux »
 
 - **m1, `mkfs` en flux** (relecture n° 1) : l'inventaire de l'arborescence de l'hôte ne garde que noms et tailles (`Entry::Stream { size, key }`) ; les contenus sont lus au moment de les écrire, par morceaux d'au plus une étendue (64 Kio) dans un seul tampon réutilisé, par une source (`ContentSource`, `build_with`). La mémoire de `mkfs` ne dépend plus de la taille des fichiers : 13,7 Mio de pic pour un fichier de 256 Mio, contre 259 Mio en 0.3.0, image identique à l'octet (mesuré en profil release, machine en profil « performance »).

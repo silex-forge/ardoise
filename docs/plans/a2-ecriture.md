@@ -60,7 +60,8 @@ de plus ; `ardoise-sim` sans borne (développement) ; outil < 300 de plus.
 
 ## Tâches
 
-1. `ardoise-sim` et modèle de référence (tests d'abord, rouges).
+1. `ardoise-sim` (fait en 0.3.2 : journal, états après coupure, échecs
+   injectés) et modèle de référence (tests d'abord, rouges).
 2. Arbre en mémoire, écriture COW, allocation retardée, sommes,
    validation, libérations différées, réserve.
 3. Domaines.

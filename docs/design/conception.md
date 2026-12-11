@@ -30,8 +30,9 @@ Crates : `ardoise-format` (structures, encodage, sommes), `ardoise-core`
 (montage, lecture vérifiée, construction d'image ; écriture à partir du
 jalon A.2 ; sans entrée-sortie, derrière le trait `BlockDevice`),
 `ardoise` (outil hôte, `std`), `ardoise-fuzz` (propriétés, fuzzing,
-mesures ; développement seulement), puis `ardoise-sim` (disque simulé à
-coupures, A.2), `silex-proto-fs` et `fs` (service, sur `silex-rt`). Seules
+mesures ; développement seulement), `ardoise-sim` (disque simulé qui
+tient le journal des écritures et des vidages et énumère les états
+possibles après une coupure ; développement seulement), puis `silex-proto-fs` et `fs` (service, sur `silex-rt`). Seules
 les deux dernières dépendront de Silex.
 
 ## 2. Modèle de menace

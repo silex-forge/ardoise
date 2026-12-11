@@ -56,7 +56,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.3.1 — format v2 : Ardoise lit, elle n'écrit pas encore en ligne.**
+**0.3.2 — format v2 : Ardoise lit, elle n'écrit pas encore en ligne ; le banc d'essai des coupures est prêt.**
 
 | Fait | Pas encore |
 |---|---|
@@ -64,6 +64,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 | montage sur quatre copies du superbloc, lecture vérifiée sous budget | cache des blocs et des dossiers (A.3) |
 | construction d'image hors ligne en flux (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
 | fuzzing d'images hostiles, mutations, Miri | instantanés (A.6) |
+| disque simulé (`ardoise-sim`) : journal des écritures et vidages, tous les états possibles après une coupure (pertes, réordonnancements, déchirures à 512 octets), échecs injectés | son emploi sur l'écriture (A.2) |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | CRC32C matériel |
 | place du chiffrement par utilisateur × application réservée (contenus et noms), refusée tant qu'il n'est pas écrit | chiffrement authentifié (jalon 3.9 de Silex) |
 
@@ -108,7 +109,7 @@ machine partagée (deux cœurs, `nice`) : ordres de grandeur, pas un banc.
 | `check` complet en flux (18 430 blocs) | 0,13 s, ≈ 570 Mio/s |
 | recherche dans un dossier de 2 000 entrées | 106 µs, sans cache — le point faible, traité par le cache de dossiers |
 | taille du code hors tests (format et cœur) | ≈ 3 600 lignes, pour une cible de 5 500 avec l'écriture |
-| tests | 132, tous aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
+| tests | 151 (dont 19 du disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
 
 ## Place dans Silex
 

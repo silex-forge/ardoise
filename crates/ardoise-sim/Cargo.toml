@@ -1,0 +1,15 @@
+[package]
+name = "ardoise-sim"
+description = "Disque simulé d'Ardoise : journal des écritures et des vidages, états possibles après une coupure, échecs injectés"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ardoise-core = { path = "../ardoise-core" }
+ardoise-format = { path = "../ardoise-format" }
+
+[lints]
+workspace = true
