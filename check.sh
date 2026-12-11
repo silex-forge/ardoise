@@ -59,6 +59,15 @@ if [[ "$MODE" != "--miri-only" ]]; then
         cargo build --quiet -p "$lib" --target x86_64-unknown-none
     done
 
+    # Lecture indépendante : un lecteur Python écrit d'après la seule
+    # spécification doit tirer de l'image de référence la liste versée.
+    step "lecteur indépendant (outils/lire.py)"
+    python3 -I outils/lire.py tests/vecteurs/reference.img |
+        cmp -s - tests/vecteurs/reference.txt || {
+        echo "outils/lire.py ne lit pas l'image de référence comme Ardoise" >&2
+        exit 1
+    }
+
     # Fuzzing maison, déterministe : chaque cible tourne FUZZ_SECONDS
     # secondes, FUZZ_JOBS à la fois ; un échec affiche la graine du cas et
     # la commande qui le rejoue.

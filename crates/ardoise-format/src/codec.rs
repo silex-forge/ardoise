@@ -16,12 +16,6 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0 }
     }
 
-    /// Position courante.
-    #[must_use]
-    pub const fn pos(&self) -> usize {
-        self.pos
-    }
-
     /// Prend `n` octets.
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
         let end = self.pos.checked_add(n).ok_or(FormatError::Truncated)?;
@@ -95,12 +89,6 @@ impl<'a> Writer<'a> {
     /// Curseur au début de `buf`.
     pub const fn new(buf: &'a mut [u8]) -> Self {
         Self { buf, pos: 0 }
-    }
-
-    /// Position courante.
-    #[must_use]
-    pub const fn pos(&self) -> usize {
-        self.pos
     }
 
     /// Écrit des octets.

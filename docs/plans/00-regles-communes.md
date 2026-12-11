@@ -47,22 +47,32 @@ projet. Silex épingle la révision d'Ardoise qu'il assemble (fichier
 
 ## Porte de qualité (locale, depuis la racine)
 
-`./check.sh` (sur une machine partagée : `taskset -c 12-15 nice -n 15
-./check.sh`) :
+`./check.sh` (sur une machine partagée : dans un cgroup à mémoire
+plafonnée, sans swap, sur des cœurs réservés, par exemple
+`systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 taskset -c 14-15 nice -n 15 ./check.sh`) :
 
 1. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` ;
 2. `cargo test` (unitaires, propriétés, vecteurs figés) ;
 3. `cargo doc` sans avertissement ;
 4. construction de `ardoise-format` et `ardoise-core` pour
    `x86_64-unknown-none` (preuve du `no_std`) ;
-5. fuzzing maison, déterministe (`ardoise-fuzz`, `FUZZ_SECONDS` par
-   cible) ;
-6. Miri sur chaque test des bibliothèques, un processus par test, avec un
+5. lecteur indépendant : `outils/lire.py`, écrit d'après la seule
+   spécification, tire de l'image de référence la liste versée ;
+6. fuzzing maison, déterministe (`ardoise-fuzz`, `FUZZ_SECONDS` par
+   cible), sous `ulimit -v` et délai par cible ;
+7. Miri sur chaque test des bibliothèques, un processus par test, avec un
    plafond de durée par test.
 
 Campagne de mutations à chaque jalon :
-`cargo mutants -p ardoise-format` et `-p ardoise-core` (résultat consigné
-dans le `CHANGELOG.md`).
+`scripts/mutations.sh ardoise-format` et `scripts/mutations.sh
+ardoise-core` (mémoire virtuelle plafonnée, délai par mutant, copies de
+travail sous `target/` ; résultat consigné dans le `CHANGELOG.md`).
+
+**Allocation bornée.** Aucun champ lu sur le disque (longueur, nombre
+d'entrées, profondeur, taille) ne pilote une allocation : chaque
+structure a un test qui le prouve par un allocateur compteur
+(`crates/ardoise-fuzz/tests/allocation.rs`), et le pic de tout l'outil sur
+une image mutée reste proportionnel à la taille **réelle** de l'image.
 
 ## Tests d'attaque
 

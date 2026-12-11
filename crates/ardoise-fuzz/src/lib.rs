@@ -15,3 +15,4 @@ pub mod mutate;
 pub mod rng;
 pub mod targets;
 pub mod tree;
+pub mod vectors;

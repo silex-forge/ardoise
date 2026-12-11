@@ -7,13 +7,12 @@ use alloc::vec::Vec;
 
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
-    BITMAP_BITS, BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Domain,
-    DomainKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, Extent, ExtentNode, FIRST_USER_OBJECT,
-    FormatError, MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS,
-    MAX_VOLUME_BLOCKS, MIN_VOLUME_BLOCKS, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT,
-    OBJECT_ID_LIMIT, ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set_range,
-    blocks_for, dir_inner_entry_size, dir_leaf_entry_size, encode_radix, radix_height_for,
-    validate_name,
+    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DirEntry, DirNode, Domain, DomainKind,
+    EXTENT_INNER_MAX, EXTENT_LEAF_MAX, Extent, ExtentNode, FIRST_USER_OBJECT, FormatError,
+    MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS,
+    MIN_VOLUME_BLOCKS, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind,
+    ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set_range, blocks_for,
+    dir_inner_entry_size, dir_leaf_entry_size, encode_radix, radix_height_for, validate_name,
 };
 
 use crate::BlockDeviceMut;
@@ -222,12 +221,9 @@ pub fn build<D: BlockDeviceMut>(
             for (name, e) in &d.entries {
                 validate_name(name).map_err(|_| BuildError::BadName)?;
                 let entry = match e {
-                    Entry::File(c) => {
-                        if blocks_for(c.len() as u64) > MAX_FILE_BLOCKS {
-                            return Err(BuildError::FileTooLarge);
-                        }
-                        Node::File(c)
-                    }
+                    // Au-delà de 2³² blocs, l'étendue refuse le bloc
+                    // logique (`FileTooLarge`).
+                    Entry::File(c) => Node::File(c),
                     Entry::Dir(sub) => Node::Dir(sub),
                 };
                 if next >= OBJECT_ID_LIMIT {
@@ -556,10 +552,4 @@ fn map_blocks(end: u64, total: u64, height: u8) -> u64 {
         indices = up;
     }
     count
-}
-
-/// Taille d'un volume en octets.
-#[must_use]
-pub const fn volume_bytes(total_blocks: u64) -> u64 {
-    total_blocks.saturating_mul(BLOCK_SIZE_U64)
 }

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0 — 2026-12-11 · « La pierre se lit »
+
+Fin du jalon A.1 (format et lecture, sur l'hôte) : vecteurs figés, lecteur indépendant, mesures, campagnes de mutations.
+
+- **Vecteurs figés** : `tests/vecteurs/reference.img` (128 blocs : en ligne, liste d'étendues, dossier à arbre interne, noms accentués, fichier et dossier vides) et sa liste `reference.txt` ; la construction doit refaire l'image à l'octet, la lecture doit en tirer la liste, `check` doit la trouver saine. Régénération délibérée par `cargo run -p ardoise-fuzz --bin ardoise-vecteurs`.
+- **Lecteur indépendant** `outils/lire.py` (Python, bibliothèque standard seule), écrit d'après la seule spécification : `check.sh` exige qu'il lise l'image de référence comme Ardoise.
+- **Mesures** `ardoise-mesure` (volume en mémoire, profil release, machine partagée) : CRC32C logiciel ≈ 680 Mio/s, `mkfs` ≈ 410 Mio/s, lecture séquentielle vérifiée ≈ 380 Mio/s, `check` complet ≈ 470 Mio/s, recherche dans un dossier de 2 000 entrées ≈ 83 µs (sans cache, chaque recherche relit et revérifie quatre blocs : le cache vient en A.3).
+- **Mutations** (`scripts/mutations.sh`, mémoire et délai plafonnés, copies sous `target/`) :
+  - `ardoise-format` : 508 mutants, 418 tués d'emblée, 50 survivants, 40 non viables ; 22 tests ajoutés (`tests/mutants.rs`, bornes exactes des nombres d'entrées, tailles maximales, parités, positions) ; restent 1 survivant équivalent (borne `n > 369` du décodage d'un nœud de dossier : 369 entrées de 11 octets sont impossibles, il n'existe que 125 noms valides d'un octet).
+  - `ardoise-core` : 278 mutants, 163 tués d'emblée, 49 survivants, 61 non viables, 5 délais ; 19 tests ajoutés (`tests/mutants.rs` : images retouchées à la main, sommes recalculées, pour chaque contrôle de `check` et de la lecture ; volume rempli exactement ; dossier de 65 536 entrées ; arbre d'étendues à deux niveaux) ; restent 2 survivants sur le plafond défensif de 1 Mio de la table des domaines, qu'aucune image construite n'atteint.
+  - **Défaut trouvé** : `check` ne vérifiait pas les bornes des sous-arbres (clé interne d'un dossier ou d'un arbre d'étendues incohérente avec la feuille qu'elle désigne) alors que la lecture les refusait ; `check` les vérifie désormais avec la même fonction que la lecture.
+- Code simplifié là où une mutation survivante révélait une branche morte : accesseurs `pos` inutilisés, garde `i > 0` de `check_extent_order`, boucle de `radix_height_for`, contrôle de taille redondant de `build`, `volume_bytes`, branches inatteignables de `check` (lecture courte de la table, double comparaison du compte de la carte, borne déjà garantie), filtre équivalent de `read_content`.
+- Porte de qualité : lecteur indépendant ; règles communes à jour (cgroup à mémoire plafonnée, allocation bornée prouvée par compteur, campagnes de mutations).
+
 ## 0.1.2 — 2026-12-11 · « Lire sans croire »
 
 Jalon A.1, tâches 6 à 11 (sauf vecteurs figés, mesures et campagne de mutations, qui closent le jalon) : montage, lecture vérifiée, construction d'image, vérification complète, outil hôte, fuzzing d'images hostiles.

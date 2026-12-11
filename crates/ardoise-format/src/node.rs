@@ -69,8 +69,9 @@ pub fn blocks_for(size: u64) -> u64 {
 /// et ne dépasse pas `limit` blocs logiques.
 pub fn check_extent_order(extents: &[Extent], limit: u64) -> Result<(), FormatError> {
     let mut end = 0u64;
-    for (i, e) in extents.iter().enumerate() {
-        if i > 0 && u64::from(e.logical) < end {
+    for e in extents {
+        // `end` part de 0 : la première étendue ne peut pas chevaucher.
+        if u64::from(e.logical) < end {
             return Err(FormatError::ExtentsOverlap);
         }
         end = e.logical_end();

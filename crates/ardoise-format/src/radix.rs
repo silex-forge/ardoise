@@ -49,11 +49,11 @@ pub fn radix_capacity(height: u8) -> u64 {
 /// Plus petite hauteur (au moins 1) dont la capacité couvre `n` indices.
 #[must_use]
 pub fn radix_height_for(n: u64) -> u8 {
-    let mut h = 1u8;
-    while radix_capacity(h) < n && h < u8::MAX {
-        h = h.saturating_add(1);
-    }
-    h
+    // La capacité sature à `u64::MAX` dès la hauteur 10 : la recherche
+    // aboutit toujours.
+    (1..=u8::MAX)
+        .find(|&h| radix_capacity(h) >= n)
+        .unwrap_or(u8::MAX)
 }
 
 /// Bit `bit` d'un bloc de la carte (faux au-delà de 32 767).

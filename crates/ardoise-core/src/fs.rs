@@ -290,7 +290,8 @@ impl<D: BlockDevice> Filesystem<D> {
         buf: &mut [u8],
         budget: &mut Budget,
     ) -> Result<usize, Error> {
-        let Some(avail) = node.size.checked_sub(offset).filter(|&a| a > 0) else {
+        // À la fin du fichier, `avail` vaut 0 et la suite lit 0 octet.
+        let Some(avail) = node.size.checked_sub(offset) else {
             return Ok(0);
         };
         let len = usize::try_from(avail).map_or(buf.len(), |a| a.min(buf.len()));
@@ -572,7 +573,7 @@ fn child_index<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(keys: &[T], key: &K)
 
 /// Les clés d'un nœud sont dans `[lower, upper)` (déjà strictement
 /// croissantes : vérifié au décodage).
-fn check_bounds<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(
+pub(crate) fn check_bounds<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(
     keys: &[T],
     lower: &K,
     upper: Option<&K>,

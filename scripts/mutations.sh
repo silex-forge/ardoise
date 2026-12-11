@@ -10,5 +10,9 @@ cd "$(dirname "$0")/.."
 crate="${1:?crate}"
 shift
 ulimit -v "${MUTANTS_MEMORY_KIB:-3145728}"
+# Copies de travail de cargo-mutants : dans target/, pas dans le /tmp de la
+# machine.
+export TMPDIR="${MUTANTS_TMPDIR:-$PWD/target/mutants-tmp}"
+mkdir -p "$TMPDIR"
 exec cargo mutants -p "$crate" -j "${MUTANTS_JOBS:-2}" \
-    --timeout "${MUTANTS_TIMEOUT:-300}" --output "target/mutants-$crate" "$@"
+    --timeout "${MUTANTS_TIMEOUT:-300}" --output "${MUTANTS_OUTPUT:-target/mutants-$crate}" "$@"

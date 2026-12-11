@@ -8,16 +8,18 @@ de fichiers `fs` de Silex.
 L'ardoise est la pierre sur laquelle on écrit, et elle se délite en
 feuillets : les instantanés, que le format prépare dès la version 1.
 
-**État : 0.1.2 — jalon A.1 presque fini.** La conception, les questions
-ouvertes et le découpage en jalons sont écrits. `ardoise-format` code le
-format v1 à l'octet ; `ardoise-core` monte un volume (quatre copies du
-superbloc), lit fichiers et dossiers en vérifiant chaque somme, construit
-une image hors ligne et vérifie un volume entier ; l'outil `ardoise`
-fait `mkfs`, `ls`, `cat` et `check` ; `ardoise-fuzz` mute chaque champ de
-chaque structure d'images saines et prouve l'absence de panique, le
-travail et l'allocation bornés. Restent pour clore A.1 : vecteurs d'images
-figés, mesures de débit, campagne de mutations. **Rien n'écrit encore
-en ligne** (jalon A.2).
+**État : 0.2.0 — jalon A.1 fini (format et lecture, sur l'hôte).**
+`ardoise-format` code le format v1 à l'octet ; `ardoise-core` monte un
+volume (quatre copies du superbloc), lit fichiers et dossiers en
+vérifiant chaque somme sous un budget de blocs lus, construit une image
+hors ligne et vérifie un volume entier ; l'outil `ardoise` fait `mkfs`,
+`ls`, `cat` et `check` ; `ardoise-fuzz` mute chaque champ de chaque
+structure d'images saines et prouve l'absence de panique, le travail et
+l'allocation bornés ; une image de référence figée est relue à l'identique
+par un lecteur Python indépendant. **Rien n'écrit encore en ligne** : la
+copie sur écriture, les lots atomiques, les quotas et la preuve des
+coupures sont le jalon A.2 ; il n'y a pas encore de cache (A.3), ni de
+service sur Silex (A.4).
 
 ## Place dans Silex
 
@@ -76,6 +78,8 @@ cargo run --release -p ardoise -- ls image.img [chemin]
 cargo run --release -p ardoise -- cat image.img <chemin>
 cargo run --release -p ardoise -- check image.img
 cargo run --release -p ardoise-fuzz -- image --seconds 60
+cargo run --release -p ardoise-fuzz --bin ardoise-mesure   # débits
+python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendant
 ```
 
 ## Feuille de route
@@ -83,7 +87,7 @@ cargo run --release -p ardoise-fuzz -- image --seconds 60
 | Jalon | Version | Où | Contenu |
 |---|---|---|---|
 | — | 0.1.0 | — | projet et conception (fait) |
-| A.1 | 0.2.0 | hôte | format v1, lecture vérifiée, outil `mkfs`/`ls`/`cat`/`check`, fuzzing d'images hostiles |
+| A.1 | 0.2.0 | hôte | format v1, lecture vérifiée, outil `mkfs`/`ls`/`cat`/`check`, fuzzing d'images hostiles (fait) |
 | A.2 | 0.3.0 | hôte | écriture COW, lots atomiques, quotas, preuve des coupures, `scrub` |
 | A.3 | 0.4.0 | hôte | cache partagé, lectures parallèles, protocole `silex-proto-fs` |
 | A.4 | 0.5.0 | Silex | service `fs` en lecture |

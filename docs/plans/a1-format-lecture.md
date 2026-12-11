@@ -5,7 +5,7 @@ une image est construite depuis une arborescence de l'hôte, montée, lue et
 vérifiée ; toute image fabriquée est refusée proprement, sans panique, en
 travail borné.
 
-**Version :** tâches → 0.1.k ; fin du jalon → **0.2.0**.
+**Version :** tâches → 0.1.k ; fin du jalon → **0.2.0**. **État : fait (0.2.0)** ; bilan en fin de plan.
 
 **Taille visée (hors tests) :** `ardoise-format` < 2 000 lignes ;
 `ardoise-core` (lecture et construction) < 1 800 ; outil < 500.
@@ -61,3 +61,17 @@ génération ; budget non débité.
 ## Hors du jalon
 
 Écriture en ligne (A.2), cache (A.3), service (A.4).
+
+## Bilan (0.2.0)
+
+- Taille hors tests et lignes vides ou de commentaire : `ardoise-format`
+  ≈ 1 470 lignes, `ardoise-core` ≈ 1 540, outil ≈ 350 : sous les cibles.
+- Mutations : voir l'entrée 0.2.0 du `CHANGELOG.md` ; chaque survivante a
+  reçu un test (`crates/*/tests/mutants.rs`), a fait retirer une branche
+  morte, ou est consignée comme équivalente avec sa raison.
+- Écarts : la tâche 11 a ajouté un lecteur Python indépendant
+  (`outils/lire.py`) et la preuve d'allocation bornée par compteur
+  (`crates/ardoise-fuzz/tests/allocation.rs`), qui n'étaient pas au plan.
+- Coût connu : sans cache, une recherche dans un dossier relit et
+  revérifie toute sa chaîne de blocs (≈ 83 µs pour un dossier de 2 000
+  entrées sur l'hôte) ; le cache de blocs vérifiés est l'objet d'A.3.

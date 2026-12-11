@@ -18,7 +18,7 @@ use ardoise_format::{
     check_extent_order, positions, radix_entry,
 };
 
-use crate::fs::corrupt;
+use crate::fs::{check_bounds, corrupt};
 use crate::{BlockDevice, Budget, Error, Filesystem};
 
 /// Plafonds d'une vérification.
@@ -279,8 +279,10 @@ fn extent_walk<D: BlockDevice>(
     let id = node.id;
     let mut out = Vec::new();
     let mut nodes = 0u64;
-    let mut stack = alloc::vec![(*root, root.level)];
-    while let Some((ptr, level)) = stack.pop() {
+    // Chaque sous-arbre reçoit ses bornes `[basse, haute)` en blocs
+    // logiques, comme à la lecture (`tree_next_extent`).
+    let mut stack: Vec<(Pointer, u8, u64, Option<u64>)> = alloc::vec![(*root, root.level, 0, None)];
+    while let Some((ptr, level, lower, upper)) = stack.pop() {
         let b = c.meta(&ptr, BlockKind::ExtentTree, level, id)?;
         nodes = nodes.saturating_add(1);
         let bad = corrupt(ptr.block, id);
@@ -288,15 +290,35 @@ fn extent_walk<D: BlockDevice>(
         h.check(&ptr, id).map_err(&bad)?;
         match en {
             ExtentNode::Inner(list) => {
-                for (_, child) in list.into_iter().rev() {
-                    stack.push((child, level.saturating_sub(1)));
+                let keys: Vec<u64> = list.iter().map(|(k, _)| u64::from(*k)).collect();
+                check_bounds(&keys, &lower, upper.as_ref()).map_err(&bad)?;
+                for (i, (key, child)) in list.into_iter().enumerate().rev() {
+                    let next = keys.get(i.saturating_add(1)).copied();
+                    stack.push((
+                        child,
+                        level.saturating_sub(1),
+                        u64::from(key),
+                        next.or(upper),
+                    ));
                 }
             }
-            ExtentNode::Leaf(list) => out.extend(list),
+            ExtentNode::Leaf(list) => {
+                let hi = upper.unwrap_or(u64::MAX);
+                if list
+                    .iter()
+                    .any(|e| u64::from(e.logical) < lower || e.logical_end() > hi)
+                {
+                    return Err(bad(FormatError::ExtentBeyondSize));
+                }
+                out.extend(list);
+            }
         }
     }
     Ok((out, nodes))
 }
+
+/// Nœud de dossier à visiter : pointeur, niveau, bornes basse et haute.
+type DirTask = (Pointer, u8, Vec<u8>, Option<Vec<u8>>);
 
 /// Parcours complet d'un arbre de dossier : entrées dans l'ordre (vérifié
 /// strictement croissant d'une feuille à l'autre), nombre de nœuds.
@@ -307,8 +329,11 @@ fn dir_walk<D: BlockDevice>(
 ) -> Result<(Vec<DirEntry>, u64), Error> {
     let mut out: Vec<DirEntry> = Vec::new();
     let mut nodes = 0u64;
-    let mut stack = alloc::vec![(*root, root.level)];
-    while let Some((ptr, level)) = stack.pop() {
+    // Chaque sous-arbre reçoit ses bornes `[basse, haute)`, comme à la
+    // lecture (`dir_descend`) ; clés triées dans chaque nœud (décodage) et
+    // intervalles disjoints : l'ordre d'une feuille à l'autre en découle.
+    let mut stack: Vec<DirTask> = alloc::vec![(*root, root.level, Vec::new(), None)];
+    while let Some((ptr, level, lower, upper)) = stack.pop() {
         let b = c.meta(&ptr, BlockKind::DirTree, level, id)?;
         nodes = nodes.saturating_add(1);
         let bad = corrupt(ptr.block, id);
@@ -316,17 +341,20 @@ fn dir_walk<D: BlockDevice>(
         h.check(&ptr, id).map_err(&bad)?;
         match dn {
             DirNode::Inner(list) => {
-                for (_, child) in list.into_iter().rev() {
-                    stack.push((child, level.saturating_sub(1)));
+                let keys: Vec<Vec<u8>> = list.iter().map(|(k, _)| k.clone()).collect();
+                check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
+                for (i, (key, child)) in list.into_iter().enumerate().rev() {
+                    let next = keys
+                        .get(i.saturating_add(1))
+                        .cloned()
+                        .or_else(|| upper.clone());
+                    stack.push((child, level.saturating_sub(1), key, next));
                 }
             }
             DirNode::Leaf(list) => {
-                for e in list {
-                    if out.last().is_some_and(|l| l.name >= e.name) {
-                        return Err(bad(FormatError::KeysOutOfOrder));
-                    }
-                    out.push(e);
-                }
+                let keys: Vec<&[u8]> = list.iter().map(|e| e.name.as_slice()).collect();
+                check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
+                out.extend(list);
             }
         }
     }
@@ -396,10 +424,9 @@ fn domains<D: BlockDevice>(c: &mut Ctx<'_, D>, nodes: &BTreeMap<u64, ObjectNode>
         return;
     }
     let mut raw = alloc::vec![0u8; len];
-    match c.fs.read_content(table, 0, &mut raw, &mut c.budget) {
-        Ok(n) if n == len => {}
-        Ok(_) => return c.error(corrupt(0, OBJ_DOMAINS)(FormatError::Truncated)),
-        Err(e) => return c.error(e),
+    // `raw` a la taille de la table : la lecture le remplit en entier.
+    if let Err(e) = c.fs.read_content(table, 0, &mut raw, &mut c.budget) {
+        return c.error(e);
     }
     let mut list = Vec::new();
     for chunk in raw.chunks_exact(DOMAIN_SIZE) {
@@ -447,10 +474,9 @@ fn space_map<D: BlockDevice>(c: &mut Ctx<'_, D>) -> Result<(), Error> {
         set = set.saturating_add(bitmap_count(b));
         let base = index.saturating_mul(BITMAP_BITS);
         let mut want = [0u8; BLOCK_SIZE];
+        // Les blocs atteints sont tous < N (pointeurs et étendues vérifiés).
         for blk in c.reachable.range(base..base.saturating_add(BITMAP_BITS)) {
-            if *blk < sb.total_blocks {
-                bitmap_set(&mut want, blk.saturating_sub(base), true);
-            }
+            bitmap_set(&mut want, blk.saturating_sub(base), true);
         }
         if want != *b {
             let first = (0..BITMAP_BITS)
@@ -470,7 +496,9 @@ fn space_map<D: BlockDevice>(c: &mut Ctx<'_, D>) -> Result<(), Error> {
         c.error(mismatch);
         return Ok(());
     }
-    if set != sb.used_blocks || c.reachable.len() as u64 != sb.used_blocks {
+    // Chaque feuille égale les blocs atteints qu'elle couvre et aucun bloc
+    // atteint n'est hors des feuilles : `set` est le nombre de blocs atteints.
+    if set != sb.used_blocks {
         c.error(mismatch);
     }
     Ok(())

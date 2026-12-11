@@ -1,0 +1,585 @@
+//! Tests écrits pour tuer les mutations que la campagne de `cargo mutants`
+//! du jalon A.1 avait laissées survivre dans `ardoise-core` (chaque test
+//! cite la mutation).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic,
+    clippy::cast_possible_truncation
+)]
+
+mod common;
+
+use ardoise_core::*;
+use ardoise_format::{BLOCK_SIZE, Block};
+use common::*;
+
+/// budget.rs : `Budget::remaining` remplacé par une constante.
+#[test]
+fn budget_remaining_counts_down() {
+    let mut b = Budget::new(5);
+    assert_eq!(b.remaining(), 5);
+    b.take(2).unwrap();
+    assert_eq!((b.used(), b.remaining()), (2, 3));
+    assert_eq!(b.take(4), Err(Error::WorkLimit));
+    assert_eq!(b.remaining(), 3);
+    b.take(3).unwrap();
+    assert_eq!(b.remaining(), 0);
+}
+
+/// device.rs : `MemDevice::to_bytes` et la lecture par référence
+/// remplacées par des constantes.
+#[test]
+fn mem_device_bytes_and_reads_through_a_reference() {
+    let mut d = MemDevice::new(3);
+    d.block_mut(1).unwrap()[7] = 42;
+    let bytes = d.to_bytes();
+    assert_eq!(bytes.len(), 3 * BLOCK_SIZE);
+    assert_eq!(bytes[BLOCK_SIZE + 7], 42);
+    assert_eq!(MemDevice::from_bytes(&bytes), d);
+    let r = &d;
+    let mut buf: Block = [0xFF; BLOCK_SIZE];
+    BlockDevice::read_block(&r, 1, &mut buf).unwrap();
+    assert_eq!(buf[7], 42);
+    assert_eq!(buf[8], 0);
+    assert!(BlockDevice::read_block(&r, 3, &mut buf).is_err());
+    assert_eq!(BlockDevice::block_count(&r), 3);
+}
+
+/// fs.rs : `path.len() > MAX_PATH_LEN` changé en `>=`.
+#[test]
+fn a_path_of_exactly_the_limit_is_resolved() {
+    let dev = image(&[("a", b"x")], 128);
+    let fs = Filesystem::mount(&dev).unwrap();
+    // `a` précédé de barres : composants vides ignorés.
+    let mut path = vec![b'/'; MAX_PATH_LEN - 1];
+    path.push(b'a');
+    assert!(fs.resolve(&path, &mut budget()).is_ok());
+    let mut longer = vec![b'/'; MAX_PATH_LEN];
+    longer.push(b'a');
+    assert_eq!(
+        fs.resolve(&longer, &mut budget()).map(|_| ()),
+        Err(Error::InvalidName)
+    );
+}
+
+/// build.rs : `end > w.end` changé en `>=` (un volume rempli exactement).
+/// Une trentaine de constructions : trop lourd pour Miri.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn build_may_fill_the_volume_exactly() {
+    let spec: Vec<(String, Vec<u8>)> = (0..6)
+        .map(|i| (format!("f{i}"), bytes(i, 40_000 + 4096 * i as usize)))
+        .collect();
+    let spec_ref: Vec<(&str, &[u8])> = spec
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_slice()))
+        .collect();
+    let t = tree(&spec_ref);
+    // Plus petit volume qui accepte l'arborescence.
+    let mut found = None;
+    for total in 64..256u64 {
+        let mut dev = MemDevice::new(total);
+        if let Ok(r) = build(&mut dev, &t, &options(total)) {
+            found = Some((total, r));
+            break;
+        }
+    }
+    let (total, report) = found.expect("aucune taille ne convient");
+    assert!(total > 64, "arborescence trop petite pour le test");
+    let mut dev = MemDevice::new(total - 1);
+    assert_eq!(
+        build(&mut dev, &t, &options(total - 1)).map(|_| ()),
+        Err(BuildError::NoSpace)
+    );
+    // Au plus petit volume, chaque bloc sert.
+    assert_eq!(report.used_blocks, total);
+}
+
+/// build.rs : `/` changé en `*` dans `default_reserve`.
+#[test]
+fn default_reserve_follows_the_rule() {
+    for (n, r) in [
+        (1000u64, 125u64),
+        (40_000, 4096),
+        (250_000, 5000),
+        (1_000_000, 20_000),
+        (1 << 30, 262_144),
+    ] {
+        assert_eq!(default_reserve(n), r, "{n} blocs");
+    }
+}
+
+/// Niveau de la racine de l'arbre du dossier `path`.
+fn dir_root_level(dev: &MemDevice, path: &[u8]) -> u8 {
+    let fs = Filesystem::mount(dev).unwrap();
+    let (id, _) = fs.resolve(path, &mut budget()).unwrap();
+    let p = fs.node_pointer(id, &mut budget()).unwrap();
+    let node = ardoise_format::ObjectNode::decode(dev.block(p.block).unwrap()).unwrap();
+    match node.content {
+        ardoise_format::NodeContent::Directory(Some(root)) => root.level,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// build.rs : `used + s > NODE_SPACE` changé en `>=` dans `pack` (une
+/// feuille remplie à l'octet).
+#[test]
+fn build_fills_a_dir_leaf_exactly() {
+    let names = |n: u8| -> Vec<(String, Vec<u8>)> {
+        (0..n)
+            .map(|i| {
+                let mut name = String::from(char::from(b'a' + i));
+                name.push_str(&"z".repeat(243));
+                (format!("d/{name}"), vec![])
+            })
+            .collect()
+    };
+    for (n, level) in [(16u8, 0u8), (17, 1)] {
+        let spec = names(n);
+        let spec_ref: Vec<(&str, &[u8])> = spec
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_slice()))
+            .collect();
+        let dev = image(&spec_ref, 128);
+        assert_eq!(dir_root_level(&dev, b"d"), level, "{n} noms");
+    }
+}
+
+/// build.rs : `len > MAX_DIR_ENTRIES` changé en `>=` (un dossier de 65 536
+/// entrées se construit, et se vérifie). Trop lourd pour Miri.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn build_accepts_a_directory_of_the_maximal_size() {
+    let mut d = Dir::new();
+    for i in 0..ardoise_format::MAX_DIR_ENTRIES {
+        d.entries
+            .insert(format!("{i:05x}").into_bytes(), Entry::File(Vec::new()));
+    }
+    let mut root = Dir::new();
+    root.entries.insert(b"d".to_vec(), Entry::Dir(d.clone()));
+    let total = 70_000;
+    let mut dev = MemDevice::new(total);
+    build(&mut dev, &root, &options(total)).unwrap();
+    // Le volume couvre trois feuilles de la carte d'espace (build.rs :
+    // `/` changé en `*` dans `map_blocks` compterait des blocs de radix
+    // qui n'existent pas) : la vérification complète doit être propre.
+    let fs = Filesystem::mount(&dev).unwrap();
+    let report = check(&fs, &CheckLimits::default());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.files, ardoise_format::MAX_DIR_ENTRIES);
+    d.entries.insert(b"zzzzz".to_vec(), Entry::File(Vec::new()));
+    root.entries.insert(b"d".to_vec(), Entry::Dir(d));
+    let mut dev = MemDevice::new(total);
+    assert_eq!(
+        build(&mut dev, &root, &options(total)).map(|_| ()),
+        Err(BuildError::DirectoryTooLarge)
+    );
+}
+
+/// Réécrit le nœud de l'objet `id` (volume dont le radix a une hauteur 1)
+/// par `edit`, puis recalcule les sommes jusqu'aux deux copies du
+/// superbloc de la génération 1.
+fn rewrite_node(dev: &mut MemDevice, id: u64, edit: impl FnOnce(&mut Block)) {
+    use ardoise_format::crc32c::crc32c;
+    let n = dev.block_count();
+    let sb_block = *dev.block(1).unwrap();
+    let table = u64::from_le_bytes(sb_block[56..64].try_into().unwrap());
+    assert_eq!(sb_block[56 + 25], 0, "radix de hauteur 1 attendu");
+    let leaf = *dev.block(table).unwrap();
+    let at = 32 * usize::try_from(id).unwrap();
+    let node_block = u64::from_le_bytes(leaf[at..at + 8].try_into().unwrap());
+    let node = dev.block_mut(node_block).unwrap();
+    edit(node);
+    let sum = u64::from(crc32c(node));
+    let leaf = dev.block_mut(table).unwrap();
+    leaf[at + 16..at + 24].copy_from_slice(&sum.to_le_bytes());
+    let sum = u64::from(crc32c(leaf));
+    for (pos, copy) in [(1u64, 0u8), (n - 1, 1)] {
+        let sb = dev.block_mut(pos).unwrap();
+        sb[56 + 16..56 + 24].copy_from_slice(&sum.to_le_bytes());
+        assert_eq!(sb[12], copy);
+        let s = u64::from(crc32c(&sb[..4088]));
+        sb[4088..].copy_from_slice(&s.to_le_bytes());
+    }
+}
+
+/// check.rs : `domains` remplacé par `()` (usage d'un domaine faux).
+#[test]
+fn check_reports_a_wrong_domain_usage() {
+    let mut dev = image(&[("a", b"x"), ("b/c", &[7u8; 5000])], 128);
+    {
+        let fs = Filesystem::mount(&dev).unwrap();
+        assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+    }
+    // Table des domaines en ligne : domaine 0 aux octets 96..128, usage à 8.
+    rewrite_node(&mut dev, ardoise_format::OBJ_DOMAINS, |b| {
+        let usage = u64::from_le_bytes(b[104..112].try_into().unwrap());
+        b[104..112].copy_from_slice(&(usage + 1).to_le_bytes());
+    });
+    let fs = Filesystem::mount(&dev).unwrap();
+    let report = check(&fs, &CheckLimits::default());
+    assert!(
+        report.errors.iter().any(|e| matches!(
+            e,
+            Error::Corrupted {
+                reason: ardoise_format::FormatError::UsageMismatch,
+                ..
+            }
+        )),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// fs.rs : `s.generation > cur.generation` changé en `>=` au montage (à
+/// génération égale, le primaire l'emporte sur son miroir).
+#[test]
+fn at_equal_generation_the_primary_wins() {
+    use ardoise_format::crc32c::crc32c;
+    let mut dev = image(&[("a", b"x")], 128);
+    let primary_time = Filesystem::mount(&dev).unwrap().superblock().commit_time;
+    let mirror = dev.block_mut(127).unwrap();
+    mirror[128..136].copy_from_slice(&(primary_time + 1).to_le_bytes());
+    let s = u64::from(crc32c(&mirror[..4088]));
+    mirror[4088..].copy_from_slice(&s.to_le_bytes());
+    let fs = Filesystem::mount(&dev).unwrap();
+    assert_eq!(fs.superblock().commit_time, primary_time);
+    assert!(fs.report().disagreement);
+}
+
+/// build.rs : `nodes.len() > 1` changé en `<` (arbre d'étendues à deux
+/// niveaux : plus de 127 étendues). Trop lourd pour Miri.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_file_with_a_two_level_extent_tree_round_trips() {
+    let content = bytes(9, 128 * 65536 + 1);
+    let dev = image(&[("gros", &content)], 2300);
+    let fs = Filesystem::mount(&dev).unwrap();
+    let (id, _) = fs.resolve(b"gros", &mut budget()).unwrap();
+    assert_eq!(fs.extents(id, &mut budget()).unwrap().len(), 129);
+    assert_eq!(read_all(&fs, id), content);
+    assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+}
+
+/// build.rs : `reserved > total / 2` changé en `>=`.
+#[test]
+fn the_reserve_may_reach_half_the_volume() {
+    let t = tree(&[("a", b"x")]);
+    for (reserve, ok) in [(64u64, true), (65, false)] {
+        let mut o = options(128);
+        o.reserved_blocks = Some(reserve);
+        let mut dev = MemDevice::new(128);
+        let r = build(&mut dev, &t, &o).map(|_| ());
+        if ok {
+            assert_eq!(r, Ok(()));
+        } else {
+            assert_eq!(r, Err(BuildError::BadReserve));
+        }
+    }
+}
+
+/// fs.rs : `out.len() < max` changé en `<=` dans `list` (une feuille de
+/// trop lue une fois la page pleine).
+#[test]
+fn a_full_page_reads_no_further_leaf() {
+    // 300 noms : deux feuilles au moins.
+    let names: Vec<String> = (0..300).map(|i| format!("n{i:04}")).collect();
+    let spec: Vec<(String, &[u8])> = names.iter().map(|n| (format!("d/{n}"), &b""[..])).collect();
+    let spec_ref: Vec<(&str, &[u8])> = spec.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+    let dev = image(&spec_ref, 512);
+    let fs = Filesystem::mount(&dev).unwrap();
+    let (dir, _) = fs.resolve(b"d", &mut budget()).unwrap();
+    let mut by_list = budget();
+    let page = fs.list(dir, None, 1, &mut by_list).unwrap();
+    assert_eq!(page.len(), 1);
+    let mut by_lookup = budget();
+    fs.lookup(dir, &page[0].name, &mut by_lookup).unwrap();
+    assert_eq!(by_list.used(), by_lookup.used());
+}
+
+/// check.rs : `errors.len() < max_errors` changé en `<=` ; aussi le
+/// plafond lui-même.
+#[test]
+fn check_reports_at_most_max_errors() {
+    let mut dev = image(&[("a", &[1u8; 5000]), ("b", &[2u8; 5000])], 128);
+    let blocks: Vec<u64> = {
+        let fs = Filesystem::mount(&dev).unwrap();
+        [&b"a"[..], b"b"]
+            .iter()
+            .map(|p| {
+                let (id, _) = fs.resolve(p, &mut budget()).unwrap();
+                fs.extents(id, &mut budget()).unwrap()[0].physical
+            })
+            .collect()
+    };
+    for b in blocks {
+        dev.block_mut(b).unwrap()[0] ^= 0xFF;
+    }
+    let fs = Filesystem::mount(&dev).unwrap();
+    let all = check(&fs, &CheckLimits::default());
+    assert_eq!(all.errors.len(), 2, "{:?}", all.errors);
+    assert!(!all.truncated);
+    for max in [0usize, 1] {
+        let limits = CheckLimits {
+            max_errors: max,
+            ..CheckLimits::default()
+        };
+        let r = check(&fs, &limits);
+        assert_eq!(r.errors.len(), max);
+        assert!(r.truncated);
+    }
+}
+
+/// fs.rs : `logical × 4096 < end` changé en `<=` dans `read_content`
+/// (une descente de l'arbre d'étendues de trop quand la lecture finit sur
+/// une borne d'étendue). Trop lourd pour Miri.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_read_ending_on_an_extent_boundary_reads_nothing_more() {
+    let content = bytes(5, 97 * 65536 + 1);
+    let dev = image(&[("f", &content)], 2048);
+    let fs = Filesystem::mount(&dev).unwrap();
+    let (id, _) = fs.resolve(b"f", &mut budget()).unwrap();
+    let used = |len: usize| {
+        let mut b = budget();
+        let mut buf = vec![0u8; len];
+        assert_eq!(fs.read_at(id, 0, &mut buf, &mut b).unwrap(), len);
+        assert_eq!(buf[..], content[..len]);
+        b.used()
+    };
+    assert_eq!(used(65536), used(65535));
+}
+
+/// Réécrit les deux copies du superbloc de la génération 1 par `edit`,
+/// somme recalculée.
+fn rewrite_superblock(dev: &mut MemDevice, edit: impl Fn(&mut Block)) {
+    use ardoise_format::crc32c::crc32c;
+    let n = dev.block_count();
+    for pos in [1u64, n - 1] {
+        let sb = dev.block_mut(pos).unwrap();
+        edit(sb);
+        let s = u64::from(crc32c(&sb[..4088]));
+        sb[4088..].copy_from_slice(&s.to_le_bytes());
+    }
+}
+
+/// check.rs (`… || id >= next_object` changé en `&&`) et fs.rs
+/// (`id == 0 || id >= next_object` changé en `&&`) : un objet présent dans
+/// la table au-delà du prochain identifiant annoncé.
+#[test]
+fn objects_beyond_next_object_do_not_exist() {
+    let mut dev = image(&[("a", b"1"), ("b", b"2"), ("c", b"3")], 128);
+    let (last, next) = {
+        let fs = Filesystem::mount(&dev).unwrap();
+        let (id, _) = fs.resolve(b"c", &mut budget()).unwrap();
+        (id, fs.superblock().next_object)
+    };
+    assert_eq!(next, last + 1);
+    rewrite_superblock(&mut dev, |sb| {
+        sb[120..128].copy_from_slice(&last.to_le_bytes())
+    });
+    let fs = Filesystem::mount(&dev).unwrap();
+    assert_eq!(fs.superblock().next_object, last);
+    assert_eq!(
+        fs.stat(last, &mut budget()).map(|_| ()),
+        Err(Error::NotFound)
+    );
+    let report = check(&fs, &CheckLimits::default());
+    assert!(
+        report.errors.iter().any(|e| matches!(
+            e,
+            Error::Corrupted {
+                object,
+                reason: ardoise_format::FormatError::BadObjectId,
+                ..
+            } if *object == last
+        )),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// check.rs : `id == 0 || (réservé) || …` changé en `&&` : une entrée de
+/// la table à un identifiant réservé (4 à 15).
+#[test]
+fn a_reserved_identifier_in_the_table_is_refused() {
+    use ardoise_format::crc32c::crc32c;
+    let mut dev = image(&[("a", b"1")], 128);
+    let table = u64::from_le_bytes(dev.block(1).unwrap()[56..64].try_into().unwrap());
+    let leaf = dev.block_mut(table).unwrap();
+    // L'entrée 5 désigne le nœud de l'objet 16.
+    let (src, dst) = (32 * 16, 32 * 5);
+    let entry: [u8; 32] = leaf[src..src + 32].try_into().unwrap();
+    leaf[dst..dst + 32].copy_from_slice(&entry);
+    let sum = u64::from(crc32c(leaf));
+    rewrite_superblock(&mut dev, |sb| {
+        sb[72..80].copy_from_slice(&sum.to_le_bytes())
+    });
+    let fs = Filesystem::mount(&dev).unwrap();
+    let report = check(&fs, &CheckLimits::default());
+    assert!(
+        report.errors.iter().any(|e| matches!(
+            e,
+            Error::Corrupted {
+                object: 5,
+                reason: ardoise_format::FormatError::BadObjectId,
+                ..
+            }
+        )),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// check.rs : `!=` changé en `==` dans la recherche du premier bit faux de
+/// la carte d'espace (le bloc rapporté).
+#[test]
+fn a_wrong_space_map_bit_is_reported_at_its_block() {
+    use ardoise_format::crc32c::crc32c;
+    let mut dev = image(&[("a", b"1")], 128);
+    let sb = *dev.block(1).unwrap();
+    assert_eq!(sb[88 + 25], 0, "carte de hauteur 1 attendue");
+    let root = u64::from_le_bytes(sb[88..96].try_into().unwrap());
+    let leaf = u64::from_le_bytes(dev.block(root).unwrap()[0..8].try_into().unwrap());
+    // Le bloc 100 est libre : on le marque alloué.
+    let bits = dev.block_mut(leaf).unwrap();
+    assert_eq!(bits[100 / 8] & (1 << (100 % 8)), 0);
+    bits[100 / 8] |= 1 << (100 % 8);
+    let sum = u64::from(crc32c(bits));
+    let r = dev.block_mut(root).unwrap();
+    r[16..24].copy_from_slice(&sum.to_le_bytes());
+    let sum = u64::from(crc32c(r));
+    rewrite_superblock(&mut dev, |sb| {
+        sb[104..112].copy_from_slice(&sum.to_le_bytes())
+    });
+    let fs = Filesystem::mount(&dev).unwrap();
+    let report = check(&fs, &CheckLimits::default());
+    assert!(
+        report.errors.iter().any(|e| matches!(
+            e,
+            Error::Corrupted {
+                block: 100,
+                reason: ardoise_format::FormatError::SpaceMapMismatch,
+                ..
+            }
+        )),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// fs.rs : `check_bounds` remplacé par `Ok(())` (une feuille dont les clés
+/// sortent des bornes que lui donne son parent).
+#[test]
+fn a_leaf_outside_its_parent_bounds_is_corrupt() {
+    use ardoise_format::crc32c::crc32c;
+    let spec: Vec<(String, Vec<u8>)> = (0..17u8)
+        .map(|i| {
+            let mut name = String::from(char::from(b'a' + i));
+            name.push_str(&"z".repeat(243));
+            (format!("d/{name}"), vec![])
+        })
+        .collect();
+    let spec_ref: Vec<(&str, &[u8])> = spec
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_slice()))
+        .collect();
+    let mut dev = image(&spec_ref, 128);
+    let (dir, root) = {
+        let fs = Filesystem::mount(&dev).unwrap();
+        let (dir, _) = fs.resolve(b"d", &mut budget()).unwrap();
+        let p = fs.node_pointer(dir, &mut budget()).unwrap();
+        let node = ardoise_format::ObjectNode::decode(dev.block(p.block).unwrap()).unwrap();
+        let ardoise_format::NodeContent::Directory(Some(root)) = node.content else {
+            panic!("dossier attendu");
+        };
+        (dir, root)
+    };
+    assert_eq!(root.level, 1);
+    // Deuxième clé du nœud interne : « q… » devient « r… » ; la feuille
+    // qu'elle désigne commence par « q… », sous sa borne basse.
+    let inner = dev.block_mut(root.block).unwrap();
+    let second = 32 + 33 + 244;
+    assert_eq!((inner[second], inner[second + 1]), (244, b'q'));
+    inner[second + 1] = b'r';
+    let sum = u64::from(crc32c(inner));
+    rewrite_node(&mut dev, dir, |b| {
+        b[112..120].copy_from_slice(&sum.to_le_bytes())
+    });
+    let fs = Filesystem::mount(&dev).unwrap();
+    let out_of_bounds = |r: Result<(), Error>| {
+        matches!(
+            r,
+            Err(Error::Corrupted {
+                reason: ardoise_format::FormatError::KeyOutOfBounds,
+                ..
+            })
+        )
+    };
+    assert!(out_of_bounds(
+        fs.list(dir, None, 100, &mut budget()).map(|_| ())
+    ));
+    let report = check(&fs, &CheckLimits::default());
+    assert!(
+        report.errors.iter().any(|e| out_of_bounds(Err(*e))),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// fs.rs : `logical < lower || end > hi` changé en `&&` dans
+/// `tree_next_extent` (une étendue sous la borne basse de sa feuille).
+/// Trop lourd pour Miri.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn an_extent_below_its_leaf_bound_is_corrupt() {
+    use ardoise_format::crc32c::crc32c;
+    let content = bytes(9, 128 * 65536 + 1);
+    let mut dev = image(&[("gros", &content)], 2300);
+    let (id, root) = {
+        let fs = Filesystem::mount(&dev).unwrap();
+        let (id, _) = fs.resolve(b"gros", &mut budget()).unwrap();
+        let p = fs.node_pointer(id, &mut budget()).unwrap();
+        let node = ardoise_format::ObjectNode::decode(dev.block(p.block).unwrap()).unwrap();
+        let ardoise_format::NodeContent::ExtentTree(root) = node.content else {
+            panic!("arbre d'étendues attendu");
+        };
+        (id, root)
+    };
+    assert_eq!(root.level, 1);
+    // Clé de la deuxième feuille (bloc logique 127 × 16) augmentée de 1.
+    let inner = dev.block_mut(root.block).unwrap();
+    let key = u32::from_le_bytes(inner[72..76].try_into().unwrap());
+    assert_eq!(key, 127 * 16);
+    inner[72..76].copy_from_slice(&(key + 1).to_le_bytes());
+    let sum = u64::from(crc32c(inner));
+    rewrite_node(&mut dev, id, |b| {
+        b[112..120].copy_from_slice(&sum.to_le_bytes())
+    });
+    let fs = Filesystem::mount(&dev).unwrap();
+    let mut buf = vec![0u8; 4096];
+    assert!(matches!(
+        fs.read_at(id, u64::from(key) * 4096, &mut buf, &mut budget()),
+        Err(Error::Corrupted {
+            reason: ardoise_format::FormatError::ExtentBeyondSize,
+            ..
+        })
+    ));
+    // La vérification complète voit la même faute (check.rs, bornes des
+    // sous-arbres d'étendues).
+    let report = check(&fs, &CheckLimits::default());
+    assert!(
+        report.errors.iter().any(|e| matches!(
+            e,
+            Error::Corrupted {
+                reason: ardoise_format::FormatError::ExtentBeyondSize,
+                ..
+            }
+        )),
+        "{:?}",
+        report.errors
+    );
+}
