@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.2 — 2026-12-11 · « Lire sans croire »
+
+Jalon A.1, tâches 6 à 11 (sauf vecteurs figés, mesures et campagne de mutations, qui closent le jalon) : montage, lecture vérifiée, construction d'image, vérification complète, outil hôte, fuzzing d'images hostiles.
+
+- `ardoise-core` : traits `BlockDevice` (lecture par `&self`, partageable entre fils) et `BlockDeviceMut`, volume en mémoire `MemDevice` ; `Budget` de blocs lus, débité avant chaque lecture (`WorkLimit`). Montage sur les quatre copies du superbloc (génération la plus haute, primaire à égalité), rapport par copie (vide, valide, refusée, illisible) et désaccord primaire-miroir.
+- Lecture : table des objets par radix (niveau strictement décroissant), nœuds vérifiés contre pointeur et en-tête, données en ligne, liste ou arbre d'étendues (bornes de chaque sous-arbre vérifiées, reprise par borne haute strictement croissante), étendues lues entières et sommées avant toute copie, trous en zéros ; dossiers (recherche, liste paginée sans état par dernier nom, au plus 1 024 entrées par appel) ; résolution de chemins sans `.` ni `..`, 4 096 octets au plus. Une corruption rend `Corrupted { bloc, objet, règle }` pour cet objet seul.
+- Construction hors ligne (`build`) : identifiants en largeur, données en étendues de 16 blocs, listes ou arbres d'étendues, arbres de dossier remplis par octets, radix de hauteur minimale, carte d'espace exacte (point fixe sur ses propres blocs), table des domaines (système), réserve par défaut, génération 1 dans la case 1 et son miroir.
+- Vérification complète (`check`) : parcours itératif de tout ce que le superbloc désigne, sommes des données relues, bloc atteint deux fois, objets orphelins ou en cycle, parents et genres, comptes de blocs des objets et des domaines, nombre d'entrées des dossiers, carte d'espace égale aux blocs atteints ; plafonds de blocs lus, d'objets et d'erreurs. Nouvelles règles de format pour ces constats (`SharedBlock`, `OrphanObject`, `MissingObject`, `SpaceMapMismatch`, `UsageMismatch`, `EntryCountMismatch`, `UnknownDomain`).
+- Outil `ardoise mkfs | ls | cat | check` : image sur l'hôte lue et écrite par positions, liens symboliques refusés, noms échappés à l'affichage (contrôles C0, C1, DEL, contrôles de direction), `SOURCE_DATE_EPOCH` respecté.
+- `ardoise-fuzz` : générateur d'arborescences (noms UTF-8 variés, tailles aux frontières du format, dossiers larges, fichiers de plus de 127 étendues), carte des images saines et recalcul des sommes jusqu'au superbloc, **mutations ciblées de 107 champs** (valeurs limites, bits inversés, valeurs au hasard ; sommes recalculées 7 fois sur 8), oracle : jamais de panique, lectures ≤ budget annoncé et toutes débitées, toute mutation d'un champ strict ou sans recalcul des sommes détectée. Cibles `image`, `superblock`, `node`, `tree_node` (accepté ⇒ réencodé à l'identique) et `roundtrip`.
+- **Allocation bornée** (règle de la reprise du 2026-12-11) : allocateur compteur, fil par fil ; aucun champ annoncé (nombre d'entrées jusqu'à `u32::MAX`, taille jusqu'à `u64::MAX`, noms de 255 octets, niveaux) ne fait dépasser 64 Kio au décodage d'un bloc ; sur 300 images mutées, le pic de tout l'outil reste sous 0,5 × la taille réelle de l'image. Le fuzzing de `check.sh` tourne sous `ulimit -v` et délai ; `scripts/mutations.sh` plafonne mémoire et durée par mutant.
+- Carte d'espace remplie et comparée par octets (et non bit à bit) ; optimisation des bibliothèques en profil de test.
+
 ## 0.1.1 — 2026-12-11 · « Chaque octet à sa place »
 
 Jalon A.1, tâches 1 à 5 : `ardoise-format` code le format v1 à l'octet.

@@ -81,6 +81,24 @@ pub fn bitmap_set(block: &mut Block, bit: u64, value: bool) {
     }
 }
 
+/// Met à 1 les bits `[start, end)` d'un bloc de la carte (bornés à 32 768).
+pub fn bitmap_set_range(block: &mut Block, start: u64, end: u64) {
+    let end = end.min(BITMAP_BITS);
+    let mut bit = start;
+    while bit < end {
+        if bit.is_multiple_of(8) && end.saturating_sub(bit) >= 8 {
+            // Octet entier.
+            if let Some(b) = usize::try_from(bit / 8).ok().and_then(|i| block.get_mut(i)) {
+                *b = 0xFF;
+            }
+            bit = bit.saturating_add(8);
+        } else {
+            bitmap_set(block, bit, true);
+            bit = bit.saturating_add(1);
+        }
+    }
+}
+
 /// Nombre de bits à 1 d'un bloc de la carte.
 #[must_use]
 pub fn bitmap_count(block: &Block) -> u64 {

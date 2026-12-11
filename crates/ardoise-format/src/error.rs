@@ -92,4 +92,19 @@ pub enum FormatError {
     DomainOverLimit,
     /// Entrées trop grandes pour un nœud (encodage).
     NodeOverflow,
+    /// Bloc atteint deux fois depuis le superbloc (vérification complète).
+    SharedBlock,
+    /// Objet de la table qu'aucun dossier n'atteint depuis la racine, ou
+    /// désigné par plusieurs entrées.
+    OrphanObject,
+    /// Objet désigné par une entrée de dossier mais absent de la table.
+    MissingObject,
+    /// Carte d'espace différente des blocs atteints.
+    SpaceMapMismatch,
+    /// Blocs comptés différents des blocs réels (objet ou domaine).
+    UsageMismatch,
+    /// Nombre d'entrées d'un dossier différent de sa taille.
+    EntryCountMismatch,
+    /// Domaine inexistant.
+    UnknownDomain,
 }

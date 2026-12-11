@@ -1,0 +1,108 @@
+//! Périphérique de blocs abstrait, et un périphérique en mémoire.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use ardoise_format::{BLOCK_SIZE, Block};
+
+/// Échec d'entrée-sortie du périphérique.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoError;
+
+/// Périphérique de blocs de 4 096 octets, lu par `&self` : un lecteur peut
+/// être partagé entre fils si le périphérique est `Sync`.
+pub trait BlockDevice {
+    /// Nombre de blocs.
+    fn block_count(&self) -> u64;
+    /// Lit le bloc `index` dans `buf`.
+    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError>;
+}
+
+/// Périphérique inscriptible.
+pub trait BlockDeviceMut: BlockDevice {
+    /// Écrit le bloc `index`.
+    fn write_block(&mut self, index: u64, data: &Block) -> Result<(), IoError>;
+    /// Rend durables les écritures précédentes.
+    fn flush(&mut self) -> Result<(), IoError>;
+}
+
+impl<D: BlockDevice + ?Sized> BlockDevice for &D {
+    fn block_count(&self) -> u64 {
+        (**self).block_count()
+    }
+    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
+        (**self).read_block(index, buf)
+    }
+}
+
+/// Volume en mémoire, bloc par bloc.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemDevice {
+    blocks: Vec<Block>,
+}
+
+impl MemDevice {
+    /// Volume de `blocks` blocs nuls.
+    #[must_use]
+    pub fn new(blocks: u64) -> Self {
+        let n = usize::try_from(blocks).unwrap_or(0);
+        Self {
+            blocks: vec![[0u8; BLOCK_SIZE]; n],
+        }
+    }
+
+    /// Volume à partir d'octets (complétés de zéros jusqu'au bloc entier).
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let blocks = bytes
+            .chunks(BLOCK_SIZE)
+            .map(|c| {
+                let mut b = [0u8; BLOCK_SIZE];
+                if let Some(dst) = b.get_mut(..c.len()) {
+                    dst.copy_from_slice(c);
+                }
+                b
+            })
+            .collect();
+        Self { blocks }
+    }
+
+    /// Octets du volume.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.blocks.iter().flatten().copied().collect()
+    }
+
+    /// Accès direct à un bloc (tests, fuzzing).
+    pub fn block_mut(&mut self, index: u64) -> Option<&mut Block> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.blocks.get_mut(i))
+    }
+
+    /// Accès direct à un bloc, en lecture.
+    #[must_use]
+    pub fn block(&self, index: u64) -> Option<&Block> {
+        usize::try_from(index).ok().and_then(|i| self.blocks.get(i))
+    }
+}
+
+impl BlockDevice for MemDevice {
+    fn block_count(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
+        *buf = *self.block(index).ok_or(IoError)?;
+        Ok(())
+    }
+}
+
+impl BlockDeviceMut for MemDevice {
+    fn write_block(&mut self, index: u64, data: &Block) -> Result<(), IoError> {
+        *self.block_mut(index).ok_or(IoError)? = *data;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}

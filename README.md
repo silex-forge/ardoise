@@ -8,14 +8,16 @@ de fichiers `fs` de Silex.
 L'ardoise est la pierre sur laquelle on écrit, et elle se délite en
 feuillets : les instantanés, que le format prépare dès la version 1.
 
-**État : 0.1.1 — jalon A.1 en cours.** La conception (frontière, modèle
-de menace, idées reprises d'ext4, btrfs, ZFS, bcachefs, XFS, F2FS et APFS,
-format v1 spécifié à l'octet, questions de l'étape 3 tranchées), les
-questions ouvertes et le découpage en jalons sont écrits. `ardoise-format`
-code le format v1 à l'octet (CRC32C, superblocs, pointeurs, nœuds,
-étendues, radix, arbres B+) et refuse toute règle violée ; le montage, la
-lecture, l'outil hôte et le fuzzing des images (reste du jalon A.1)
-arrivent.
+**État : 0.1.2 — jalon A.1 presque fini.** La conception, les questions
+ouvertes et le découpage en jalons sont écrits. `ardoise-format` code le
+format v1 à l'octet ; `ardoise-core` monte un volume (quatre copies du
+superbloc), lit fichiers et dossiers en vérifiant chaque somme, construit
+une image hors ligne et vérifie un volume entier ; l'outil `ardoise`
+fait `mkfs`, `ls`, `cat` et `check` ; `ardoise-fuzz` mute chaque champ de
+chaque structure d'images saines et prouve l'absence de panique, le
+travail et l'allocation bornés. Restent pour clore A.1 : vecteurs d'images
+figés, mesures de débit, campagne de mutations. **Rien n'écrit encore
+en ligne** (jalon A.2).
 
 ## Place dans Silex
 
@@ -67,6 +69,13 @@ stabilité, beauté**.
 ```sh
 ./check.sh            # fmt, clippy, tests, doc, no_std, fuzzing court, Miri
 ./check.sh --no-miri  # sans Miri
+scripts/mutations.sh ardoise-format   # campagne de mutations
+
+cargo run --release -p ardoise -- mkfs <dossier> image.img
+cargo run --release -p ardoise -- ls image.img [chemin]
+cargo run --release -p ardoise -- cat image.img <chemin>
+cargo run --release -p ardoise -- check image.img
+cargo run --release -p ardoise-fuzz -- image --seconds 60
 ```
 
 ## Feuille de route

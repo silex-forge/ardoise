@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"
@@ -38,6 +38,18 @@ cast_sign_loss = "deny"
 # fautive panique pendant les propriétés et le fuzzing au lieu de boucler.
 [profile.test]
 overflow-checks = true
+
+# Bibliothèques et banc optimisés même en test (vérifications de
+# débordement gardées) : les campagnes de propriétés et de fuzzing courtes de
+# `cargo test` restent rapides.
+[profile.dev.package.ardoise-format]
+opt-level = 3
+
+[profile.dev.package.ardoise-core]
+opt-level = 3
+
+[profile.dev.package.ardoise-fuzz]
+opt-level = 3
 
 [profile.release]
 overflow-checks = true

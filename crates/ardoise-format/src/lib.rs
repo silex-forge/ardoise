@@ -39,8 +39,8 @@ pub use name::validate_name;
 pub use node::{NodeContent, ObjectNode, blocks_for, check_extent_order};
 pub use pointer::Pointer;
 pub use radix::{
-    bitmap_count, bitmap_get, bitmap_set, encode_radix, radix_capacity, radix_digit, radix_entry,
-    radix_height_for,
+    bitmap_count, bitmap_get, bitmap_set, bitmap_set_range, encode_radix, radix_capacity,
+    radix_digit, radix_entry, radix_height_for,
 };
 pub use superblock::{CHECKSUM_CRC32C, MAGIC, Superblock, VERSION, position, positions};
 pub use volume::Volume;

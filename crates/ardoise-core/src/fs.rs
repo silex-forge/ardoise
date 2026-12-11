@@ -1,0 +1,607 @@
+//! Volume monté : choix du superbloc et lecture vérifiée.
+//!
+//! Chaque bloc lu débite le budget de l'opération, puis est vérifié contre
+//! le pointeur qui le désigne (somme, genre, niveau, naissance) et contre
+//! son en-tête. Toute descente (radix, arbres B+) suit un niveau qui décroît
+//! strictement : aucune image ne peut la faire boucler.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use ardoise_format::crc32c::crc32c;
+use ardoise_format::{
+    BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Extent, ExtentNode,
+    FIRST_USER_OBJECT, FormatError, MIN_VOLUME_BLOCKS, NodeContent, NodeHeader, OBJ_ROOT,
+    ObjectKind, ObjectNode, Pointer, Superblock, Volume, blocks_for, positions, radix_digit,
+    radix_entry, validate_name,
+};
+
+use crate::{BlockDevice, Budget, Error};
+
+/// Plus long chemin accepté par [`Filesystem::resolve`], en octets.
+pub const MAX_PATH_LEN: usize = 4096;
+/// Plus d'entrées rendues par un appel à [`Filesystem::list`].
+pub const MAX_LIST: usize = 1024;
+
+/// État d'une copie du superbloc au montage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyState {
+    /// Bloc entièrement nul (copie jamais écrite).
+    Empty,
+    /// Copie valide, de cette génération.
+    Valid(u64),
+    /// Copie refusée.
+    Invalid(FormatError),
+    /// Lecture impossible.
+    Io,
+}
+
+/// Ce que le montage a constaté sur les quatre copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountReport {
+    /// Copies aux blocs 0, 1, N − 2, N − 1.
+    pub copies: [CopyState; 4],
+    /// Un primaire et son miroir valides mais différents.
+    pub disagreement: bool,
+}
+
+/// Métadonnées d'un objet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stat {
+    /// Identifiant.
+    pub id: u64,
+    /// Genre.
+    pub kind: ObjectKind,
+    /// Octets (fichier) ou entrées (dossier).
+    pub size: u64,
+    /// Création (ns UTC).
+    pub created: u64,
+    /// Modification (ns UTC).
+    pub modified: u64,
+    /// Dossier parent.
+    pub parent: u64,
+    /// Domaine de quota.
+    pub domain: u32,
+    /// Blocs comptés.
+    pub blocks: u64,
+}
+
+/// Volume Ardoise monté en lecture.
+#[derive(Debug)]
+pub struct Filesystem<D> {
+    dev: D,
+    sb: Superblock,
+    report: MountReport,
+}
+
+/// Fabrique l'erreur `Corrupted` d'un bloc et d'un objet.
+pub(crate) fn corrupt(block: u64, object: u64) -> impl Fn(FormatError) -> Error {
+    move |reason| Error::Corrupted {
+        block,
+        object,
+        reason,
+    }
+}
+
+/// Objets visibles par l'interface publique : la racine et les objets
+/// ordinaires.
+fn public_id(id: u64) -> Result<(), Error> {
+    if id == OBJ_ROOT || id >= FIRST_USER_OBJECT {
+        Ok(())
+    } else {
+        Err(Error::NotFound)
+    }
+}
+
+impl<D: BlockDevice> Filesystem<D> {
+    /// Monte le volume : lit les quatre superblocs, garde la génération la
+    /// plus haute parmi les copies valides (à égalité, le primaire).
+    pub fn mount(dev: D) -> Result<Self, Error> {
+        let n = dev.block_count();
+        if n < MIN_VOLUME_BLOCKS {
+            return Err(Error::NoValidSuperblock);
+        }
+        let mut copies = [CopyState::Empty; 4];
+        let mut decoded: [Option<Superblock>; 4] = [None; 4];
+        let mut best: Option<Superblock> = None;
+        for (i, pos) in positions(n).into_iter().enumerate() {
+            let mut b = [0u8; BLOCK_SIZE];
+            let state = if dev.read_block(pos, &mut b).is_err() {
+                CopyState::Io
+            } else if b.iter().all(|&x| x == 0) {
+                CopyState::Empty
+            } else {
+                match Superblock::decode(&b, pos, n) {
+                    Ok(s) => {
+                        if best.is_none_or(|cur| s.generation > cur.generation) {
+                            best = Some(s);
+                        }
+                        if let Some(slot) = decoded.get_mut(i) {
+                            *slot = Some(Superblock { mirror: false, ..s });
+                        }
+                        CopyState::Valid(s.generation)
+                    }
+                    Err(e) => CopyState::Invalid(e),
+                }
+            };
+            if let Some(c) = copies.get_mut(i) {
+                *c = state;
+            }
+        }
+        let sb = best.ok_or(Error::NoValidSuperblock)?;
+        let [d0, d1, d2, d3] = &decoded;
+        // Primaire et miroir ne diffèrent que par l'octet de copie (et
+        // donc la somme) : on compare leurs contenus décodés.
+        let differ = |a: &Option<Superblock>, b: &Option<Superblock>| matches!((a, b), (Some(x), Some(y)) if x != y);
+        let disagreement = differ(d0, d2) || differ(d1, d3);
+        Ok(Self {
+            dev,
+            sb,
+            report: MountReport {
+                copies,
+                disagreement,
+            },
+        })
+    }
+
+    /// Superbloc monté.
+    pub const fn superblock(&self) -> &Superblock {
+        &self.sb
+    }
+
+    /// Rapport du montage.
+    pub const fn report(&self) -> &MountReport {
+        &self.report
+    }
+
+    /// Périphérique sous-jacent.
+    pub const fn device(&self) -> &D {
+        &self.dev
+    }
+
+    /// Géométrie du volume monté.
+    pub const fn volume(&self) -> Volume {
+        self.sb.volume()
+    }
+
+    /// Lit un bloc brut après avoir débité le budget.
+    pub(crate) fn read_raw(&self, block: u64, budget: &mut Budget) -> Result<Block, Error> {
+        budget.take(1)?;
+        let mut b = [0u8; BLOCK_SIZE];
+        self.dev.read_block(block, &mut b).map_err(|_| Error::Io)?;
+        Ok(b)
+    }
+
+    /// Lit et vérifie un bloc désigné par `ptr` (genre et niveau attendus).
+    pub(crate) fn read_meta(
+        &self,
+        ptr: &Pointer,
+        kind: BlockKind,
+        level: u8,
+        object: u64,
+        budget: &mut Budget,
+    ) -> Result<Block, Error> {
+        ptr.check(&self.volume(), kind, level)
+            .map_err(corrupt(ptr.block, object))?;
+        let b = self.read_raw(ptr.block, budget)?;
+        if crc32c(&b) != ptr.checksum {
+            return Err(corrupt(ptr.block, object)(FormatError::BadChecksum));
+        }
+        Ok(b)
+    }
+
+    /// Pointeur du nœud de l'objet `id`, par la table des objets.
+    pub(crate) fn node_pointer_any(&self, id: u64, budget: &mut Budget) -> Result<Pointer, Error> {
+        if id == 0 || id >= self.sb.next_object {
+            return Err(Error::NotFound);
+        }
+        let mut ptr = self.sb.object_table;
+        let mut level = ptr.level;
+        // `level` décroît à chaque tour : au plus 6 tours.
+        loop {
+            let b = self.read_meta(&ptr, BlockKind::ObjectTable, level, 0, budget)?;
+            let child = radix_entry(&b, radix_digit(id, level))
+                .map_err(corrupt(ptr.block, 0))?
+                .ok_or(Error::NotFound)?;
+            match level.checked_sub(1) {
+                Some(next) => {
+                    ptr = child;
+                    level = next;
+                }
+                None => {
+                    child
+                        .check(&self.volume(), BlockKind::ObjectNode, 0)
+                        .map_err(corrupt(ptr.block, id))?;
+                    return Ok(child);
+                }
+            }
+        }
+    }
+
+    /// Pointeur du nœud d'un objet public (racine ou objet ordinaire).
+    pub fn node_pointer(&self, id: u64, budget: &mut Budget) -> Result<Pointer, Error> {
+        public_id(id)?;
+        self.node_pointer_any(id, budget)
+    }
+
+    /// Nœud vérifié d'un objet quelconque (objets réservés compris).
+    pub(crate) fn node_any(&self, id: u64, budget: &mut Budget) -> Result<ObjectNode, Error> {
+        let ptr = self.node_pointer_any(id, budget)?;
+        self.node_at(&ptr, id, budget)
+    }
+
+    /// Nœud vérifié désigné par `ptr`, qui doit porter l'identifiant `id`.
+    pub(crate) fn node_at(
+        &self,
+        ptr: &Pointer,
+        id: u64,
+        budget: &mut Budget,
+    ) -> Result<ObjectNode, Error> {
+        let ptr = *ptr;
+        let b = self.read_meta(&ptr, BlockKind::ObjectNode, 0, id, budget)?;
+        let bad = corrupt(ptr.block, id);
+        NodeHeader::read(&b)
+            .and_then(|h| h.check(&ptr, id))
+            .map_err(&bad)?;
+        ObjectNode::decode(&b).map_err(bad)
+    }
+
+    fn node(&self, id: u64, budget: &mut Budget) -> Result<ObjectNode, Error> {
+        public_id(id)?;
+        self.node_any(id, budget)
+    }
+
+    /// Métadonnées d'un objet.
+    pub fn stat(&self, id: u64, budget: &mut Budget) -> Result<Stat, Error> {
+        let n = self.node(id, budget)?;
+        Ok(Stat {
+            id,
+            kind: n.kind,
+            size: n.size,
+            created: n.created,
+            modified: n.modified,
+            parent: n.parent,
+            domain: n.domain,
+            blocks: n.blocks,
+        })
+    }
+
+    /// Lit jusqu'à `buf.len()` octets du fichier `id` à partir de `offset` ;
+    /// rend le nombre d'octets lus (0 à la fin du fichier).
+    pub fn read_at(
+        &self,
+        id: u64,
+        offset: u64,
+        buf: &mut [u8],
+        budget: &mut Budget,
+    ) -> Result<usize, Error> {
+        let node = self.node(id, budget)?;
+        if node.kind != ObjectKind::File {
+            return Err(Error::NotAFile);
+        }
+        self.read_content(&node, offset, buf, budget)
+    }
+
+    /// Lit le contenu d'un fichier ou de la table des domaines.
+    pub(crate) fn read_content(
+        &self,
+        node: &ObjectNode,
+        offset: u64,
+        buf: &mut [u8],
+        budget: &mut Budget,
+    ) -> Result<usize, Error> {
+        let Some(avail) = node.size.checked_sub(offset).filter(|&a| a > 0) else {
+            return Ok(0);
+        };
+        let len = usize::try_from(avail).map_or(buf.len(), |a| a.min(buf.len()));
+        let Some(out) = buf.get_mut(..len) else {
+            return Ok(0);
+        };
+        let end = offset.saturating_add(len as u64);
+        match &node.content {
+            NodeContent::Inline(data) => {
+                let start = usize::try_from(offset).map_err(|_| Error::NotFound)?;
+                let src = start
+                    .checked_add(len)
+                    .and_then(|e| data.get(start..e))
+                    .ok_or(Error::NotFound)?;
+                out.copy_from_slice(src);
+                return Ok(len);
+            }
+            NodeContent::Directory(_) => return Err(Error::NotAFile),
+            NodeContent::Extents(_) | NodeContent::ExtentTree(_) => {}
+        }
+        out.fill(0);
+        let mut logical = offset / BLOCK_SIZE_U64;
+        while logical.saturating_mul(BLOCK_SIZE_U64) < end {
+            let Some(e) = self.next_extent(node, logical, budget)? else {
+                break;
+            };
+            let e_start = u64::from(e.logical).saturating_mul(BLOCK_SIZE_U64);
+            if e_start >= end {
+                break;
+            }
+            let data = self.read_extent(&e, node.id, budget)?;
+            let from = e_start.max(offset);
+            let to = e.logical_end().saturating_mul(BLOCK_SIZE_U64).min(end);
+            copy_range(&data, e_start, from, to, out, offset);
+            logical = e.logical_end();
+        }
+        Ok(len)
+    }
+
+    /// Première étendue du fichier qui finit après le bloc logique `l`.
+    fn next_extent(
+        &self,
+        node: &ObjectNode,
+        l: u64,
+        budget: &mut Budget,
+    ) -> Result<Option<Extent>, Error> {
+        match &node.content {
+            NodeContent::Extents(list) => Ok(list.iter().find(|e| e.logical_end() > l).copied()),
+            NodeContent::ExtentTree(root) => self.tree_next_extent(node, root, l, budget),
+            _ => Ok(None),
+        }
+    }
+
+    /// Recherche dans l'arbre d'étendues. Chaque descente suit des niveaux
+    /// strictement décroissants ; chaque reprise part d'une clé strictement
+    /// plus grande (la borne haute du sous-arbre épuisé).
+    fn tree_next_extent(
+        &self,
+        node: &ObjectNode,
+        root: &Pointer,
+        l: u64,
+        budget: &mut Budget,
+    ) -> Result<Option<Extent>, Error> {
+        let limit = blocks_for(node.size);
+        let mut key = l;
+        loop {
+            let mut ptr = *root;
+            let mut level = root.level;
+            let mut lower = 0u64;
+            let mut upper: Option<u64> = None;
+            loop {
+                let b = self.read_meta(&ptr, BlockKind::ExtentTree, level, node.id, budget)?;
+                let bad = corrupt(ptr.block, node.id);
+                let (h, en) = ExtentNode::decode(&b).map_err(&bad)?;
+                h.check(&ptr, node.id).map_err(&bad)?;
+                match en {
+                    ExtentNode::Inner(list) => {
+                        let keys: Vec<u64> = list.iter().map(|(k, _)| u64::from(*k)).collect();
+                        check_bounds(&keys, &lower, upper.as_ref()).map_err(&bad)?;
+                        let i = child_index(&keys, &key);
+                        let (k, child) = list.get(i).copied().ok_or(bad(FormatError::Truncated))?;
+                        lower = u64::from(k);
+                        if let Some(next) = keys.get(i.saturating_add(1)) {
+                            upper = Some(*next);
+                        }
+                        ptr = child;
+                        level = level.checked_sub(1).ok_or(bad(FormatError::BadLevel))?;
+                    }
+                    ExtentNode::Leaf(list) => {
+                        let vol = self.volume();
+                        for e in &list {
+                            let hi = upper.unwrap_or(u64::MAX).min(limit);
+                            if u64::from(e.logical) < lower || e.logical_end() > hi {
+                                return Err(bad(FormatError::ExtentBeyondSize));
+                            }
+                            e.check(&vol).map_err(&bad)?;
+                        }
+                        if let Some(e) = list.iter().find(|e| e.logical_end() > key) {
+                            return Ok(Some(*e));
+                        }
+                        match upper {
+                            Some(u) => {
+                                key = u;
+                                break;
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lit une étendue entière et vérifie sa somme.
+    pub(crate) fn read_extent(
+        &self,
+        e: &Extent,
+        object: u64,
+        budget: &mut Budget,
+    ) -> Result<Vec<u8>, Error> {
+        e.check(&self.volume())
+            .map_err(corrupt(e.physical, object))?;
+        budget.take(u64::from(e.length))?;
+        let mut data = vec![0u8; usize::from(e.length).saturating_mul(BLOCK_SIZE)];
+        for (i, chunk) in data.chunks_exact_mut(BLOCK_SIZE).enumerate() {
+            let mut b = [0u8; BLOCK_SIZE];
+            self.dev
+                .read_block(e.physical.saturating_add(i as u64), &mut b)
+                .map_err(|_| Error::Io)?;
+            chunk.copy_from_slice(&b);
+        }
+        if crc32c(&data) != e.checksum {
+            return Err(corrupt(e.physical, object)(FormatError::BadChecksum));
+        }
+        Ok(data)
+    }
+
+    /// Toutes les étendues d'un fichier, dans l'ordre.
+    pub fn extents(&self, id: u64, budget: &mut Budget) -> Result<Vec<Extent>, Error> {
+        let node = self.node(id, budget)?;
+        self.extents_of(&node, budget)
+    }
+
+    pub(crate) fn extents_of(
+        &self,
+        node: &ObjectNode,
+        budget: &mut Budget,
+    ) -> Result<Vec<Extent>, Error> {
+        let mut out = Vec::new();
+        let mut l = 0u64;
+        while let Some(e) = self.next_extent(node, l, budget)? {
+            l = e.logical_end();
+            out.push(e);
+        }
+        Ok(out)
+    }
+
+    /// Cherche `name` dans le dossier `dir`.
+    pub fn lookup(
+        &self,
+        dir: u64,
+        name: &[u8],
+        budget: &mut Budget,
+    ) -> Result<(u64, ObjectKind), Error> {
+        validate_name(name).map_err(|_| Error::InvalidName)?;
+        let node = self.node(dir, budget)?;
+        let NodeContent::Directory(root) = node.content else {
+            return Err(Error::NotADirectory);
+        };
+        let root = root.ok_or(Error::NotFound)?;
+        let (leaf, _) = self.dir_descend(dir, &root, name, budget)?;
+        leaf.iter()
+            .find(|e| e.name == name)
+            .map(|e| (e.object, e.kind))
+            .ok_or(Error::NotFound)
+    }
+
+    /// Entrées du dossier `dir` dont le nom suit `after` (toutes si `None`),
+    /// dans l'ordre des octets, au plus `max` (plafonné à [`MAX_LIST`]).
+    pub fn list(
+        &self,
+        dir: u64,
+        after: Option<&[u8]>,
+        max: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<DirEntry>, Error> {
+        if let Some(a) = after {
+            validate_name(a).map_err(|_| Error::InvalidName)?;
+        }
+        let node = self.node(dir, budget)?;
+        let NodeContent::Directory(root) = node.content else {
+            return Err(Error::NotADirectory);
+        };
+        let max = max.min(MAX_LIST);
+        let mut out = Vec::new();
+        let Some(root) = root else {
+            return Ok(out);
+        };
+        let mut key: Vec<u8> = after.map(<[u8]>::to_vec).unwrap_or_default();
+        while out.len() < max {
+            let (leaf, upper) = self.dir_descend(dir, &root, &key, budget)?;
+            for e in leaf {
+                if out.len() < max && after.is_none_or(|a| e.name.as_slice() > a) {
+                    out.push(e);
+                }
+            }
+            match upper {
+                Some(u) => key = u,
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Descend l'arbre du dossier `dir` vers la feuille qui couvrirait
+    /// `key` ; rend la feuille et la borne haute de son sous-arbre.
+    fn dir_descend(
+        &self,
+        dir: u64,
+        root: &Pointer,
+        key: &[u8],
+        budget: &mut Budget,
+    ) -> Result<(Vec<DirEntry>, Option<Vec<u8>>), Error> {
+        let mut ptr = *root;
+        let mut level = root.level;
+        let mut lower: Vec<u8> = Vec::new();
+        let mut upper: Option<Vec<u8>> = None;
+        loop {
+            let b = self.read_meta(&ptr, BlockKind::DirTree, level, dir, budget)?;
+            let bad = corrupt(ptr.block, dir);
+            let (h, dn) = DirNode::decode(&b).map_err(&bad)?;
+            h.check(&ptr, dir).map_err(&bad)?;
+            match dn {
+                DirNode::Inner(list) => {
+                    let keys: Vec<&[u8]> = list.iter().map(|(k, _)| k.as_slice()).collect();
+                    check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
+                    let i = child_index(&keys, &key);
+                    let next_upper = keys.get(i.saturating_add(1)).map(|k| k.to_vec());
+                    let (k, child) = list.into_iter().nth(i).ok_or(bad(FormatError::Truncated))?;
+                    lower = k;
+                    if next_upper.is_some() {
+                        upper = next_upper;
+                    }
+                    ptr = child;
+                    level = level.checked_sub(1).ok_or(bad(FormatError::BadLevel))?;
+                }
+                DirNode::Leaf(list) => {
+                    let keys: Vec<&[u8]> = list.iter().map(|e| e.name.as_slice()).collect();
+                    check_bounds(&keys, lower.as_slice(), upper.as_deref()).map_err(&bad)?;
+                    return Ok((list, upper));
+                }
+            }
+        }
+    }
+
+    /// Résout un chemin depuis la racine : composants séparés par `/`
+    /// (les composants vides sont ignorés) ; `.` et `..` sont refusés.
+    pub fn resolve(&self, path: &[u8], budget: &mut Budget) -> Result<(u64, ObjectKind), Error> {
+        if path.len() > MAX_PATH_LEN {
+            return Err(Error::InvalidName);
+        }
+        let mut cur = (OBJ_ROOT, ObjectKind::Directory);
+        for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            validate_name(comp).map_err(|_| Error::InvalidName)?;
+            if cur.1 != ObjectKind::Directory {
+                return Err(Error::NotADirectory);
+            }
+            cur = self.lookup(cur.0, comp, budget)?;
+        }
+        Ok(cur)
+    }
+}
+
+/// Indice de l'enfant qui couvre `key` : le dernier dont la clé est ≤ `key`,
+/// ou le premier.
+fn child_index<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(keys: &[T], key: &K) -> usize {
+    keys.iter().rposition(|k| k.borrow() <= key).unwrap_or(0)
+}
+
+/// Les clés d'un nœud sont dans `[lower, upper)` (déjà strictement
+/// croissantes : vérifié au décodage).
+fn check_bounds<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(
+    keys: &[T],
+    lower: &K,
+    upper: Option<&K>,
+) -> Result<(), FormatError> {
+    if keys.first().is_some_and(|k| k.borrow() < lower) {
+        return Err(FormatError::KeyOutOfBounds);
+    }
+    if let (Some(last), Some(up)) = (keys.last(), upper)
+        && last.borrow() >= up
+    {
+        return Err(FormatError::KeyOutOfBounds);
+    }
+    Ok(())
+}
+
+/// Copie `[from, to)` (octets du fichier) depuis les données d'une étendue
+/// commençant à `e_start`, dans `out` qui commence à `offset`.
+fn copy_range(data: &[u8], e_start: u64, from: u64, to: u64, out: &mut [u8], offset: u64) {
+    let (Ok(src), Ok(dst), Ok(n)) = (
+        usize::try_from(from.saturating_sub(e_start)),
+        usize::try_from(from.saturating_sub(offset)),
+        usize::try_from(to.saturating_sub(from)),
+    ) else {
+        return;
+    };
+    if let (Some(s), Some(d)) = (
+        src.checked_add(n).and_then(|e| data.get(src..e)),
+        dst.checked_add(n).and_then(|e| out.get_mut(dst..e)),
+    ) {
+        d.copy_from_slice(s);
+    }
+}

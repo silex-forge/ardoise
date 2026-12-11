@@ -10,7 +10,10 @@
 # MIRI_TEST_SECONDS secondes (600 par défaut) ; fuzzing, FUZZ_SECONDS
 # secondes par cible (20 par défaut, 0 pour sauter), FUZZ_JOBS cibles à la
 # fois (2 par défaut).
-# Sur une machine partagée, préfixer par `taskset -c 12-15 nice -n 15`.
+# Sur une machine partagée, lancer dans un cgroup à mémoire plafonnée
+# (cœurs réservés, sans swap) : un défaut d'allocation tue alors ce seul
+# processus. Le fuzzing tourne en plus sous `ulimit -v` (FUZZ_MEMORY_KIB,
+# 2 Gio par défaut) et sous un délai (`timeout`).
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -68,7 +71,11 @@ if [[ "$MODE" != "--miri-only" ]]; then
             while (($(jobs -rp | wc -l) >= fuzz_jobs)); do
                 wait -n || status=1
             done
-            target/release/ardoise-fuzz "$target" --seconds "${FUZZ_SECONDS:-20}" &
+            (
+                ulimit -v "${FUZZ_MEMORY_KIB:-2097152}"
+                exec timeout "$((${FUZZ_SECONDS:-20} + 120))" \
+                    target/release/ardoise-fuzz "$target" --seconds "${FUZZ_SECONDS:-20}"
+            ) &
         done < <(target/release/ardoise-fuzz --list)
         while (($(jobs -rp | wc -l) > 0)); do
             wait -n || status=1
