@@ -8,13 +8,14 @@ use alloc::vec::Vec;
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Domain,
-    DomainKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, Extent, ExtentNode, FIRST_USER_OBJECT,
-    FormatError, MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS,
-    MAX_VOLUME_BLOCKS, MIN_VOLUME_BLOCKS, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT,
-    OBJECT_ID_LIMIT, ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, Superblock, bitmap_set,
-    bitmap_set_range, blocks_for, dir_inner_entry_size, dir_leaf_entry_size, encode_radix,
-    radix_capacity, radix_height_for, seal_bitmap, validate_name,
+    DomainKind, Extent, FIRST_USER_OBJECT, FormatError, MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS,
+    MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS, MIN_VOLUME_BLOCKS,
+    NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode, Pointer,
+    RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for, dir_leaf_entry_size,
+    encode_radix, radix_capacity, radix_height_for, seal_bitmap, validate_name,
 };
+
+use crate::tree::{dir_levels, extent_tree, pack};
 
 /// Entrées d'un bloc de radix, pour les tableaux de la construction.
 #[allow(clippy::cast_possible_truncation)] // 127 tient dans tout `usize`.
@@ -481,31 +482,10 @@ fn file_content<D: BlockDeviceMut>(
     if extents.len() <= MAX_NODE_EXTENTS {
         return Ok((size, NodeContent::Extents(extents)));
     }
-    // Arbre d'étendues, de bas en haut : feuilles de 127, internes de 101.
-    let mut level = 0u8;
-    let mut nodes: Vec<(u32, Pointer)> = Vec::new();
-    for chunk in balanced(&extents, EXTENT_LEAF_MAX) {
-        let key = chunk.first().map_or(0, |e| e.logical);
-        let b = ExtentNode::Leaf(chunk.to_vec()).encode(id, BUILD_GENERATION, 0)?;
-        nodes.push((key, w.meta(&b, BlockKind::ExtentTree, 0)?));
+    let root = extent_tree(&extents, id, BUILD_GENERATION, |b, kind, level| {
         *blocks = blocks.saturating_add(1);
-    }
-    while nodes.len() > 1 {
-        level = level.saturating_add(1);
-        let mut up = Vec::new();
-        // Groupes égalisés : un nœud interne a au moins deux enfants (5.10).
-        for chunk in balanced(&nodes, EXTENT_INNER_MAX) {
-            let key = chunk.first().map_or(0, |(k, _)| *k);
-            let b = ExtentNode::Inner(chunk.to_vec()).encode(id, BUILD_GENERATION, level)?;
-            up.push((key, w.meta(&b, BlockKind::ExtentTree, level)?));
-            *blocks = blocks.saturating_add(1);
-        }
-        nodes = up;
-    }
-    let root = nodes
-        .first()
-        .map(|(_, p)| *p)
-        .ok_or(BuildError::FileTooLarge)?;
+        w.meta(b, kind, level)
+    })?;
     Ok((size, NodeContent::ExtentTree(root)))
 }
 
@@ -527,70 +507,11 @@ fn dir_tree<D: BlockDeviceMut>(
         nodes.push((key, w.meta(&b, BlockKind::DirTree, 0)?));
         *blocks = blocks.saturating_add(1);
     }
-    let mut level = 0u8;
-    while nodes.len() > 1 {
-        level = level.saturating_add(1);
-        let mut up = Vec::new();
-        for group in at_least_two(pack(nodes, |(k, _)| dir_inner_entry_size(k.len()))) {
-            let key = group.first().map(|(k, _)| k.clone()).unwrap_or_default();
-            let b = DirNode::Inner(group).encode(id, BUILD_GENERATION, level)?;
-            up.push((key, w.meta(&b, BlockKind::DirTree, level)?));
-            *blocks = blocks.saturating_add(1);
-        }
-        nodes = up;
-    }
-    Ok(nodes.first().map(|(_, p)| *p))
-}
-
-/// `items` en `ceil(n / max)` groupes successifs de tailles égales à un
-/// près : chacun en a au moins deux dès que `n > max ≥ 2`.
-fn balanced<T>(items: &[T], max: usize) -> impl Iterator<Item = &[T]> {
-    let groups = items.len().div_ceil(max.max(1)).max(1);
-    // `groups` ≥ 1 : division et reste ne peuvent pas échouer.
-    let per = items.len().checked_div(groups).unwrap_or(0);
-    let extra = items.len().checked_rem(groups).unwrap_or(0);
-    let mut rest = items;
-    (0..groups).map(move |g| {
-        let n = per.saturating_add(usize::from(g < extra)).min(rest.len());
-        let (head, tail) = rest.split_at(n);
-        rest = tail;
-        head
+    dir_levels(nodes, Vec::len, |level, group| {
+        let b = DirNode::Inner(group).encode(id, BUILD_GENERATION, level)?;
+        *blocks = blocks.saturating_add(1);
+        w.meta(&b, BlockKind::DirTree, level)
     })
-}
-
-/// Un dernier groupe d'un seul élément reçoit le dernier élément du groupe
-/// précédent : un nœud interne a au moins deux enfants (5.10). Les deux
-/// tiennent dans un nœud (deux entrées internes font au plus 578 octets) et
-/// le groupe précédent, qui a débordé, en garde au moins treize.
-fn at_least_two<T>(mut groups: Vec<Vec<T>>) -> Vec<Vec<T>> {
-    let n = groups.len();
-    if n >= 2 && groups.last().is_some_and(|g| g.len() == 1) {
-        let moved = groups.get_mut(n.saturating_sub(2)).and_then(Vec::pop);
-        if let (Some(m), Some(last)) = (moved, groups.last_mut()) {
-            last.insert(0, m);
-        }
-    }
-    groups
-}
-
-/// Groupes successifs dont la taille cumulée tient dans un nœud.
-fn pack<T>(items: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
-    let mut out = Vec::new();
-    let mut cur = Vec::new();
-    let mut used = 0usize;
-    for it in items {
-        let s = size(&it);
-        if !cur.is_empty() && used.saturating_add(s) > NODE_SPACE {
-            out.push(core::mem::take(&mut cur));
-            used = 0;
-        }
-        used = used.saturating_add(s);
-        cur.push(it);
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 /// Radix de hauteur minimale couvrant les indices `< limit` ; `leaves`

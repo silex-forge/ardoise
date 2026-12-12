@@ -35,6 +35,19 @@ systèmes de fichiers, et dit pourquoi
 | Liens physiques et symboliques | Unix | **non** : une poignée de dossier confine par construction |
 | `.` et `..` côté serveur | Unix | **non** : aucun chemin ne remonte |
 
+## Écrire sans jamais casser
+
+`FsWriter` garde la génération validée et, par-dessus, les modifications en
+mémoire. `sync` écrit les blocs neufs dans l'espace libre, vide, écrit le
+superbloc et son miroir, vide : avant, le disque porte l'ancienne
+génération ; après, la nouvelle. Un lot (`apply`) passe en entier ou pas du
+tout. Chaque opération compte ses blocs, métadonnées comprises, dans le
+**domaine** de son dossier et refuse sans effet au-delà du quota. Au
+premier échec d'écriture ou de vidage, le volume passe en lecture seule.
+Ce n'est pas affirmé, c'est essayé : `ardoise-sim` coupe le courant après
+chaque écriture et chaque vidage et énumère ce qu'un disque peut laisser
+([conception, 6](docs/design/conception.md#6-cohérence-après-coupure)).
+
 ## Une image est une entrée hostile
 
 Une somme juste n'authentifie rien : n'importe qui peut fabriquer une
@@ -56,17 +69,18 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.3.2 — format v2 : Ardoise lit, elle n'écrit pas encore en ligne ; le banc d'essai des coupures est prêt.**
+**0.3.3 — format v2 : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé.**
 
 | Fait | Pas encore |
 |---|---|
-| format v2 à l'octet (`ardoise-format`), décodeurs stricts, bits de fonctionnalité | écriture en ligne, lots atomiques, quotas, preuve des coupures (A.2) |
+| format v2 à l'octet (`ardoise-format`), décodeurs stricts, bits de fonctionnalité | mutations du code d'écriture (fin de A.2) |
 | montage sur quatre copies du superbloc, lecture vérifiée sous budget | cache des blocs et des dossiers (A.3) |
 | construction d'image hors ligne en flux (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
-| fuzzing d'images hostiles, mutations, Miri | instantanés (A.6) |
-| disque simulé (`ardoise-sim`) : journal des écritures et vidages, tous les états possibles après une coupure (pertes, réordonnancements, déchirures à 512 octets), échecs injectés | son emploi sur l'écriture (A.2) |
-| image de référence figée, relue à l'identique par un lecteur Python indépendant | CRC32C matériel |
-| place du chiffrement par utilisateur × application réservée (contenus et noms), refusée tant qu'il n'est pas écrit | chiffrement authentifié (jalon 3.9 de Silex) |
+| **écriture** (`FsWriter`) : création, écriture, troncature, suppression, renommage remplaçant, lots atomiques (`apply`), validation d'une génération, lecture seule au premier échec | instantanés (A.6) |
+| **domaines et quotas** appliqués à l'écriture, métadonnées comprises ; réserve gardée au système et aux suppressions | redondance des données : `scrub` signale une étendue abîmée, il ne la répare pas |
+| **coupures de courant** : pour chaque opération suivie d'une validation, tous les états qu'un disque peut laisser (pertes, réordonnancements, déchirures à 512 octets) sont énumérés ; chacun se monte, passe `check`, et vaut l'état d'avant ou celui d'après | modification en place d'un grand fichier sans recharger sa liste d'étendues ; allocateur qui évite la fragmentation |
+| fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, et sur images mutées), mutations du format et de la lecture, Miri | CRC32C matériel |
+| image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
 
 ## Essayer en trois commandes
 
@@ -79,17 +93,27 @@ cargo run --release -p ardoise -- check ardoise.img       # tout relire, tout v�
 ```
 
 ```text
-ardoise.img : 145 blocs (580 Kio), 13 objets, 40 blocs utilisés
--         49346  conception.md
+ardoise.img : 148 blocs (592 Kio), 13 objets, 42 blocs utilisés
+-         55181  conception.md
 -          2953  questions-ouvertes.md
-volume : 145 blocs, génération 1, 40 blocs utilisés, réserve 18
+volume : 148 blocs, génération 1, 42 blocs utilisés, réserve 18
 …
-13 objets, 9 fichiers, 3 dossiers, 68765 octets, 40 blocs atteints, 40 blocs lus
+13 objets, 9 fichiers, 3 dossiers, 75349 octets, 42 blocs atteints, 42 blocs lus
 sain
 ```
 
 Puis `ardoise cat ardoise.img design/conception.md` relit un fichier en
-vérifiant la somme de chaque étendue. Abîmez un octet de l'image et
+vérifiant la somme de chaque étendue. L'image se modifie en place, une
+génération validée par commande :
+
+```sh
+ardoise mkdir ardoise.img notes                    # dossier créé : génération 2, 9 blocs écrits
+ardoise put ardoise.img README.md notes/lisez-moi  # copier un fichier de l'hôte (ou le remplacer)
+ardoise rm ardoise.img notes/lisez-moi             # fichier, ou dossier vide
+ardoise scrub ardoise.img                          # relire chaque bloc ; réparer une copie de superbloc
+```
+
+Abîmez un octet de l'image et
 relancez `check` : il dit quel bloc, quel objet, quelle règle. Code de
 sortie : 0 sain, 1 arbre corrompu, 2 image illisible, commande fautive ou sortie fermée,
 3 arbre sain mais copies de superbloc dégradées (refusée, illisible, ou
@@ -108,8 +132,11 @@ machine partagée (deux cœurs, `nice`) : ordres de grandeur, pas un banc.
 | lecture séquentielle, chaque étendue vérifiée | ≈ 440 Mio/s |
 | `check` complet en flux (18 430 blocs) | 0,13 s, ≈ 570 Mio/s |
 | recherche dans un dossier de 2 000 entrées | 106 µs, sans cache — le point faible, traité par le cache de dossiers |
-| taille du code hors tests (format et cœur) | ≈ 3 600 lignes, pour une cible de 5 500 avec l'écriture |
-| tests | 151 (dont 19 du disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
+| `sync` d'un fichier neuf de 1 Mio | 1,3 ms, 267 blocs écrits dont 256 de données (11 de métadonnées : nœud, dossier, table des objets, domaines, carte d'espace, superbloc et miroir) |
+| blocs écrits par opération validée (volume de 81 Mio, dossier de 2 000 entrées) | créer un fichier vide : 11 à 12 ; renommer : 11 ; supprimer : 10 ; ajouter 4 Kio : 10 ; récrire un octet d'un fichier de 1 Mio : 25 (l'étendue de 64 Kio entière) ; d'un fichier de 64 Mio : 34 (plus tout son arbre d'étendues — la limite dite plus haut) |
+| taille du code hors tests (format et cœur) | 7 400 lignes (5 900 sans commentaires ni lignes vides), dont 2 570 pour l'écriture : la cible de 5 500 est dépassée, et c'est dit |
+| coupures de courant explorées (suite de 15 validations, 128 blocs) | 160 coupures, 8 597 états de disque, tous montés, vérifiés et comparés au modèle |
+| tests | 179 (dont 39 sur disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
 
 ## Place dans Silex
 
@@ -125,7 +152,8 @@ dossier, domaines de quota).
 
 Priorités, dans l'ordre : **sécurité, performance, légèreté, qualité,
 stabilité, beauté**. Bibliothèques `no_std` + `alloc`, sans `unsafe`,
-sans aucune dépendance tierce ; TDD strict, tests de mutation, fuzzing.
+sans aucune dépendance tierce ; TDD (avec un écart, dit dans le plan A.2,
+pour le cœur de l'écriture en 0.3.3), tests de mutation, fuzzing.
 
 ## Construire et vérifier
 
@@ -134,6 +162,8 @@ sans aucune dépendance tierce ; TDD strict, tests de mutation, fuzzing.
 ./check.sh --no-miri  # sans Miri
 scripts/mutations.sh ardoise-format                        # campagne de mutations
 cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- image --seconds 60  # fuzzing d'images hostiles
+cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- write --seconds 60  # écriture contre le modèle de référence
+cargo test --release -p ardoise-sim --test coupures -- --nocapture            # campagne de coupures de courant
 cargo run --release -p ardoise-fuzz --bin ardoise-mesure   # débits
 python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendant
 ```
@@ -144,8 +174,8 @@ python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendan
 |---|---|---|---|
 | — | 0.1.0 | — | projet et conception (fait) |
 | A.1 | 0.2.0 | hôte | format v1, lecture vérifiée, outil `mkfs`/`ls`/`cat`/`check`, fuzzing d'images hostiles (fait) |
-| relecture n° 1 | 0.2.1 à 0.3.x | hôte | les 21 constats de la relecture adversariale, format v2 (en cours) |
-| A.2 | 0.4.0 | hôte | écriture COW, lots atomiques, quotas, preuve des coupures, `scrub` |
+| relecture n° 1 | 0.2.1 à 0.3.1 | hôte | les 21 constats de la relecture adversariale, format v2 (fait) |
+| A.2 | 0.3.2 à 0.4.0 | hôte | écriture COW, lots atomiques, quotas, preuve des coupures, `scrub` (bibliothèque, outil et mesures faits en 0.3.3 ; restent les mutations) |
 | A.3 | 0.5.0 | hôte | cache partagé, lectures parallèles, protocole `silex-proto-fs` |
 | A.4 | 0.6.0 | Silex | service `fs` en lecture |
 | A.5 | 0.7.0 | Silex | service `fs` en écriture |

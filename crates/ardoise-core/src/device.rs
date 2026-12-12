@@ -24,6 +24,12 @@ pub trait BlockDeviceMut: BlockDevice {
     fn write_block(&mut self, index: u64, data: &Block) -> Result<(), IoError>;
     /// Rend durables les écritures précédentes.
     fn flush(&mut self) -> Result<(), IoError>;
+    /// Le périphérique sait-il rendre ses écritures durables (`flush`
+    /// honoré) ? Un disque qui répond non (`NotDurable`) n'est monté en
+    /// écriture que sur option explicite (`allow_volatile`).
+    fn durable(&self) -> bool {
+        true
+    }
 }
 
 impl<D: BlockDevice + ?Sized> BlockDevice for &D {

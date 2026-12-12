@@ -24,6 +24,9 @@
 
 extern crate alloc;
 
+pub mod model;
+pub mod world;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -256,6 +259,13 @@ pub struct CutStates {
 }
 
 impl CutStates {
+    /// Tous les mélanges d'écritures en attente sont-ils énumérés (et non
+    /// échantillonnés) ?
+    #[must_use]
+    pub const fn exhaustive(&self) -> bool {
+        self.exhaustive
+    }
+
     fn empty() -> Self {
         Self {
             durable: MemDevice::new(0),

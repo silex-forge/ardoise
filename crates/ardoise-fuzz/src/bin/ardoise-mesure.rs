@@ -1,6 +1,7 @@
 //! Mesures de débit sur l'hôte (profil release) : CRC32C logiciel,
 //! construction, lecture séquentielle d'un gros fichier, vérification
-//! complète. `ardoise-mesure [Mio]` (64 par défaut). Volume en mémoire :
+//! complète, puis l'écriture : validation d'un fichier de 1 Mio et blocs
+//! écrits par opération validée. `ardoise-mesure [Mio]` (64 par défaut). Volume en mémoire :
 //! on mesure le code d'Ardoise, pas le disque.
 #![allow(
     clippy::unwrap_used,
@@ -13,9 +14,11 @@
 use std::time::Instant;
 
 use ardoise_core::{
-    Budget, BuildOptions, CheckLimits, Dir, Entry, Filesystem, MemDevice, build, check,
+    Budget, BuildOptions, CheckLimits, Dir, Entry, Filesystem, FsWriter, MemDevice, WriteOptions,
+    build, check,
 };
 use ardoise_format::crc32c::crc32c;
+use ardoise_format::{OBJ_ROOT, ObjectKind};
 use ardoise_fuzz::rng::Rng;
 
 fn rate(bytes: usize, t: f64) -> String {
@@ -119,5 +122,78 @@ fn main() {
         dt,
         report.blocks_read,
         rate(report.blocks_read as usize * 4096, dt)
+    );
+
+    // Écriture : chaque opération est suivie de sa validation ; on compte
+    // les blocs que la validation écrit, superbloc et miroir compris.
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).expect("montage en écriture");
+    let b = || Budget::new(u64::MAX);
+    let one = Rng::new(9).bytes(1 << 20);
+    let f = w
+        .create(OBJ_ROOT, b"mesure", ObjectKind::File, &mut b())
+        .expect("création");
+    let t = Instant::now();
+    w.write_at(f, 0, &one, &mut b()).expect("écriture");
+    let prepared = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let r = w.sync().expect("validation");
+    let dt = t.elapsed().as_secs_f64();
+    println!(
+        "fichier neuf de 1 Mio : écriture en mémoire {:.2} ms, sync {:.2} ms ({}), {} blocs écrits dont 256 de données",
+        prepared * 1e3,
+        dt * 1e3,
+        rate(one.len(), dt),
+        r.blocks_written
+    );
+    let cost = |label: &str, w: &mut FsWriter<MemDevice>| {
+        let t = Instant::now();
+        let r = w.sync().expect("validation");
+        println!(
+            "  {label} : {} blocs écrits, sync {:.2} ms",
+            r.blocks_written,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    };
+    println!(
+        "blocs écrits par opération validée (volume de {blocks} blocs, dossier « petits » de 2 000 entrées) :"
+    );
+    w.create(OBJ_ROOT, b"vide", ObjectKind::File, &mut b())
+        .expect("création");
+    cost("créer un fichier vide à la racine", &mut w);
+    w.create(dir, b"nouveau", ObjectKind::File, &mut b())
+        .expect("création");
+    cost("créer un fichier vide dans « petits »", &mut w);
+    w.create(dir, b"sous-dossier", ObjectKind::Directory, &mut b())
+        .expect("création");
+    cost("créer un dossier dans « petits »", &mut w);
+    w.write_at(f, 500_000, b"x", &mut b()).expect("écriture");
+    cost("récrire un octet du fichier de 1 Mio", &mut w);
+    w.write_at(f, 1 << 20, one.get(..4096).expect("4 Kio"), &mut b())
+        .expect("écriture");
+    cost("ajouter 4 Kio à sa fin", &mut w);
+    w.write_at(id, 10 << 20, b"x", &mut b()).expect("écriture");
+    cost(&format!("récrire un octet du fichier de {mib} Mio"), &mut w);
+    w.rename(
+        (dir, b"f00007"),
+        (dir, "renommé".as_bytes()),
+        false,
+        &mut b(),
+    )
+    .expect("renommage");
+    cost("renommer dans « petits »", &mut w);
+    w.rename((dir, b"f00008"), (OBJ_ROOT, b"vide"), true, &mut b())
+        .expect("renommage");
+    cost("renommer vers la racine en remplaçant", &mut w);
+    w.remove(dir, b"f00009", &mut b()).expect("suppression");
+    cost("supprimer un petit fichier", &mut w);
+    w.remove(OBJ_ROOT, b"mesure", &mut b())
+        .expect("suppression");
+    cost("supprimer le fichier de 1 Mio", &mut w);
+    let fs = Filesystem::mount(w.committed().device()).expect("montage");
+    let report = check(&fs, &CheckLimits::default());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    println!(
+        "volume sain après les écritures (génération {})",
+        fs.superblock().generation
     );
 }

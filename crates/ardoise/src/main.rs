@@ -1,11 +1,20 @@
-//! Outil hôte d'Ardoise : créer, lister, lire et vérifier une image.
+//! Outil hôte d'Ardoise : créer, lister, lire, modifier et vérifier une
+//! image.
 //!
 //! ```text
 //! ardoise mkfs <dossier> <image> [--blocks N] [--uuid HEX32] [--time NS]
 //! ardoise ls <image> [chemin]
 //! ardoise cat <image> <chemin>
 //! ardoise check <image>
+//! ardoise mkdir <image> <chemin>
+//! ardoise put <image> <fichier de l'hôte> <chemin>
+//! ardoise rm <image> <chemin>
+//! ardoise scrub <image>
 //! ```
+//!
+//! Chaque commande qui écrit valide une génération avant de répondre :
+//! interrompue, elle laisse l'image d'avant ou celle d'après. `put` valide
+//! tous les 32 Mio : un fichier plus gros arrive en plusieurs générations.
 //!
 //! Une image est une entrée hostile : l'outil s'appuie sur le cœur, qui
 //! vérifie tout, et **échappe** à l'affichage tout caractère de contrôle ou
@@ -13,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,8 +30,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ardoise_core::{
     BlockDevice, BlockDeviceMut, Budget, BuildError, BuildOptions, CheckLimits, ContentSource,
-    CopyState, Dir, Entry, Error, Filesystem, IoError, MAX_LIST, build_with, check,
-    default_reserve,
+    CopyState, Dir, Entry, Error, Filesystem, FsWriter, IoError, MAX_LIST, ScrubCursor,
+    WriteOptions, build_with, check, default_reserve,
 };
 use ardoise_format::{BLOCK_SIZE, BLOCK_SIZE_U64, Block, MIN_VOLUME_BLOCKS, ObjectKind};
 
@@ -90,6 +99,10 @@ fn main() -> ExitCode {
         Some("ls") => ls(rest),
         Some("cat") => cat(rest),
         Some("check") => check_cmd(rest),
+        Some("mkdir") => mkdir(rest),
+        Some("put") => put(rest),
+        Some("rm") => rm(rest),
+        Some("scrub") => scrub(rest),
         Some("--version") => say(
             &mut io::stdout().lock(),
             format_args!("ardoise {}", env!("CARGO_PKG_VERSION")),
@@ -110,7 +123,11 @@ const USAGE: &str = "usage :
   ardoise mkfs <dossier> <image> [--blocks N] [--uuid HEX32] [--time NS]
   ardoise ls <image> [chemin]
   ardoise cat <image> <chemin>
-  ardoise check <image>     (sortie : 0 sain, 1 corrompu, 2 erreur, 3 superblocs dégradés)";
+  ardoise check <image>     (sortie : 0 sain, 1 corrompu, 2 erreur, 3 superblocs dégradés)
+  ardoise mkdir <image> <chemin>
+  ardoise put <image> <fichier de l'hôte> <chemin>
+  ardoise rm <image> <chemin>     (fichier ou dossier vide)
+  ardoise scrub <image>     (sortie : 0 sain, 1 erreurs trouvées, 2 erreur)";
 
 fn describe(e: Error) -> String {
     match e {
@@ -131,6 +148,17 @@ fn describe(e: Error) -> String {
                 .into()
         }
         Error::MemoryLimit => "mémoire plafonnée atteinte".into(),
+        Error::Exists => "ce nom existe déjà".into(),
+        Error::NotEmpty => "le dossier n'est pas vide".into(),
+        Error::NoSpace => "plus de place sur le volume".into(),
+        Error::QuotaExceeded => "quota du domaine dépassé".into(),
+        Error::ReadOnly => "volume en lecture seule".into(),
+        Error::CrossDomain => "un dossier ne change pas de domaine de quota".into(),
+        Error::InvalidMove => "un dossier ne se déplace pas dans son propre sous-arbre".into(),
+        Error::TooLarge => "au-delà des limites du format".into(),
+        Error::BatchTooLarge => "lot trop grand".into(),
+        Error::UnknownDomain => "domaine de quota inconnu".into(),
+        Error::PendingLimit => "trop de modifications en attente".into(),
     }
 }
 
@@ -481,6 +509,146 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
             report.used_blocks
         ),
     )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `put` valide tous les 32 Mio écrits : la moitié du plafond des
+/// modifications en attente.
+const PUT_SYNC_BYTES: u64 = 32 << 20;
+
+/// Monte l'image en écriture, à l'heure de l'hôte.
+fn writer(path: &str) -> Result<FsWriter<FileDevice>, String> {
+    let dev = FileDevice::open(Path::new(path), true).map_err(|e| format!("{path} : {e}"))?;
+    let mut w = FsWriter::mount(dev, WriteOptions::default())
+        .map_err(|e| format!("{path} : {}", describe(e)))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    w.set_clock(now);
+    Ok(w)
+}
+
+/// Dossier parent (résolu) et dernier composant de `path`.
+fn parent<'a>(w: &FsWriter<FileDevice>, path: &'a str) -> Result<(u64, &'a [u8]), String> {
+    let path = path.trim_end_matches('/');
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let (id, _) = w
+        .resolve(dir.as_bytes(), &mut Budget::new(COMMAND_BUDGET))
+        .map_err(|e| format!("{dir} : {}", describe(e)))?;
+    Ok((id, name.as_bytes()))
+}
+
+/// Valide et dit la génération écrite.
+fn commit(w: &mut FsWriter<FileDevice>, what: std::fmt::Arguments<'_>) -> Result<ExitCode, String> {
+    let report = w.sync().map_err(describe)?;
+    say(
+        &mut io::stdout().lock(),
+        format_args!(
+            "{what} : génération {}, {} blocs écrits",
+            report.generation, report.blocks_written
+        ),
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn mkdir(args: &[String]) -> Result<ExitCode, String> {
+    let (Some(image), Some(path)) = (args.first(), args.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let mut w = writer(image)?;
+    let (dir, name) = parent(&w, path)?;
+    w.create(
+        dir,
+        name,
+        ObjectKind::Directory,
+        &mut Budget::new(COMMAND_BUDGET),
+    )
+    .map_err(|e| format!("{path} : {}", describe(e)))?;
+    commit(&mut w, format_args!("dossier créé"))
+}
+
+fn rm(args: &[String]) -> Result<ExitCode, String> {
+    let (Some(image), Some(path)) = (args.first(), args.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let mut w = writer(image)?;
+    let (dir, name) = parent(&w, path)?;
+    w.remove(dir, name, &mut Budget::new(COMMAND_BUDGET))
+        .map_err(|e| format!("{path} : {}", describe(e)))?;
+    commit(&mut w, format_args!("supprimé"))
+}
+
+fn put(args: &[String]) -> Result<ExitCode, String> {
+    let (Some(image), Some(host), Some(path)) = (args.first(), args.get(1), args.get(2)) else {
+        return Err(USAGE.into());
+    };
+    let mut src = File::open(host).map_err(|e| format!("{host} : {e}"))?;
+    let mut w = writer(image)?;
+    let (dir, name) = parent(&w, path)?;
+    let fail = |e| format!("{path} : {}", describe(e));
+    let budget = || Budget::new(COMMAND_BUDGET);
+    // Un fichier existant est vidé puis réécrit dans la même génération.
+    let id = match w.lookup(dir, name, &mut budget()) {
+        Ok((id, _)) => w.truncate(id, 0, &mut budget()).map(|()| id),
+        Err(Error::NotFound) => w.create(dir, name, ObjectKind::File, &mut budget()),
+        Err(e) => Err(e),
+    }
+    .map_err(fail)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let (mut offset, mut pending) = (0u64, 0u64);
+    loop {
+        let n = src.read(&mut buf).map_err(|e| format!("{host} : {e}"))?;
+        if n == 0 {
+            break;
+        }
+        w.write_at(id, offset, buf.get(..n).unwrap_or(&[]), &mut budget())
+            .map_err(fail)?;
+        offset = offset.saturating_add(n as u64);
+        pending = pending.saturating_add(n as u64);
+        if pending >= PUT_SYNC_BYTES {
+            w.sync().map_err(fail)?;
+            pending = 0;
+        }
+    }
+    commit(&mut w, format_args!("{offset} octets écrits"))
+}
+
+fn scrub(args: &[String]) -> Result<ExitCode, String> {
+    let image = args.first().ok_or(USAGE)?;
+    let mut w = writer(image)?;
+    let mut out = io::stdout().lock();
+    let mut cursor = ScrubCursor::default();
+    let (mut read, mut errors, mut repaired) = (0u64, 0u64, 0u64);
+    loop {
+        let step = w.scrub_step(&mut cursor);
+        read = read.saturating_add(step.blocks_read);
+        repaired = repaired.saturating_add(u64::from(step.repaired));
+        errors = errors.saturating_add(step.errors.len() as u64);
+        for e in step.errors {
+            say(&mut out, format_args!("{}", describe(e)))?;
+        }
+        if step.truncated {
+            say(&mut out, format_args!("… d'autres erreurs sont tues"))?;
+            errors = errors.saturating_add(1);
+        }
+        if step.done {
+            break;
+        }
+    }
+    say(&mut out, format_args!("{read} blocs relus"))?;
+    if repaired > 0 {
+        let s = if repaired > 1 { "s" } else { "" };
+        say(
+            &mut out,
+            format_args!("{repaired} copie{s} de superbloc réparée{s}"),
+        )?;
+    }
+    if errors > 0 {
+        let s = if errors > 1 { "s" } else { "" };
+        say(&mut out, format_args!("{errors} erreur{s}"))?;
+        return Ok(ExitCode::from(1));
+    }
+    say(&mut out, format_args!("sain"))?;
     Ok(ExitCode::SUCCESS)
 }
 

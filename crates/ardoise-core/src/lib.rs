@@ -1,6 +1,9 @@
-//! Cœur d'Ardoise : montage, lecture vérifiée, vérification complète et
-//! construction d'image, derrière un trait de périphérique de blocs. Sans
-//! entrée-sortie propre, `no_std` + `alloc`, sans `unsafe`.
+//! Cœur d'Ardoise : montage, lecture vérifiée, vérification complète,
+//! construction d'image, et écriture par copie sur écriture ([`FsWriter`] :
+//! opérations en mémoire, validation atomique d'une génération, domaines et
+//! quotas, lots, vérification de surface), derrière un trait de
+//! périphérique de blocs. Sans entrée-sortie propre, `no_std` + `alloc`,
+//! sans `unsafe`.
 //!
 //! **Toute image est une entrée hostile** : chaque opération porte un
 //! [`Budget`] de blocs lus, chaque descente suit des niveaux strictement
@@ -13,9 +16,13 @@ extern crate alloc;
 mod budget;
 mod build;
 mod check;
+mod commit;
 mod device;
 mod error;
 mod fs;
+mod scrub;
+mod tree;
+mod write;
 
 pub use budget::Budget;
 pub use build::{
@@ -26,3 +33,5 @@ pub use check::{CheckLimits, CheckReport, check, memory_bound};
 pub use device::{BlockDevice, BlockDeviceMut, IoError, MemDevice};
 pub use error::Error;
 pub use fs::{CopyState, Filesystem, MAX_LIST, MAX_PATH_LEN, MountReport, Stat};
+pub use scrub::{SCRUB_STEP_BLOCKS, ScrubCursor, ScrubStep};
+pub use write::{FsWriter, MAX_BATCH_DIRS, MAX_BATCH_OPS, Op, SyncReport, WriteOptions};

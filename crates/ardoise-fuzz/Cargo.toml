@@ -11,6 +11,7 @@ default-run = "ardoise-fuzz"
 [dependencies]
 ardoise-core = { path = "../ardoise-core" }
 ardoise-format = { path = "../ardoise-format" }
+ardoise-sim = { path = "../ardoise-sim" }
 
 [lints]
 workspace = true

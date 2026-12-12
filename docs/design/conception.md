@@ -631,12 +631,88 @@ d'écriture ou de vidage, ou un disque qui annonce ne pas savoir rendre ses
 écritures durables, met le volume en **lecture seule** sans jamais
 considérer la génération en cours comme écrite (Q10).
 
-Preuve (A.2) : un disque simulé enregistre écritures et vidages ; pour
-chaque suite d'opérations tirée, on coupe après **chaque** écriture, en
-explorant les sous-ensembles d'écritures non vidées qui ont atteint le
-disque (réordonnancement permis entre deux vidages) et les écritures
-déchirées à 512 octets ; à chaque remontage, l'état vaut exactement celui
-d'une génération validée du modèle.
+Preuve (A.2, faite en 0.3.3) : un disque simulé (`ardoise-sim`) enregistre
+écritures et vidages ; on coupe après **chaque** événement, en explorant
+les sous-ensembles d'écritures non vidées qui ont atteint le disque
+(réordonnancement permis entre deux vidages) et les écritures déchirées à
+512 octets ; à chaque remontage le volume passe `check` sans erreur et son
+contenu vaut exactement celui de la génération d'avant ou de celle d'après
+selon un modèle de référence indépendant (`ardoise_sim::model`), et celui
+d'après dès que la validation a répondu. Pour la suite qui enchaîne chaque
+opération du jalon suivie d'une validation, l'énumération est **complète**
+(aucune coupure échantillonnée) ; pour les suites tirées au hasard, elle est
+échantillonnée, et le test le dit.
+
+### 6.1 L'écrivain (`FsWriter`)
+
+Un seul écrivain par volume. Il garde la génération validée, montée comme
+en lecture, et par-dessus les **objets modifiés** en mémoire ; lire à
+travers lui rend l'état en attente. Rien ne touche le disque avant `sync`.
+
+- **Fichier modifié** : sa liste d'étendues est chargée ; une écriture relit
+  les étendues des granules de 16 blocs (64 Kio) qu'elle touche, les
+  complète et les remplace par des étendues neuves en mémoire. Un trou ne
+  coûte rien ; les octets d'un bloc gardé au-delà d'une troncature sont
+  remis à zéro avant toute extension (aucune fuite de l'ancien contenu).
+  Jusqu'à 3 072 octets, le contenu vit dans le nœud.
+- **Dossier modifié** : ses feuilles sont chargées à la demande ; une
+  feuille pleine se scinde en deux, une feuille descendue sous la moitié
+  fusionne avec une voisine si les deux tiennent dans un bloc, une feuille
+  vide disparaît. Les niveaux internes sont reconstruits à chaque
+  validation.
+- **Comptes exacts à l'opération** : chaque opération calcule les blocs que
+  l'objet comptera une fois écrit (nœud, données, nœuds d'arbre), les porte
+  à l'usage de son domaine et refuse **sans effet** si la limite du domaine
+  (`QuotaExceeded`), l'espace hors réserve (`NoSpace`) ou la mémoire des
+  modifications en attente (`PendingLimit`, 64 Mio par défaut) seraient
+  dépassés. Les métadonnées comptent comme les données. La réserve n'est
+  ouverte qu'au domaine système et aux opérations qui libèrent.
+- **Lots** (`apply`) : au plus 64 opérations sur au plus 4 dossiers
+  (renommage, remplaçant ou non, suppression, création de dossier,
+  troncature) ; un journal d'annulation en mémoire défait tout le lot au
+  premier refus. Toute opération isolée passe par le même journal.
+- **Domaines** : la table (objet 1) est écrite comme un fichier ; un dossier
+  vide change de domaine (`set_domain`), ses enfants en héritent ; un
+  fichier déplacé d'un domaine à l'autre y est recompté, un dossier ne
+  change pas de domaine par déplacement (`CrossDomain`).
+- **Validation** : adresses des données neuves, table des domaines,
+  données, nœuds, chemin de la table des objets (copie du chemin, niveau
+  ajouté au besoin), carte d'espace par point fixe (allouer ou rendre un
+  bloc de la carte change la carte ; la boucle s'arrête quand plus rien ne
+  bouge), vidage, superbloc et miroir, vidage. L'allocation prend la
+  première plage libre depuis un curseur ; une étendue neuve qu'aucune
+  plage ne contient d'un tenant est **coupée** en étendues plus courtes. Si
+  cela coûte au fichier un nœud d'arbre de plus, il est porté à son domaine
+  à la validation, et refusé (`QuotaExceeded`, sans effet) s'il n'y tient
+  pas.
+- **Échecs** : `NoSpace` et `QuotaExceeded` à la validation laissent
+  l'écrivain utilisable (supprimer, ou `discard`) ; toute autre erreur
+  (entrée-sortie, structure abîmée) le met en **lecture seule** et abandonne
+  les modifications en attente : la génération précédente reste la dernière.
+  Un périphérique qui répond `durable() == false` est monté en lecture
+  seule, sauf option explicite `allow_volatile`.
+- **Heure de modification** : `max(horloge, précédente + 1 ns)`, strictement
+  croissante même si l'horloge recule.
+
+Limites connues, assumées à ce jalon : modifier un fichier charge toute sa
+liste d'étendues et réécrit son arbre d'étendues en entier ; un dossier
+modifié relit et réécrit tous ses nœuds internes à chaque validation ; la
+granularité des trous est celle du bloc à l'écriture mais une écriture
+réécrit les étendues entières qu'elle touche (jusqu'à 64 Kio pour un
+octet) ; l'allocateur ne cherche pas la meilleure plage ; une suppression
+est admise sans contrôle d'espace et s'appuie sur la réserve pour ses
+métadonnées — sur un volume plein au point que même la réserve est
+entamée par le système, sa validation peut répondre `NoSpace`.
+
+### 6.2 Vérification de surface (`scrub`)
+
+`scrub_step` relit la génération validée par pas d'au plus 1 024 blocs
+(curseur repris d'un appel à l'autre) : copies du superbloc, carte
+d'espace, puis chaque objet avec ses arbres et ses étendues. Il rapporte
+les erreurs (64 au plus par pas) sans rien corriger, sauf une copie du
+superbloc de la génération courante, réécrite depuis la copie saine. Il n'y
+a pas de redondance des données à ce jalon : une étendue abîmée est
+signalée, pas réparée.
 
 ## 7. Lecture : invariants vérifiés et travail borné
 

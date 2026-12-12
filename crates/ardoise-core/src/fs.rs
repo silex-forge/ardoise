@@ -12,8 +12,8 @@ use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Extent, ExtentNode,
     FIRST_USER_OBJECT, FormatError, MIN_VOLUME_BLOCKS, NodeContent, NodeHeader, OBJ_ROOT,
-    ObjectKind, ObjectNode, Pointer, Superblock, Volume, blocks_for, check_radix, radix_capacity,
-    radix_digit, radix_entry, validate_name,
+    ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, Superblock, Volume, blocks_for, check_bitmap,
+    check_radix, radix_capacity, radix_digit, radix_entry, validate_name,
 };
 
 use crate::{BlockDevice, Budget, Error};
@@ -84,9 +84,9 @@ pub struct Stat {
 /// Volume Ardoise monté en lecture.
 #[derive(Debug)]
 pub struct Filesystem<D> {
-    dev: D,
-    sb: Superblock,
-    report: MountReport,
+    pub(crate) dev: D,
+    pub(crate) sb: Superblock,
+    pub(crate) report: MountReport,
 }
 
 /// Fabrique l'erreur `Corrupted` d'un bloc et d'un objet.
@@ -100,7 +100,7 @@ pub(crate) fn corrupt(block: u64, object: u64) -> impl Fn(FormatError) -> Error 
 
 /// Objets visibles par l'interface publique : la racine et les objets
 /// ordinaires.
-fn public_id(id: u64) -> Result<(), Error> {
+pub(crate) fn public_id(id: u64) -> Result<(), Error> {
     if id == OBJ_ROOT || id >= FIRST_USER_OBJECT {
         Ok(())
     } else {
@@ -201,6 +201,11 @@ impl<D: BlockDevice> Filesystem<D> {
         &self.dev
     }
 
+    /// Rend le périphérique.
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+
     /// Géométrie du volume monté.
     pub const fn volume(&self) -> Volume {
         self.sb.volume()
@@ -263,6 +268,72 @@ impl<D: BlockDevice> Filesystem<D> {
                     return Ok(child);
                 }
             }
+        }
+    }
+
+    /// Plus petit objet présent d'identifiant ≥ `id`, et son pointeur.
+    /// Chaque reprise saute un sous-arbre vide entier.
+    pub(crate) fn object_from(
+        &self,
+        mut id: u64,
+        budget: &mut Budget,
+    ) -> Result<Option<(u64, Pointer)>, Error> {
+        'restart: while id < self.sb.next_object {
+            let mut ptr = self.sb.object_table;
+            let mut base = 0u64;
+            loop {
+                let level = ptr.level;
+                let b = self.read_meta(&ptr, BlockKind::ObjectTable, level, 0, budget)?;
+                let bad = corrupt(ptr.block, 0);
+                check_radix(&b, &ptr, base).map_err(&bad)?;
+                let unit = radix_capacity(level);
+                let first = radix_digit(id, level);
+                let mut found = None;
+                for digit in first..RADIX_FANOUT {
+                    if let Some(child) = radix_entry(&b, digit).map_err(&bad)? {
+                        found = Some((digit, child));
+                        break;
+                    }
+                }
+                let Some((digit, child)) = found else {
+                    // Plus rien sous ce bloc : reprise après lui.
+                    id = base.saturating_add(RADIX_FANOUT.saturating_mul(unit));
+                    continue 'restart;
+                };
+                base = base.saturating_add(digit.saturating_mul(unit));
+                id = id.max(base);
+                if level == 0 {
+                    child
+                        .check(&self.volume(), BlockKind::ObjectNode, 0)
+                        .map_err(corrupt(ptr.block, base))?;
+                    return Ok(Some((base, child)));
+                }
+                ptr = child;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Bits de la feuille `leaf` de la carte d'espace, vérifiée ; `None`
+    /// si elle est absente (tous libres).
+    pub(crate) fn map_leaf(&self, leaf: u64, budget: &mut Budget) -> Result<Option<Block>, Error> {
+        let mut ptr = self.sb.space_map;
+        let mut pos = 0u64;
+        loop {
+            let level = ptr.level;
+            let b = self.read_meta(&ptr, BlockKind::SpaceMap, level, 0, budget)?;
+            check_radix(&b, &ptr, pos).map_err(corrupt(ptr.block, 0))?;
+            let digit = radix_digit(leaf, level);
+            let Some(child) = radix_entry(&b, digit).map_err(corrupt(ptr.block, 0))? else {
+                return Ok(None);
+            };
+            if level == 0 {
+                let bits = self.read_meta(&child, BlockKind::Bitmap, 0, 0, budget)?;
+                check_bitmap(&bits, &child, leaf).map_err(corrupt(child.block, 0))?;
+                return Ok(Some(bits));
+            }
+            pos = pos.saturating_add(digit.saturating_mul(radix_capacity(level)));
+            ptr = child;
         }
     }
 
@@ -380,7 +451,7 @@ impl<D: BlockDevice> Filesystem<D> {
     }
 
     /// Première étendue du fichier qui finit après le bloc logique `l`.
-    fn next_extent(
+    pub(crate) fn next_extent(
         &self,
         node: &ObjectNode,
         l: u64,
@@ -504,6 +575,38 @@ impl<D: BlockDevice> Filesystem<D> {
         Ok(out)
     }
 
+    /// Blocs des nœuds d'un arbre d'étendues que [`Self::extents_of`] a
+    /// déjà validé, ajoutés à `out` ; seuls les nœuds internes sont relus.
+    pub(crate) fn extent_tree_blocks(
+        &self,
+        root: &Pointer,
+        object: u64,
+        out: &mut Vec<(u64, u64)>,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        let mut stack = vec![*root];
+        while let Some(ptr) = stack.pop() {
+            out.push((ptr.block, 1));
+            if ptr.level == 0 {
+                continue;
+            }
+            let b = self.read_meta(&ptr, BlockKind::ExtentTree, ptr.level, object, budget)?;
+            let bad = corrupt(ptr.block, object);
+            let (h, en) = ExtentNode::decode(&b).map_err(&bad)?;
+            h.check(&ptr, object).map_err(&bad)?;
+            if let ExtentNode::Inner(list) = en {
+                for (_, child) in list {
+                    // Le niveau décroît strictement : le parcours finit.
+                    if child.level.checked_add(1) != Some(ptr.level) {
+                        return Err(bad(FormatError::BadLevel));
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Cherche `name` dans le dossier `dir`.
     pub fn lookup(
         &self,
@@ -563,7 +666,7 @@ impl<D: BlockDevice> Filesystem<D> {
 
     /// Descend l'arbre du dossier `dir` vers la feuille qui couvrirait
     /// `key` ; rend la feuille et la borne haute de son sous-arbre.
-    fn dir_descend(
+    pub(crate) fn dir_descend(
         &self,
         dir: u64,
         root: &Pointer,
@@ -658,7 +761,14 @@ pub(crate) fn check_bounds<K: Ord + ?Sized, T: core::borrow::Borrow<K>>(
 
 /// Copie `[from, to)` (octets du fichier) depuis les données d'une étendue
 /// commençant à `e_start`, dans `out` qui commence à `offset`.
-fn copy_range(data: &[u8], e_start: u64, from: u64, to: u64, out: &mut [u8], offset: u64) {
+pub(crate) fn copy_range(
+    data: &[u8],
+    e_start: u64,
+    from: u64,
+    to: u64,
+    out: &mut [u8],
+    offset: u64,
+) {
     let (Ok(src), Ok(dst), Ok(n)) = (
         usize::try_from(from.saturating_sub(e_start)),
         usize::try_from(from.saturating_sub(offset)),

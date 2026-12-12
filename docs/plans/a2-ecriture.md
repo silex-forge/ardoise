@@ -61,12 +61,21 @@ de plus ; `ardoise-sim` sans borne (développement) ; outil < 300 de plus.
 ## Tâches
 
 1. `ardoise-sim` (fait en 0.3.2 : journal, états après coupure, échecs
-   injectés) et modèle de référence (tests d'abord, rouges).
+   injectés) et modèle de référence (fait en 0.3.3 : `ardoise_sim::model`,
+   et le banc `ardoise_sim::world` qui mène le cœur et le modèle ensemble).
 2. Arbre en mémoire, écriture COW, allocation retardée, sommes,
-   validation, libérations différées, réserve.
-3. Domaines.
-4. `rename` remplaçant, création exclusive, `apply`.
-5. Lecture seule sur échec ; `scrub`.
-6. Outil : `put`, `rm`, `mkdir`, `scrub`.
-7. Campagne de coupures, mutations, mesures (`sync` de 1 Mio, blocs écrits
-   par opération).
+   validation, libérations différées, réserve (fait en 0.3.3).
+3. Domaines (fait en 0.3.3).
+4. `rename` remplaçant, création exclusive, `apply` (fait en 0.3.3).
+5. Lecture seule sur échec ; `scrub` (fait en 0.3.3).
+6. Outil : `put`, `rm`, `mkdir`, `scrub` (fait en 0.3.3).
+7. Campagne de coupures (faite en 0.3.3, avec les échecs injectés et les
+   deux cibles de fuzzing `write` et `write_hostile`), mesures (faites en
+   0.3.3 : `sync` de 1 Mio, blocs écrits par opération), mutations.
+
+Écart de méthode en 0.3.3, dit tel quel : le cœur de l'écriture a été
+écrit avant ses tests, pas après un test rouge ; les tests sont venus
+ensuite et ont trouvé quatre défauts, la relecture trois, la rédaction de
+la conception un (liste dans le journal des versions), tous corrigés avant
+le premier commit. Le test de non-fuite a été vérifié rouge en retirant la
+ligne qu'il garde.

@@ -36,4 +36,42 @@ pub enum Error {
     WorkLimit,
     /// Plafond de mémoire d'une vérification complète atteint.
     MemoryLimit,
+    /// Le nom existe déjà (création exclusive, `rename` sans remplacement).
+    Exists,
+    /// Le dossier n'est pas vide.
+    NotEmpty,
+    /// Le volume n'a plus la place (hors réserve, sauf pour une
+    /// suppression), ou plus de plage libre assez longue pour une étendue.
+    NoSpace,
+    /// Le domaine de quota dépasserait sa limite : l'opération est sans
+    /// effet.
+    QuotaExceeded,
+    /// Le volume est en lecture seule : échec d'écriture ou de vidage,
+    /// disque qui ne promet pas la durabilité, fonction inconnue
+    /// compatible en lecture seule, ou dernière génération atteinte.
+    ReadOnly,
+    /// Un dossier ne change pas de domaine de quota par `rename`.
+    CrossDomain,
+    /// Un dossier ne se déplace pas dans son propre sous-arbre.
+    InvalidMove,
+    /// Fichier, dossier ou table au-delà des limites du format.
+    TooLarge,
+    /// Lot de plus de 64 opérations ou portant sur plus de 4 dossiers.
+    BatchTooLarge,
+    /// Domaine de quota inconnu, ou réglage refusé pour ce domaine.
+    UnknownDomain,
+    /// Trop de modifications en attente en mémoire : valider (`sync`)
+    /// puis reprendre.
+    PendingLimit,
+}
+
+/// Une structure qui ne s'encode pas (bogue : ne doit jamais arriver).
+impl From<FormatError> for Error {
+    fn from(reason: FormatError) -> Self {
+        Self::Corrupted {
+            block: 0,
+            object: 0,
+            reason,
+        }
+    }
 }

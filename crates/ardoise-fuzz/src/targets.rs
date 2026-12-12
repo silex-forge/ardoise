@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ardoise_core::{
     BlockDevice, Budget, BuildOptions, CheckLimits, CopyState, Dir, Entry, Error, Filesystem,
-    IoError, MemDevice, build, check, memory_bound,
+    FsWriter, IoError, MemDevice, Op, ScrubCursor, WriteOptions, build, check, memory_bound,
 };
 use ardoise_format::{
     BLOCK_SIZE, Block, DirNode, ExtentNode, MAX_DOMAINS, OBJ_ROOT, ObjectKind, ObjectNode,
@@ -18,9 +18,18 @@ use crate::layout::{BlockCount, ItemKind, Layout};
 use crate::mutate::{Field, mutate};
 use crate::rng::Rng;
 use crate::tree as forest;
+use ardoise_sim::world::{self, World};
 
 /// Noms des cibles.
-pub const TARGETS: &[&str] = &["image", "superblock", "node", "tree_node", "roundtrip"];
+pub const TARGETS: &[&str] = &[
+    "image",
+    "superblock",
+    "node",
+    "tree_node",
+    "roundtrip",
+    "write",
+    "write_hostile",
+];
 
 /// Issue d'un cas : nom de l'issue et, pour `image`, le champ muté et s'il a
 /// été détecté.
@@ -55,6 +64,8 @@ pub fn run(name: &str, seed: u64) -> Outcome {
         "node" => node(seed),
         "tree_node" => tree_node(seed),
         "roundtrip" => roundtrip(seed),
+        "write" => write(seed),
+        "write_hostile" => write_hostile(seed),
         _ => panic!("cible inconnue : {name}"),
     }
 }
@@ -382,4 +393,91 @@ fn roundtrip(seed: u64) -> Outcome {
         }
     }
     Outcome::plain(if large { "large" } else { "ok" })
+}
+
+/// Écriture contre le modèle de référence : opérations et lots tirés au
+/// sort sur un volume neuf, parfois minuscule ; chaque verdict, chaque
+/// contenu et chaque génération validée sont comparés au modèle (le banc
+/// panique à la première divergence).
+fn write(seed: u64) -> Outcome {
+    let mut rng = world::Rng(seed | 1);
+    let blocks = rng.pick(&[64u64, 96, 256, 1024]);
+    let mut w = World::new(world::empty(blocks));
+    if rng.below(2) == 0 {
+        w.quota(8 + rng.below(40));
+    }
+    for _ in 0..40 {
+        w.random(&mut rng);
+        if rng.below(5) == 0 {
+            w.sync();
+        }
+    }
+    w.same();
+    w.sync();
+    Outcome::plain(if w.refused > 0 { "refused" } else { "accepted" })
+}
+
+/// Écriture sur une image mutée : le montage en écriture, les opérations,
+/// la validation et la vérification de surface répondent ou refusent, sans
+/// jamais paniquer ; un volume passé en lecture seule refuse tout.
+fn write_hostile(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed);
+    let (_, mut dev) = sample_image(&mut rng, 20, false);
+    let layout = Layout::of(&dev);
+    let next = Filesystem::mount(&dev).map_or(16, |fs| fs.superblock().next_object);
+    mutate(&mut rng, &mut dev, &layout, next);
+    let mut w = match FsWriter::mount(dev, WriteOptions::default()) {
+        Ok(w) => w,
+        Err(e) => return Outcome::plain(format!("mount:{}", label(&e))),
+    };
+    let budget = || Budget::new(1 << 16);
+    let names = w.list(OBJ_ROOT, None, 8, &mut budget()).unwrap_or_default();
+    let mut errors = 0u32;
+    for i in 0..12u64 {
+        let id = 16 + rng.below(next.saturating_sub(15).max(1));
+        let entry = (!names.is_empty()).then(|| rng.pick(&names).clone());
+        let name = entry.as_ref().map_or(b"neuf".as_slice(), |e| &e.name);
+        let fresh = [b'n', b'0' + (i % 10) as u8];
+        let r = match rng.below(7) {
+            0 => w
+                .create(OBJ_ROOT, &fresh, ObjectKind::File, &mut budget())
+                .map(drop),
+            1 => w.write_at(id, rng.below(200_000), &rng.bytes(5000), &mut budget()),
+            2 => w.truncate(id, rng.below(100_000), &mut budget()),
+            3 => w.remove(OBJ_ROOT, name, &mut budget()),
+            4 => w.rename((OBJ_ROOT, name), (id, &fresh), true, &mut budget()),
+            5 => w.apply(
+                &[
+                    Op::CreateDir {
+                        dir: id,
+                        name: &fresh,
+                    },
+                    Op::Truncate { id, size: 1 },
+                    Op::Remove {
+                        dir: OBJ_ROOT,
+                        name,
+                    },
+                ],
+                &mut budget(),
+            ),
+            _ => w.sync().map(drop),
+        };
+        errors += u32::from(r.is_err());
+    }
+    let synced = w.sync();
+    let mut cursor = ScrubCursor::default();
+    for _ in 0..64 {
+        if w.scrub_step(&mut cursor).done {
+            break;
+        }
+    }
+    if w.read_only() {
+        assert_eq!(w.sync().err(), Some(Error::ReadOnly));
+        return Outcome::plain("read-only");
+    }
+    Outcome::plain(match (synced.is_ok(), errors) {
+        (true, 0) => "accepted",
+        (true, _) => "refusals",
+        (false, _) => "sync-refused",
+    })
 }
