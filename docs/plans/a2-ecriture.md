@@ -71,7 +71,17 @@ de plus ; `ardoise-sim` sans borne (développement) ; outil < 300 de plus.
 6. Outil : `put`, `rm`, `mkdir`, `scrub` (fait en 0.3.3).
 7. Campagne de coupures (faite en 0.3.3, avec les échecs injectés et les
    deux cibles de fuzzing `write` et `write_hostile`), mesures (faites en
-   0.3.3 : `sync` de 1 Mio, blocs écrits par opération), mutations.
+   0.3.3 : `sync` de 1 Mio, blocs écrits par opération), mutations
+   (0.4.0 : `commit.rs`, `scrub.rs` et `tree.rs`, 182 mutants ; `write.rs`,
+   268 mutants, non lancé).
+
+Jalon clos en 0.4.0. Reste dit, non fait : la campagne de mutations de
+`write.rs` ; un test déterministe de la branche qui rend aussitôt un bloc
+de carte alloué pour une feuille finalement vide (atteinte seulement sur
+un volume d'au moins trois feuilles de carte, quand une feuille ne porte
+plus que d'anciens blocs de la carte) ; l'effet du curseur d'allocation
+sur un volume de plusieurs feuilles presque plein (un mutant y ferait
+répondre `NoSpace` trop tôt, jamais allouer un bloc occupé).
 
 Écart de méthode en 0.3.3, dit tel quel : le cœur de l'écriture a été
 écrit avant ses tests, pas après un test rouge ; les tests sont venus

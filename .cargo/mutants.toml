@@ -3,4 +3,7 @@
 #   scripts/mutations.sh ardoise-core
 # Seuls les tests de la crate mutée comptent (pas --test-workspace) : une
 # mutation qu'aucun test de la crate ne tue est une lacune de ses tests.
+# Exception, pour le code d'écriture du cœur (write.rs, commit.rs, scrub.rs,
+# tree.rs) : scripts/mutations-ecriture.sh y ajoute les tests d'ardoise-sim,
+# où vivent le modèle de référence et la campagne de coupures.
 additional_cargo_args = ["--all-features"]

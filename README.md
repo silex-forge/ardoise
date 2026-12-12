@@ -69,17 +69,17 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.3.3 — format v2 : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé.**
+**0.4.0 — jalon A.2 clos : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
-| format v2 à l'octet (`ardoise-format`), décodeurs stricts, bits de fonctionnalité | mutations du code d'écriture (fin de A.2) |
+| format v2 à l'octet (`ardoise-format`), décodeurs stricts, bits de fonctionnalité | mutations de `write.rs` (268 mutants, non lancés : six heures sur deux cœurs) ; un test déterministe du rendu immédiat d'un bloc de carte (volumes de trois feuilles et plus) |
 | montage sur quatre copies du superbloc, lecture vérifiée sous budget | cache des blocs et des dossiers (A.3) |
 | construction d'image hors ligne en flux (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
 | **écriture** (`FsWriter`) : création, écriture, troncature, suppression, renommage remplaçant, lots atomiques (`apply`), validation d'une génération, lecture seule au premier échec | instantanés (A.6) |
 | **domaines et quotas** appliqués à l'écriture, métadonnées comprises ; réserve gardée au système et aux suppressions | redondance des données : `scrub` signale une étendue abîmée, il ne la répare pas |
 | **coupures de courant** : pour chaque opération suivie d'une validation, tous les états qu'un disque peut laisser (pertes, réordonnancements, déchirures à 512 octets) sont énumérés ; chacun se monte, passe `check`, et vaut l'état d'avant ou celui d'après | modification en place d'un grand fichier sans recharger sa liste d'étendues ; allocateur qui évite la fragmentation |
-| fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, et sur images mutées), mutations du format et de la lecture, Miri | CRC32C matériel |
+| fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, et sur images mutées), mutations du format, de la lecture et de la validation (`commit.rs`, `scrub.rs`, `tree.rs`), Miri | CRC32C matériel |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
 
 ## Essayer en trois commandes
@@ -98,7 +98,7 @@ ardoise.img : 148 blocs (592 Kio), 13 objets, 42 blocs utilisés
 -          2953  questions-ouvertes.md
 volume : 148 blocs, génération 1, 42 blocs utilisés, réserve 18
 …
-13 objets, 9 fichiers, 3 dossiers, 75349 octets, 42 blocs atteints, 42 blocs lus
+13 objets, 9 fichiers, 3 dossiers, 75972 octets, 42 blocs atteints, 42 blocs lus
 sain
 ```
 
@@ -136,7 +136,8 @@ machine partagée (deux cœurs, `nice`) : ordres de grandeur, pas un banc.
 | blocs écrits par opération validée (volume de 81 Mio, dossier de 2 000 entrées) | créer un fichier vide : 11 à 12 ; renommer : 11 ; supprimer : 10 ; ajouter 4 Kio : 10 ; récrire un octet d'un fichier de 1 Mio : 25 (l'étendue de 64 Kio entière) ; d'un fichier de 64 Mio : 34 (plus tout son arbre d'étendues — la limite dite plus haut) |
 | taille du code hors tests (format et cœur) | 7 400 lignes (5 900 sans commentaires ni lignes vides), dont 2 570 pour l'écriture : la cible de 5 500 est dépassée, et c'est dit |
 | coupures de courant explorées (suite de 15 validations, 128 blocs) | 160 coupures, 8 597 états de disque, tous montés, vérifiés et comparés au modèle |
-| tests | 179 (dont 39 sur disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
+| mutations de la validation (`commit.rs`, `scrub.rs`, `tree.rs`) | 182 mutants : 144 détectés (dont 11 par boucle sans fin), 24 non viables, 3 retirés avec le code mort qu'ils visaient, 11 restants — 6 équivalents ou de pur placement, 5 dans une branche qu'aucun test n'atteint, et c'est dit |
+| tests | 187 (dont 41 sur disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
 
 ## Place dans Silex
 
@@ -161,6 +162,7 @@ pour le cœur de l'écriture en 0.3.3), tests de mutation, fuzzing.
 ./check.sh            # fmt, clippy, tests, doc, no_std, aucun C, lecteur indépendant, fuzzing court, Miri
 ./check.sh --no-miri  # sans Miri
 scripts/mutations.sh ardoise-format                        # campagne de mutations
+scripts/mutations-ecriture.sh validation commit.rs scrub.rs tree.rs   # mutations de l'écriture, jugées aussi par ardoise-sim
 cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- image --seconds 60  # fuzzing d'images hostiles
 cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- write --seconds 60  # écriture contre le modèle de référence
 cargo test --release -p ardoise-sim --test coupures -- --nocapture            # campagne de coupures de courant
@@ -175,7 +177,7 @@ python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendan
 | — | 0.1.0 | — | projet et conception (fait) |
 | A.1 | 0.2.0 | hôte | format v1, lecture vérifiée, outil `mkfs`/`ls`/`cat`/`check`, fuzzing d'images hostiles (fait) |
 | relecture n° 1 | 0.2.1 à 0.3.1 | hôte | les 21 constats de la relecture adversariale, format v2 (fait) |
-| A.2 | 0.3.2 à 0.4.0 | hôte | écriture COW, lots atomiques, quotas, preuve des coupures, `scrub` (bibliothèque, outil et mesures faits en 0.3.3 ; restent les mutations) |
+| A.2 | 0.3.2 à 0.4.0 | hôte | écriture COW, lots atomiques, quotas, preuve des coupures, `scrub` (fait) |
 | A.3 | 0.5.0 | hôte | cache partagé, lectures parallèles, protocole `silex-proto-fs` |
 | A.4 | 0.6.0 | Silex | service `fs` en lecture |
 | A.5 | 0.7.0 | Silex | service `fs` en écriture |

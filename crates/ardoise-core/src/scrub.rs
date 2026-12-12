@@ -100,10 +100,10 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             };
             let at = copy.location();
             let want = copy.encode()?;
-            match self.fs.read_raw(at, budget) {
-                Ok(have) if have == want => continue,
-                Err(Error::WorkLimit) => return Err(Error::WorkLimit),
-                _ => {}
+            // Premier travail d'un pas : le budget est entier, la lecture
+            // n'échoue que par le disque ou par son contenu.
+            if self.fs.read_raw(at, budget).is_ok_and(|have| have == want) {
+                continue;
             }
             if self.read_only {
                 report(step, corrupt(at, 0)(FormatError::BadSuperblockChecksum));

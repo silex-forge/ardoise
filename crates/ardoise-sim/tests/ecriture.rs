@@ -654,3 +654,84 @@ fn a_tree_node_forced_by_fragmentation_is_charged_within_the_quota() {
     assert_eq!(w.w.stat(f, &mut budget()).unwrap().blocks, 132);
     assert!(w.w.committed().extents(f, &mut budget()).unwrap().len() > 96);
 }
+
+#[test]
+fn scrub_reads_the_space_map_and_a_failed_repair_leaves_a_read_only_volume() {
+    let mut w = world(128);
+    let f = w.create(OBJ_ROOT, b"f", false).unwrap();
+    w.write(f, 0, &[1; 9000]).unwrap();
+    w.sync();
+    let sb = *w.w.committed().superblock();
+    let image = w.w.into_device().current();
+    // Un bit de la racine de la carte d'espace : la vérification le dit.
+    let mut bad = image.clone();
+    bad.block_mut(sb.space_map.block).unwrap()[200] ^= 4;
+    let mut wr = FsWriter::mount(SimDisk::new(bad), WriteOptions::default()).unwrap();
+    let step = wr.scrub_step(&mut ScrubCursor::default());
+    assert!(step.done && step.repaired == 0);
+    assert!(
+        matches!(
+            step.errors[..],
+            [Error::Corrupted {
+                block,
+                reason: FormatError::BadChecksum,
+                ..
+            }] if block == sb.space_map.block
+        ),
+        "{:?}",
+        step.errors
+    );
+    // Le miroir du superbloc effacé, et la réparation qui échoue à
+    // l'écriture, puis au vidage : rien n'est dit réparé, lecture seule.
+    let mirror = sb.total_blocks - 2 + sb.generation % 2;
+    for flush in [false, true] {
+        let mut broken = image.clone();
+        *broken.block_mut(mirror).unwrap() = [0u8; BLOCK_SIZE];
+        let mut disk = SimDisk::new(broken);
+        if flush {
+            disk.fail_flush_number(0);
+        } else {
+            disk.fail_write_number(0);
+        }
+        let mut wr = FsWriter::mount(disk, WriteOptions::default()).unwrap();
+        let step = wr.scrub_step(&mut ScrubCursor::default());
+        assert_eq!(step.repaired, 0, "vidage {flush}");
+        assert_eq!(step.errors, vec![Error::Io], "vidage {flush}");
+        assert!(wr.read_only());
+        assert_eq!(wr.sync(), Err(Error::ReadOnly));
+    }
+}
+
+#[test]
+fn scrub_reports_at_most_64_errors_a_step_and_says_when_it_kept_some_quiet() {
+    let mut w = world(512);
+    let mut files = Vec::new();
+    for i in 0..70u32 {
+        let f = w
+            .create(OBJ_ROOT, format!("f{i:02}").as_bytes(), false)
+            .unwrap();
+        w.write(f, 0, &[i as u8; 4096]).unwrap();
+        files.push(f);
+    }
+    w.sync();
+    let mut image = w.w.into_device().current();
+    let fs = Filesystem::mount(&image).unwrap();
+    let blocks: Vec<u64> = files
+        .iter()
+        .map(|f| fs.extents(*f, &mut budget()).unwrap()[0].physical)
+        .collect();
+    // 65 fichiers abîmés : un de trop pour un pas.
+    for b in &blocks[..65] {
+        image.block_mut(*b).unwrap()[7] ^= 1;
+    }
+    let mut wr = FsWriter::mount(SimDisk::new(image.clone()), WriteOptions::default()).unwrap();
+    let step = wr.scrub_step(&mut ScrubCursor::default());
+    assert!(step.done && step.truncated);
+    assert_eq!(step.errors.len(), 64);
+    // 64 : tous dits, rien de tu.
+    image.block_mut(blocks[64]).unwrap()[7] ^= 1;
+    let mut wr = FsWriter::mount(SimDisk::new(image), WriteOptions::default()).unwrap();
+    let step = wr.scrub_step(&mut ScrubCursor::default());
+    assert!(step.done && !step.truncated);
+    assert_eq!(step.errors.len(), 64);
+}

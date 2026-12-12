@@ -368,12 +368,7 @@ impl Commit {
                 let mut nodes = Vec::new();
                 for l in leaves {
                     let ptr = match &l.state {
-                        LeafState::Clean(p) if o.removed => {
-                            self.free(fs, p.block, 1)?;
-                            *p
-                        }
                         LeafState::Clean(p) => *p,
-                        LeafState::Dirty(_) if o.removed => continue,
                         LeafState::Dirty(entries) => {
                             let b =
                                 DirNode::Leaf(entries.to_vec()).encode(id, self.generation, 0)?;
@@ -799,5 +794,46 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             generation,
             blocks_written: c.written,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Carte dont les bits `ones` sont à 1.
+    fn bits(ones: &[u64]) -> Block {
+        let mut b = [0u8; BLOCK_SIZE];
+        for bit in ones {
+            bitmap_set(&mut b, *bit, true);
+        }
+        b
+    }
+
+    #[test]
+    fn find_run_returns_the_first_fit_from_its_start() {
+        let all: Vec<u64> = (0..64).collect();
+        // Plage libre dès le départ, sans regarder plus loin.
+        let mut b = bits(&[]);
+        for bit in 512..520 {
+            bitmap_set(&mut b, bit, true);
+        }
+        assert_eq!(find_run(&b, 8, 100, 4), Some(8));
+        assert_eq!(find_run(&b, 9, 100, 4), Some(9));
+        // Octets pleins sautés, plage à cheval sur deux octets.
+        let mut full = bits(&all);
+        bitmap_set(&mut full, 30, false);
+        bitmap_set(&mut full, 31, false);
+        bitmap_set(&mut full, 32, false);
+        assert_eq!(find_run(&full, 0, 64, 3), Some(30));
+        assert_eq!(find_run(&full, 0, 64, 4), None);
+        assert_eq!(find_run(&full, 31, 64, 2), Some(31));
+        assert_eq!(find_run(&full, 32, 64, 2), None);
+        // La limite borne la plage ; un bit occupé la recommence.
+        assert_eq!(find_run(&bits(&[2]), 0, 5, 2), Some(0));
+        assert_eq!(find_run(&bits(&[1]), 0, 4, 2), Some(2));
+        assert_eq!(find_run(&bits(&[1]), 0, 3, 2), None);
+        assert_eq!(find_run(&bits(&[]), 0, 16, 16), Some(0));
+        assert_eq!(find_run(&bits(&[]), 1, 16, 16), None);
     }
 }

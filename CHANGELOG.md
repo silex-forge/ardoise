@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0 — 2026-12-12 · « Écrire sans casser »
+
+- **Clôture du jalon A.2** : écriture par copie sur écriture, lots atomiques, domaines et quotas, lecture seule sur échec, `scrub`, outil, preuve des coupures de courant et mesures (0.3.2 et 0.3.3) ; cette version y ajoute la campagne de mutations de la validation, les tests qu'elle a réclamés, et le retrait du code qu'elle a montré mort. Aucun changement de format ni d'interface.
+- **Mutations de la validation** (`commit.rs`, `scrub.rs`, `tree.rs` ; `scripts/mutations-ecriture.sh`, qui juge les mutants par les tests d'`ardoise-core` **et** d'`ardoise-sim`, où vivent le modèle de référence et les coupures — exception écrite dans `.cargo/mutants.toml`). 182 mutants : 130 tués par un test, 9 par boucle sans fin (délai dépassé), 24 non viables, 19 manqués au premier passage. Des 19 : 5 tués par les tests ajoutés (vérifiés un par un, deux par boucle sans fin), 3 retirés avec le code mort qu'ils visaient, 11 restants — 6 équivalents ou de pur placement (chemin rapide du volume plein, départ du curseur, raccourci d'un sous-arbre sans mise à jour, domaine marqué modifié pour zéro bloc) et 5 dans la branche qui rend aussitôt un bloc de carte alloué pour une feuille finalement vide, qu'aucun test n'atteint.
+- **Tests ajoutés**, chacun contre un manque montré par les mutants :
+  - écriture sur **trois feuilles de carte** (volume creux de 254 Mio) : l'allocation passe d'une feuille à la suivante, une feuille naît à son premier bloc et **disparaît** avec son dernier, la carte reste exacte à chaque génération ;
+  - **second tour du point fixe** : une validation dont les objets épuisent la première feuille juste avant l'écriture de la carte, dont les blocs ouvrent alors une feuille pas encore touchée ;
+  - table des objets qui gagne **deux niveaux** en une validation (16 200 créations en attente) ;
+  - **carte d'espace menteuse**, sommes recalculées jusqu'au superbloc : un bloc occupé dit libre arrête la validation qui le libère (`SpaceMapMismatch`, lecture seule, rien d'écrit) ; une carte dite pleine fait répondre `NoSpace` à la validation, sans effet, écrivain toujours utilisable ;
+  - `scrub` : la carte d'espace est relue (racine abîmée signalée) ; une réparation de superbloc dont l'écriture ou le vidage échoue ne dit rien réparé et laisse le volume en lecture seule ; au plus 64 erreurs par pas, et le pas dit quand il en a tu ;
+  - recherche de plage libre (`find_run`) : premier ajustement, octets pleins sautés, limite respectée.
+- **Code mort retiré** : deux gardes de la validation pour un dossier supprimé encore pourvu de feuilles (un dossier supprimé est vide) ; un bras de `scrub` pour un budget épuisé à la lecture des superblocs (premier travail d'un pas, budget entier).
+- **Non fait, dit** : la campagne de mutations de `write.rs` (268 mutants, environ six heures sur les deux cœurs alloués) ; un test déterministe de la branche citée plus haut ; l'effet du départ du curseur sur un volume de plusieurs feuilles presque plein (un mutant y ferait répondre `NoSpace` trop tôt, jamais allouer un bloc occupé). La taille reste au-dessus de la cible : 2 570 lignes pour l'écriture, 7 400 pour le format et le cœur.
+- Porte locale : sur la machine partagée et chargée, Miri est passé avec `MIRI_TEST_SECONDS=1200` (des tests inchangés y prennent jusqu'à deux fois leur durée habituelle selon la charge) ; la CI garde 300 s.
+- Tests : 187 (8 nouveaux : 5 du cœur dont 3 ignorés sous Miri parce qu'ils écrivent plus de cent mégaoctets, 1 unitaire, 2 sur disque simulé).
+
 ## 0.3.3 — 2026-12-12 · « La craie »
 
 - **Écriture par copie sur écriture** (`ardoise_core::FsWriter`, tâches 2 à 5 du jalon A.2). Les opérations (`create`, `write_at`, `truncate`, `remove`, `rename` remplaçant ou non) modifient des objets en mémoire ; lire à travers l'écrivain rend l'état en attente ; `sync` valide une génération : adresses des données neuves, table des domaines, données, nœuds, chemin de la table des objets (niveau ajouté au besoin), carte d'espace par point fixe, vidage, superbloc et miroir, vidage. Rien de ce qu'une génération libère n'est réemployé avant qu'elle soit durable.
