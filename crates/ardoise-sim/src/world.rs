@@ -13,13 +13,18 @@
     clippy::missing_errors_doc
 )]
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use ardoise_core::{
-    BlockDeviceMut, Budget, BuildOptions, CheckLimits, Dir, Error, Filesystem, FsWriter, MemDevice,
-    Op, WriteOptions, build, check,
+    BlockDevice, BlockDeviceMut, Budget, BuildOptions, CheckLimits, Dir, Error, Filesystem,
+    FsWriter, IoError, MemDevice, Op, WriteOptions, build, check,
 };
-use ardoise_format::{DomainKind, OBJ_ROOT, ObjectKind};
+use ardoise_format::{
+    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DomainKind, OBJ_ROOT, ObjectKind, Pointer,
+    RADIX_FANOUT, Superblock, bitmap_set, crc32c::crc32c, encode_radix, radix_entry, seal_bitmap,
+};
 
 use crate::SimDisk;
 use crate::model::{Model, Node, Paths, paths_of};
@@ -58,8 +63,116 @@ pub fn empty(blocks: u64) -> MemDevice {
     dev
 }
 
+/// Volume vide de trois feuilles de carte d'espace, blocs de la carte
+/// croisés : la racine et la feuille 2 sont rangées dans la feuille 1, qui
+/// ne porte rien d'autre, et la feuille 1 dans la feuille 2. Sain, et
+/// atteignable par un écrivain dont le curseur a fait le tour du volume ;
+/// fabriqué ici à la main pour ne pas écrire 250 Mio. La validation
+/// suivante vide la feuille 1 en cours de route : la racine libérée au
+/// premier tour la fait réécrire, l'ancien bloc de la feuille 2 libéré au
+/// troisième la laisse sans un bit, et le bloc qu'elle venait de recevoir
+/// est rendu aussitôt.
+pub fn tangled() -> MemDevice {
+    let mut dev = empty(2 * BITMAP_BITS + 600);
+    let sb = *Filesystem::mount(&dev).unwrap().superblock();
+    assert_eq!(sb.space_map.level, 0);
+    let read = |dev: &MemDevice, at: u64| {
+        let mut b = [0u8; BLOCK_SIZE];
+        dev.read_block(at, &mut b).unwrap();
+        b
+    };
+    let root = read(&dev, sb.space_map.block);
+    let mut entries: Vec<Option<Pointer>> = (0..RADIX_FANOUT)
+        .map(|i| radix_entry(&root, i).unwrap())
+        .collect();
+    let (p0, p2) = (entries[0].unwrap(), entries[2].unwrap());
+    assert!(entries[1].is_none() && p2.block < BITMAP_BITS);
+    let (mut bits0, mut bits2) = (read(&dev, p0.block), read(&dev, p2.block));
+    // Nouvelles places : racine et feuille 2 dans la feuille 1, feuille 1
+    // dans la feuille 2.
+    let (new_root, new_leaf2, new_leaf1) =
+        (BITMAP_BITS + 100, BITMAP_BITS + 101, 2 * BITMAP_BITS + 50);
+    let mut seal = |index: u64, at: u64, birth: u64, bits: &mut [u8; BLOCK_SIZE]| {
+        seal_bitmap(bits, index, birth).unwrap();
+        dev.write_block(at, bits).unwrap();
+        Some(Pointer {
+            block: at,
+            birth,
+            checksum: crc32c(bits),
+            kind: BlockKind::Bitmap,
+            level: 0,
+        })
+    };
+    bitmap_set(&mut bits0, sb.space_map.block, false);
+    bitmap_set(&mut bits0, p2.block, false);
+    entries[0] = seal(0, p0.block, p0.birth, &mut bits0);
+    let mut bits1 = [0u8; BLOCK_SIZE];
+    bitmap_set(&mut bits1, 100, true);
+    bitmap_set(&mut bits1, 101, true);
+    entries[1] = seal(1, new_leaf1, sb.generation, &mut bits1);
+    bitmap_set(&mut bits2, 50, true);
+    entries[2] = seal(2, new_leaf2, p2.birth, &mut bits2);
+    let root = encode_radix(&entries, BlockKind::SpaceMap, 0, 0, sb.space_map.birth).unwrap();
+    dev.write_block(new_root, &root).unwrap();
+    let mut forged = sb;
+    forged.space_map.block = new_root;
+    forged.space_map.checksum = crc32c(&root);
+    // Un bloc de plus : la feuille 1 de la carte.
+    forged.used_blocks += 1;
+    for mirror in [false, true] {
+        let copy = Superblock { mirror, ..forged };
+        dev.write_block(copy.location(), &copy.encode().unwrap())
+            .unwrap();
+    }
+    dev
+}
+
+/// Écritures posées par-dessus une image qu'on ne modifie pas : remonter
+/// en écriture un état après coupure sans copier un grand volume.
+pub struct Overlay<'a> {
+    base: &'a MemDevice,
+    over: BTreeMap<u64, Box<Block>>,
+}
+
+impl<'a> Overlay<'a> {
+    pub fn new(base: &'a MemDevice) -> Self {
+        Self {
+            base,
+            over: BTreeMap::new(),
+        }
+    }
+}
+
+impl BlockDevice for Overlay<'_> {
+    fn block_count(&self) -> u64 {
+        self.base.block_count()
+    }
+    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
+        match self.over.get(&index) {
+            Some(b) => {
+                *buf = **b;
+                Ok(())
+            }
+            None => self.base.read_block(index, buf),
+        }
+    }
+}
+
+impl BlockDeviceMut for Overlay<'_> {
+    fn write_block(&mut self, index: u64, data: &Block) -> Result<(), IoError> {
+        if index >= self.base.block_count() {
+            return Err(IoError);
+        }
+        self.over.insert(index, Box::new(*data));
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
 /// Monte `image` en lecture, exige un volume sain, rend son contenu.
-pub fn sound(image: &MemDevice) -> Paths {
+pub fn sound<D: BlockDevice>(image: &D) -> Paths {
     let fs = Filesystem::mount(image).unwrap();
     let r = check(&fs, &CheckLimits::default());
     assert!(r.errors.is_empty() && !r.truncated, "{:?}", r.errors);

@@ -18,7 +18,7 @@ use ardoise_core::{Error, FsWriter, Op, WriteOptions};
 use ardoise_format::{DomainKind, OBJ_ROOT, ObjectKind};
 use ardoise_sim::model::{Paths, paths_of};
 use ardoise_sim::{Event, Limits, SimDisk};
-use common::{Rng, World, budget, empty, sound};
+use common::{Overlay, Rng, World, budget, empty, sound, tangled};
 
 /// Une validation dans le journal du disque : événements avant et après,
 /// état attendu avant et après.
@@ -69,8 +69,8 @@ fn explore(disk: &SimDisk, steps: &[Step], limits: Limits, exhaustive: bool, res
             !exhaustive || cuts.exhaustive(),
             "coupure {cut} échantillonnée"
         );
-        for state in cuts {
-            let got = sound(&state.image);
+        cuts.visit(|_, image| {
+            let got = sound(image);
             assert!(
                 got == *old || got == *new,
                 "coupure {cut} : état intermédiaire"
@@ -80,7 +80,8 @@ fn explore(disk: &SimDisk, steps: &[Step], limits: Limits, exhaustive: bool, res
                 assert!(got == *new, "coupure {cut} : validation perdue");
             }
             if resume {
-                let mut w = FsWriter::mount(state.image, WriteOptions::default()).unwrap();
+                let over = Overlay::new(image);
+                let mut w = FsWriter::mount(over, WriteOptions::default()).unwrap();
                 w.create(OBJ_ROOT, b"reprise", ObjectKind::File, &mut budget())
                     .unwrap();
                 w.sync().unwrap();
@@ -89,7 +90,7 @@ fn explore(disk: &SimDisk, steps: &[Step], limits: Limits, exhaustive: bool, res
                 assert_eq!(after, got);
             }
             states += 1;
-        }
+        });
     }
     states
 }
@@ -166,6 +167,30 @@ fn every_power_cut_leaves_the_state_before_or_the_state_after() {
     let states = explore(&disk, &steps, all, true, true);
     println!("{} coupures, {states} états", disk.cuts());
     assert!(states > 5000, "{states}");
+}
+
+/// Le volume de trois feuilles aux blocs de carte croisés : la validation
+/// qui vide une feuille en réécrivant la carte et rend aussitôt le bloc
+/// qu'elle lui destinait, puis une validation ordinaire sur la carte
+/// remise d'aplomb. Toutes les coupures, énumération complète.
+#[test]
+fn power_cuts_while_a_map_leaf_is_emptied_and_its_block_given_back() {
+    let mut w = World::new(SimDisk::new(tangled()));
+    let mut steps = Vec::new();
+    let f = w.create(OBJ_ROOT, b"f", false).unwrap();
+    w.write(f, 0, &[7; 5000]).unwrap();
+    sync(&mut w, &mut steps).unwrap();
+    w.remove(OBJ_ROOT, b"f").unwrap();
+    sync(&mut w, &mut steps).unwrap();
+    let all = Limits {
+        max_choices: 1 << 14,
+        torn: true,
+        seed: 1,
+    };
+    let disk = w.w.into_device();
+    let states = explore(&disk, &steps, all, true, true);
+    println!("{} coupures, {states} états", disk.cuts());
+    assert!(states > 300, "{states}");
 }
 
 #[test]

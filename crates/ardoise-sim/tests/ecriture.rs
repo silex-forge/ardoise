@@ -14,10 +14,12 @@ use ardoise_core::{
     BlockDevice, BlockDeviceMut, Error, Filesystem, FsWriter, IoError, MemDevice, Op,
     SCRUB_STEP_BLOCKS, ScrubCursor, WriteOptions,
 };
-use ardoise_format::{BLOCK_SIZE, Block, DomainKind, FormatError, OBJ_ROOT, ObjectKind};
+use ardoise_format::{
+    BITMAP_BITS, BLOCK_SIZE, Block, DomainKind, FormatError, OBJ_ROOT, ObjectKind, radix_entry,
+};
 use ardoise_sim::SimDisk;
 use ardoise_sim::model::{Item, paths_of};
-use common::{Rng, World, budget, empty, sound};
+use common::{Rng, World, budget, empty, sound, tangled};
 
 fn world(blocks: u64) -> World<SimDisk> {
     World::new(SimDisk::new(empty(blocks)))
@@ -734,4 +736,31 @@ fn scrub_reports_at_most_64_errors_a_step_and_says_when_it_kept_some_quiet() {
     let step = wr.scrub_step(&mut ScrubCursor::default());
     assert!(step.done && !step.truncated);
     assert_eq!(step.errors.len(), 64);
+}
+
+/// Trois feuilles de carte aux blocs croisés (`tangled`) : la validation
+/// vide la feuille 1 pendant qu'elle réécrit la carte, rend aussitôt le
+/// bloc qu'elle venait de lui allouer, et laisse une carte exacte où la
+/// feuille 1 n'existe plus.
+#[test]
+fn a_map_leaf_emptied_while_the_map_is_rewritten_gives_its_new_block_back() {
+    let image = tangled();
+    assert!(sound(&image).is_empty());
+    let mut w = World::new(image);
+    let f = w.create(OBJ_ROOT, b"f", false).unwrap();
+    w.write(f, 0, &[7; 5000]).unwrap();
+    w.sync();
+    w.same();
+    let image = w.w.into_device();
+    assert_eq!(sound(&image).len(), 1);
+    let fs = Filesystem::mount(&image).unwrap();
+    let sb = fs.superblock();
+    let mut root = [0u8; BLOCK_SIZE];
+    image.read_block(sb.space_map.block, &mut root).unwrap();
+    // Feuille 1 disparue, toute la carte revenue dans la feuille 0.
+    assert_eq!(radix_entry(&root, 1), Ok(None));
+    assert!(sb.space_map.block < BITMAP_BITS);
+    for leaf in [0, 2] {
+        assert!(radix_entry(&root, leaf).unwrap().unwrap().block < BITMAP_BITS);
+    }
 }

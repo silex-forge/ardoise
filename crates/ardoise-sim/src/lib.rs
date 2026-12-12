@@ -288,16 +288,16 @@ impl CutStates {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Volume où chaque bloc en attente prend son choix (0 : ancien, k :
-    /// k-ième valeur en attente).
-    fn mixed_image(&self, choices: &[usize]) -> MemDevice {
-        let mut image = self.durable.clone();
-        for ((index, values), c) in self.groups.iter().zip(choices) {
-            if let Some(v) = c.checked_sub(1).and_then(|k| values.get(k)) {
-                apply(&mut image, *index, v);
-            }
-        }
-        image
+    /// Blocs à réécrire pour que chaque bloc en attente prenne son choix
+    /// (0 : ancien, k : k-ième valeur en attente).
+    fn mixed_patch(&self, choices: &[usize]) -> Vec<(u64, Block)> {
+        let chosen = self.groups.iter().zip(choices);
+        chosen
+            .filter_map(|((index, values), c)| {
+                let v = c.checked_sub(1).and_then(|k| values.get(k))?;
+                Some((*index, *v))
+            })
+            .collect()
     }
 
     /// Choix du `n`-ième état mêlé.
@@ -333,25 +333,62 @@ impl CutStates {
         }
     }
 
-    /// Volume où la `n`-ième déchirure est arrivée, le reste perdu.
-    fn torn_image(&self, mut n: usize) -> MemDevice {
-        let mut image = self.durable.clone();
+    /// Bloc à réécrire pour que la `n`-ième déchirure soit arrivée, le
+    /// reste perdu.
+    fn torn_patch(&self, mut n: usize) -> Vec<(u64, Block)> {
         for (index, values) in &self.groups {
             let here = values.len().saturating_mul(TEARS);
             if n < here {
                 let value = n.checked_div(TEARS).and_then(|k| values.get(k));
                 let sectors = n.checked_rem(TEARS).unwrap_or(0).saturating_add(1);
                 let cut = sectors.saturating_mul(SECTOR);
-                if let (Some(value), Some(b)) = (value, image.block_mut(*index))
+                let mut b = [0u8; BLOCK_SIZE];
+                if let Some(value) = value
+                    && self.durable.read_block(*index, &mut b).is_ok()
                     && let (Some(dst), Some(src)) = (b.get_mut(..cut), value.get(..cut))
                 {
                     dst.copy_from_slice(src);
+                    return alloc::vec![(*index, b)];
                 }
                 break;
             }
             n = n.saturating_sub(here);
         }
-        image
+        Vec::new()
+    }
+
+    /// Nature et blocs à réécrire du prochain état, s'il en reste.
+    fn next_patch(&mut self) -> Option<(CutKind, Vec<(u64, Block)>)> {
+        let n = self.next;
+        if n >= self.mixed.saturating_add(self.torn) {
+            return None;
+        }
+        self.next = n.saturating_add(1);
+        if let Some(t) = n.checked_sub(self.mixed) {
+            return Some((CutKind::Torn, self.torn_patch(t)));
+        }
+        let choices = self.choices(n);
+        Some((CutKind::Mixed, self.mixed_patch(&choices)))
+    }
+
+    /// Présente à `visit` chaque état restant, sans copier le volume : les
+    /// blocs de l'état sont écrits sur place, puis remis. Pour les grands
+    /// volumes, où une copie par état coûterait trop.
+    pub fn visit(mut self, mut visit: impl FnMut(CutKind, &MemDevice)) {
+        while let Some((kind, patch)) = self.next_patch() {
+            let mut undo = Vec::new();
+            for (index, value) in &patch {
+                let mut old = [0u8; BLOCK_SIZE];
+                if self.durable.read_block(*index, &mut old).is_ok() {
+                    undo.push((*index, old));
+                    apply(&mut self.durable, *index, value);
+                }
+            }
+            visit(kind, &self.durable);
+            for (index, old) in &undo {
+                apply(&mut self.durable, *index, old);
+            }
+        }
     }
 }
 
@@ -359,21 +396,11 @@ impl Iterator for CutStates {
     type Item = CutState;
 
     fn next(&mut self) -> Option<CutState> {
-        let n = self.next;
-        if n >= self.mixed.saturating_add(self.torn) {
-            return None;
+        let (kind, patch) = self.next_patch()?;
+        let mut image = self.durable.clone();
+        for (index, value) in &patch {
+            apply(&mut image, *index, value);
         }
-        self.next = n.saturating_add(1);
-        if let Some(t) = n.checked_sub(self.mixed) {
-            return Some(CutState {
-                kind: CutKind::Torn,
-                image: self.torn_image(t),
-            });
-        }
-        let choices = self.choices(n);
-        Some(CutState {
-            kind: CutKind::Mixed,
-            image: self.mixed_image(&choices),
-        })
+        Some(CutState { kind, image })
     }
 }

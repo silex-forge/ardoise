@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 — 2026-12-12 · « La feuille qui se vide »
+
+- **La branche d'allocation sans test est atteinte.** En réécrivant la carte d'espace, une validation peut vider une feuille à laquelle elle vient d'allouer un bloc ; ce bloc est alors rendu aussitôt. Aucun test n'y passait (cinq mutants survivants en 0.4.0), et une branche d'allocation sans test est l'endroit où se cache une double allocation. `world::tangled` fabrique le volume qui y mène : trois feuilles de carte, la racine et la feuille 2 rangées dans la feuille 1 qui ne porte rien d'autre, la feuille 1 rangée dans la feuille 2 — sain, vérifié par `check`. Le test `a_map_leaf_emptied_while_the_map_is_rewritten_gives_its_new_block_back` valide dessus, exige un volume sain, la feuille 1 disparue et toute la carte revenue dans la feuille 0. Les cinq mutants (bras supprimé, feuille ou bit mal calculés) sont tués, vérifiés un par un. Aucun défaut trouvé dans la branche.
+- **Ce volume dans la campagne de coupures** (`power_cuts_while_a_map_leaf_is_emptied_and_its_block_given_back`) : la validation qui vide la feuille, puis une suppression sur la carte remise d'aplomb ; 24 coupures, 2 657 états, énumération complète, chaque état monté, sain, égal à l'état d'avant ou d'après, et repris en écriture.
+- **`ardoise-sim`** : `CutStates::visit` présente chaque état sans copier le volume (blocs écrits sur place puis remis), et `world::Overlay` pose les écritures d'une reprise par-dessus une image intacte ; sans eux, un volume de 256 Mio copié à chaque état rendait la campagne impraticable. L'itérateur d'avant reste, bâti sur les mêmes correctifs ; un test exige que les deux présentent les mêmes états dans le même ordre. `sound` accepte tout périphérique.
+- Mutations de la validation, bilan à jour : des 19 manqués du premier passage, 10 tués par un test depuis, 3 retirés avec du code mort, 6 restants, équivalents ou de pur placement. La campagne de `write.rs` (268 mutants) tourne en fond, reprenable ; ses survivants recevront leurs tests dans une version à part.
+- Tests : 190 (3 nouveaux, sur disque simulé).
+
 ## 0.4.0 — 2026-12-12 · « Écrire sans casser »
 
 - **Clôture du jalon A.2** : écriture par copie sur écriture, lots atomiques, domaines et quotas, lecture seule sur échec, `scrub`, outil, preuve des coupures de courant et mesures (0.3.2 et 0.3.3) ; cette version y ajoute la campagne de mutations de la validation, les tests qu'elle a réclamés, et le retrait du code qu'elle a montré mort. Aucun changement de format ni d'interface.

@@ -69,11 +69,11 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.4.0 — jalon A.2 clos : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé. Ce qui n'est pas prouvé est dit ci-dessous.**
+**0.4.1 — jalon A.2 clos : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
-| format v2 à l'octet (`ardoise-format`), décodeurs stricts, bits de fonctionnalité | mutations de `write.rs` (268 mutants, non lancés : six heures sur deux cœurs) ; un test déterministe du rendu immédiat d'un bloc de carte (volumes de trois feuilles et plus) |
+| format v2 à l'octet (`ardoise-format`), décodeurs stricts, bits de fonctionnalité | mutations de `write.rs` (268 mutants, non lancés : six heures sur deux cœurs) |
 | montage sur quatre copies du superbloc, lecture vérifiée sous budget | cache des blocs et des dossiers (A.3) |
 | construction d'image hors ligne en flux (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
 | **écriture** (`FsWriter`) : création, écriture, troncature, suppression, renommage remplaçant, lots atomiques (`apply`), validation d'une génération, lecture seule au premier échec | instantanés (A.6) |
@@ -136,8 +136,9 @@ machine partagée (deux cœurs, `nice`) : ordres de grandeur, pas un banc.
 | blocs écrits par opération validée (volume de 81 Mio, dossier de 2 000 entrées) | créer un fichier vide : 11 à 12 ; renommer : 11 ; supprimer : 10 ; ajouter 4 Kio : 10 ; récrire un octet d'un fichier de 1 Mio : 25 (l'étendue de 64 Kio entière) ; d'un fichier de 64 Mio : 34 (plus tout son arbre d'étendues — la limite dite plus haut) |
 | taille du code hors tests (format et cœur) | 7 400 lignes (5 900 sans commentaires ni lignes vides), dont 2 570 pour l'écriture : la cible de 5 500 est dépassée, et c'est dit |
 | coupures de courant explorées (suite de 15 validations, 128 blocs) | 160 coupures, 8 597 états de disque, tous montés, vérifiés et comparés au modèle |
-| mutations de la validation (`commit.rs`, `scrub.rs`, `tree.rs`) | 182 mutants : 144 détectés (dont 11 par boucle sans fin), 24 non viables, 3 retirés avec le code mort qu'ils visaient, 11 restants — 6 équivalents ou de pur placement, 5 dans une branche qu'aucun test n'atteint, et c'est dit |
-| tests | 187 (dont 41 sur disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
+| coupures sur un volume de trois feuilles de carte aux blocs croisés (256 Mio, 2 validations dont celle qui vide une feuille en réécrivant la carte) | 24 coupures, 2 657 états, énumération complète |
+| mutations de la validation (`commit.rs`, `scrub.rs`, `tree.rs`) | 182 mutants : 139 détectés d'emblée (dont 9 par boucle sans fin), 24 non viables, 3 retirés avec le code mort qu'ils visaient, 10 tués ensuite par un test (dont les 5 de la branche qui rend aussitôt un bloc de carte, atteinte en 0.4.1), 6 restants, équivalents ou de pur placement |
+| tests | 190 (dont 44 sur disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
 
 ## Place dans Silex
 

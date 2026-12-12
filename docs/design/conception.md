@@ -643,6 +643,12 @@ opération du jalon suivie d'une validation, l'énumération est **complète**
 (aucune coupure échantillonnée) ; pour les suites tirées au hasard, elle est
 échantillonnée, et le test le dit.
 
+Depuis 0.4.1, l'énumération complète couvre aussi un volume de trois
+feuilles de carte d'espace dont les blocs de carte sont croisés d'une
+feuille à l'autre : sa première validation vide une feuille pendant
+qu'elle réécrit la carte et rend aussitôt le bloc qu'elle lui destinait,
+seul chemin de la validation qu'aucun volume d'une feuille n'emprunte.
+
 ### 6.1 L'écrivain (`FsWriter`)
 
 Un seul écrivain par volume. Il garde la génération validée, montée comme

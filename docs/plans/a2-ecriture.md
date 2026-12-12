@@ -75,17 +75,16 @@ de plus ; `ardoise-sim` sans borne (développement) ; outil < 300 de plus.
    (0.4.0 : `commit.rs`, `scrub.rs` et `tree.rs`, 182 mutants ; `write.rs`,
    268 mutants, non lancé).
 
-Jalon clos en 0.4.0. Reste dit, non fait : la campagne de mutations de
-`write.rs` ; un test déterministe de la branche qui rend aussitôt un bloc
-de carte alloué pour une feuille finalement vide (atteinte seulement sur
-un volume d'au moins trois feuilles de carte, quand une feuille ne porte
-plus que d'anciens blocs de la carte) ; l'effet du curseur d'allocation
-sur un volume de plusieurs feuilles presque plein (un mutant y ferait
-répondre `NoSpace` trop tôt, jamais allouer un bloc occupé).
+Jalon clos en 0.4.0. Après la clôture, sur décision du contrôleur :
 
-Écart de méthode en 0.3.3, dit tel quel : le cœur de l'écriture a été
-écrit avant ses tests, pas après un test rouge ; les tests sont venus
-ensuite et ont trouvé quatre défauts, la relecture trois, la rédaction de
-la conception un (liste dans le journal des versions), tous corrigés avant
-le premier commit. Le test de non-fuite a été vérifié rouge en retirant la
-ligne qu'il garde.
+- 0.4.1 — la branche de la carte d'espace qui rend aussitôt un bloc
+  alloué pour une feuille finalement vide est atteinte par un test
+  (volume de trois feuilles aux blocs de carte croisés, `world::tangled`)
+  et ce volume est entré dans la campagne de coupures (24 coupures,
+  2 657 états, énumération complète) ; ses cinq mutants sont tués.
+- La campagne de mutations de `write.rs` (268 mutants) tourne en fond ;
+  chaque survivant non équivalent reçoit son test.
+
+Reste dit : l'effet du curseur d'allocation sur un volume de plusieurs
+feuilles presque plein (un mutant y ferait répondre `NoSpace` trop tôt,
+jamais allouer un bloc occupé).

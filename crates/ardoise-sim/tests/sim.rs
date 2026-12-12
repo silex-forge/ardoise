@@ -357,3 +357,34 @@ fn the_sample_spreads_over_old_and_new_values() {
         assert!((80..=176).contains(&n), "{arrived:?}");
     }
 }
+
+/// `visit` présente les mêmes états que l'itérateur, dans le même ordre,
+/// énumérés ou échantillonnés, et remet le volume entre deux états.
+#[test]
+fn visiting_in_place_shows_the_same_states_as_the_iterator() {
+    let mut d = disk(6);
+    d.write_block(1, &filled(1)).unwrap();
+    d.flush().unwrap();
+    d.write_block(1, &filled(2)).unwrap();
+    d.write_block(3, &filled(3)).unwrap();
+    d.write_block(1, &filled(4)).unwrap();
+    d.write_block(5, &filled(5)).unwrap();
+    for max_choices in [2, 1 << 10] {
+        let limits = Limits {
+            max_choices,
+            torn: true,
+            seed: 7,
+        };
+        for cut in 0..d.cuts() {
+            let listed: Vec<(CutKind, MemDevice)> = d
+                .cut_states(cut, limits)
+                .map(|s| (s.kind, s.image))
+                .collect();
+            let mut visited = Vec::new();
+            d.cut_states(cut, limits)
+                .visit(|kind, image| visited.push((kind, image.clone())));
+            assert!(!listed.is_empty());
+            assert_eq!(visited, listed, "coupure {cut}");
+        }
+    }
+}
