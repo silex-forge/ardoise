@@ -854,7 +854,7 @@ fn shrinking_a_file_opens_the_reserve_but_not_the_floor() {
     let mut w = World::new(empty(256));
     let dom = w.w.create_domain(u64::MAX, 1, 1, DomainKind::User).unwrap();
     let d = w.create(OBJ_ROOT, b"d", true).unwrap();
-    w.w.set_domain(d, dom, &mut budget()).unwrap();
+    w.set_domain(d, dom).unwrap();
     let big = w.create(d, b"gros", false).unwrap();
     w.write(big, 0, &[5u8; 16 * 4096]).unwrap();
     w.sync();
@@ -939,7 +939,7 @@ fn a_large_domain_table_is_rewritten_block_by_block() {
             let d = w
                 .create(OBJ_ROOT, format!("d{g}").as_bytes(), true)
                 .unwrap();
-            w.w.set_domain(d, 100 + 512 * g, &mut budget()).unwrap();
+            w.set_domain(d, 100 + 512 * g).unwrap();
             w.create(d, b"f", false).unwrap();
             d
         })
@@ -1099,4 +1099,40 @@ fn a_directory_stops_growing_where_the_floor_stops_covering_it() {
         assert!(try_sync(&mut w));
     }
     w.same();
+}
+
+/// I4 : le banc juge les refus. Opérations aléatoires sous une borne de
+/// mémoire de 192 Kio et un quota serré, sur des volumes de 96 à 2 048 blocs : chaque
+/// `NoSpace`, `QuotaExceeded` ou `PendingLimit` doit être justifié par une
+/// ressource qui pouvait manquer, chaque déplacement de dossier entre
+/// domaines est refusé comme le modèle le dit, la mémoire comptée reste
+/// entre ce qui est tenu au moins et le plafond, et après chaque validation
+/// une suppression et une troncature à zéro passent sur une copie.
+#[test]
+fn refusals_are_judged_by_the_model() {
+    let (mut refused, mut limits) = (0u64, 0u64);
+    for seed in 1..=12u64 {
+        let opts = WriteOptions {
+            max_pending: 192 << 10,
+            ..WriteOptions::default()
+        };
+        let blocks = [96u64, 400, 2048][(seed % 3) as usize];
+        let mut w = World::with_options(empty(blocks), opts);
+        if seed % 2 == 0 {
+            w.quota(20 + seed);
+        }
+        w.sync();
+        let mut rng = Rng(seed * 7919);
+        for step in 0..400u64 {
+            w.random(&mut rng);
+            if step % 9 == 8 {
+                w.sync();
+            }
+        }
+        w.sync();
+        refused += w.refused;
+        limits += w.limited;
+    }
+    // Le banc a bien rencontré des refus, dont des refus de mémoire.
+    assert!(refused > 300 && limits > 5, "{refused} refus, {limits}");
 }

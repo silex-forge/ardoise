@@ -187,7 +187,7 @@ fn quotas_are_exact_and_a_refusal_has_no_effect() {
     let mut w = world(512);
     let dom = w.w.create_domain(20, 7, 9, DomainKind::Data).unwrap();
     let d = w.create(OBJ_ROOT, b"d", true).unwrap();
-    w.w.set_domain(d, dom, &mut budget()).unwrap();
+    w.set_domain(d, dom).unwrap();
     let usage = |w: &World<SimDisk>| w.w.domains()[dom as usize].usage;
     assert_eq!(usage(&w), 1);
     // Un fichier vide coûte son nœud, et la première feuille du dossier.
@@ -233,11 +233,8 @@ fn quotas_are_exact_and_a_refusal_has_no_effect() {
         w.w.rename((OBJ_ROOT, b"sub"), (d, b"sub"), false, &mut budget()),
         Err(Error::CrossDomain)
     );
-    assert_eq!(w.w.set_domain(d, 0, &mut budget()), Err(Error::NotEmpty));
-    assert_eq!(
-        w.w.set_domain(sub, 9, &mut budget()),
-        Err(Error::UnknownDomain)
-    );
+    assert_eq!(w.set_domain(d, 0), Err(Error::NotEmpty));
+    assert_eq!(w.set_domain(sub, 9), Err(Error::UnknownDomain));
     assert_eq!(w.w.set_limit(dom, 5), Err(Error::QuotaExceeded));
     assert_eq!(w.w.set_limit(0, 5), Err(Error::UnknownDomain));
     w.w.set_limit(dom, 6).unwrap();
@@ -267,7 +264,7 @@ fn many_domains_spill_the_table_out_of_its_node() {
     );
     w.sync();
     let d = w.create(OBJ_ROOT, b"d", true).unwrap();
-    w.w.set_domain(d, 33, &mut budget()).unwrap();
+    w.set_domain(d, 33).unwrap();
     w.sync();
     let again = FsWriter::mount(w.w.into_device().current(), WriteOptions::default()).unwrap();
     assert_eq!(again.domains().len(), 41);
@@ -283,7 +280,7 @@ fn the_reserve_is_kept_for_the_system_and_for_removals() {
     let mut w = world(256);
     let dom = w.w.create_domain(u64::MAX, 1, 1, DomainKind::User).unwrap();
     let d = w.create(OBJ_ROOT, b"d", true).unwrap();
-    w.w.set_domain(d, dom, &mut budget()).unwrap();
+    w.set_domain(d, dom).unwrap();
     w.sync();
     let sb = *w.w.committed().superblock();
     assert_eq!(sb.reserved_blocks, 32);

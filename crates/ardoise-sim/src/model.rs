@@ -43,6 +43,8 @@ pub struct Model {
     pub parents: BTreeMap<u64, u64>,
     /// Prochain identifiant attribué.
     pub next: u64,
+    /// Domaine de quota des objets rangés hors du domaine système (0).
+    pub domains: BTreeMap<u64, u32>,
 }
 
 fn public(id: u64) -> Result<(), Error> {
@@ -63,7 +65,20 @@ impl Model {
             nodes,
             parents: BTreeMap::new(),
             next,
+            domains: BTreeMap::new(),
         }
+    }
+
+    /// Domaine de quota de l'objet `id`.
+    #[must_use]
+    pub fn domain(&self, id: u64) -> u32 {
+        self.domains.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Range l'objet `id` dans le domaine `domain` (comme
+    /// `FsWriter::set_domain`, sur un objet vide).
+    pub fn set_domain(&mut self, id: u64, domain: u32) {
+        self.domains.insert(id, domain);
     }
 
     fn dir(&self, id: u64) -> Result<&BTreeMap<Vec<u8>, u64>, Error> {
@@ -116,6 +131,8 @@ impl Model {
         };
         self.nodes.insert(id, node);
         self.parents.insert(id, parent);
+        // Un objet naît dans le domaine de son dossier.
+        self.domains.insert(id, self.domain(parent));
         self.dir_mut(parent)?.insert(name.to_vec(), id);
         Ok(id)
     }
@@ -202,6 +219,10 @@ impl Model {
             return Ok(());
         }
         if self.is_dir(id) {
+            // Un dossier ne change pas de domaine en se déplaçant.
+            if self.domain(from.0) != self.domain(to.0) {
+                return Err(Error::CrossDomain);
+            }
             let mut cur = to.0;
             while cur != OBJ_ROOT {
                 if cur == id {
@@ -234,6 +255,10 @@ impl Model {
         self.dir_mut(from.0)?.remove(from.1);
         self.dir_mut(to.0)?.insert(to.1.to_vec(), id);
         self.parents.insert(id, to.0);
+        // Un fichier prend le domaine du dossier d'arrivée.
+        if !self.is_dir(id) {
+            self.domains.insert(id, self.domain(to.0));
+        }
         Ok(())
     }
 

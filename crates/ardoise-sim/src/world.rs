@@ -14,7 +14,8 @@
 )]
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::vec::Vec;
 
 use ardoise_core::{
@@ -203,14 +204,31 @@ impl Rng {
     }
 }
 
-/// Refus qui dépendent de la place ou des domaines, que le modèle ne
-/// connaît pas.
+/// Refus faute de place, de quota ou de mémoire. Le modèle ne compte pas
+/// les blocs ; il **juge** ces refus par des bornes ([`Need`]) : un refus
+/// n'est légitime que si la ressource pouvait manquer.
 pub fn space(e: Error) -> bool {
     matches!(
         e,
-        Error::QuotaExceeded | Error::NoSpace | Error::PendingLimit | Error::CrossDomain
+        Error::QuotaExceeded | Error::NoSpace | Error::PendingLimit
     )
 }
+
+/// Ce qu'une opération peut coûter **au plus**, compté large par le banc
+/// sans rien demander au cœur : blocs écrits ou comptés, octets tenus en
+/// mémoire, domaines dont l'usage peut monter, dossiers qui reçoivent une
+/// entrée.
+#[derive(Clone, Debug, Default)]
+pub struct Need {
+    pub blocks: u64,
+    pub bytes: u64,
+    pub domains: Vec<u32>,
+    pub dirs: Vec<u64>,
+}
+
+const BLOCK: u64 = BLOCK_SIZE as u64;
+/// Un granule d'écriture : 16 blocs.
+const GRANULE: u64 = 16 * BLOCK;
 
 /// Le cœur et le modèle, menés ensemble.
 pub struct World<D: BlockDeviceMut> {
@@ -224,6 +242,19 @@ pub struct World<D: BlockDeviceMut> {
     /// La génération validée a-t-elle laissé libre le plancher des
     /// libérations ? Une fois vrai, toujours vrai (conception, 5.11).
     pub floored: bool,
+    /// Mémoire des modifications en attente, au plus.
+    pub max_pending: u64,
+    /// Borne haute des blocs que la validation en attente écrira.
+    pub pending_blocks: u64,
+    /// Opérations acceptées depuis la dernière validation.
+    pub pending_ops: u64,
+    /// Blocs écrits depuis la dernière validation, par fichier vivant : le
+    /// cœur les tient forcément en mémoire.
+    pub fresh: BTreeMap<u64, BTreeSet<u64>>,
+    /// Validations réussies (choix du fichier de la sonde).
+    pub syncs: u64,
+    /// Opérations refusées faute de mémoire en attente.
+    pub limited: u64,
 }
 
 pub const NAMES: [&str; 6] = ["a", "b", "c", "d", "été", "un nom nettement plus long.txt"];
@@ -232,7 +263,11 @@ const LENGTHS: [usize; 7] = [1, 10, 100, 3072, 3073, 5000, 70_000];
 
 impl<D: BlockDeviceMut> World<D> {
     pub fn new(dev: D) -> Self {
-        let w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+        Self::with_options(dev, WriteOptions::default())
+    }
+
+    pub fn with_options(dev: D, opts: WriteOptions) -> Self {
+        let w = FsWriter::mount(dev, opts).unwrap();
         let m = Model::new(w.committed().superblock().next_object);
         let mut world = Self {
             w,
@@ -241,6 +276,12 @@ impl<D: BlockDeviceMut> World<D> {
             clock: 1_766_000_000_000_000_000,
             refused: 0,
             floored: false,
+            max_pending: opts.max_pending,
+            pending_blocks: 0,
+            pending_ops: 0,
+            fresh: BTreeMap::new(),
+            syncs: 0,
+            limited: 0,
         };
         world.floored = world.above_floor();
         world
@@ -252,26 +293,195 @@ impl<D: BlockDeviceMut> World<D> {
     pub fn quota(&mut self, limit: u64) -> u64 {
         let domain = self.w.create_domain(limit, 1, 1, DomainKind::Data).unwrap();
         let dir = self.create(OBJ_ROOT, b"quota", true).unwrap();
-        self.w.set_domain(dir, domain, &mut budget()).unwrap();
+        self.set_domain(dir, domain).unwrap();
         dir
     }
 
-    /// Compare les deux verdicts ; un refus faute de place annule
-    /// l'opération dans le modèle.
-    fn settle<T: PartialEq + core::fmt::Debug>(
+    /// Range un objet vide dans un domaine, au cœur et au modèle.
+    pub fn set_domain(&mut self, id: u64, domain: u32) -> Result<(), Error> {
+        let real = self.w.set_domain(id, domain, &mut budget());
+        if real.is_ok() {
+            self.m.set_domain(id, domain);
+        }
+        real
+    }
+
+    fn free(&self) -> u64 {
+        let sb = self.w.committed().superblock();
+        sb.total_blocks - sb.used_blocks
+    }
+
+    /// Borne haute, indépendante du cœur, de ce qu'il peut garder libre :
+    /// la carte d'espace deux fois, un huitième de la réserve pour un
+    /// dossier, trois chemins de table, la table des domaines, et de la
+    /// marge.
+    fn floor_bound(&self) -> u64 {
+        let sb = self.w.committed().superblock();
+        let map = sb.total_blocks / BITMAP_BITS + 4;
+        2 * map + sb.reserved_blocks / 8 + 3 * 7 + self.w.domains().len() as u64 / 32 + 16
+    }
+
+    /// Nœuds d'arbre d'un fichier de `len` octets, au plus.
+    fn tree_bound(len: u64) -> u64 {
+        len / BLOCK / 96 + 3
+    }
+
+    /// Ce que coûte au plus la réécriture du dossier `dir` pour une entrée.
+    fn dir_need(&self, dir: u64) -> Need {
+        let entries = match self.m.nodes.get(&dir) {
+            Some(Node::Dir(d)) => d.len() as u64,
+            _ => 0,
+        };
+        Need {
+            blocks: 8 + entries / 4,
+            bytes: 4 * BLOCK,
+            domains: [self.m.domain(dir)].into(),
+            dirs: [dir].into(),
+        }
+    }
+
+    fn file_len(&self, id: u64) -> u64 {
+        match self.m.nodes.get(&id) {
+            Some(Node::File(data)) => data.len() as u64,
+            _ => 0,
+        }
+    }
+
+    /// Ce que coûte au plus d'écrire `len` octets à `offset` dans `id`, ou
+    /// de le couper à `offset` (`len` nul).
+    fn file_need(&self, id: u64, offset: u64, len: u64) -> Need {
+        let end = (offset + len).max(self.file_len(id));
+        let granules = len / GRANULE + 2;
+        Need {
+            blocks: 16 * granules + Self::tree_bound(end) + 2,
+            bytes: GRANULE * granules + 1024,
+            domains: [self.m.domain(id)].into(),
+            dirs: Vec::new(),
+        }
+    }
+
+    fn add(mut a: Need, b: Need) -> Need {
+        a.blocks += b.blocks;
+        a.bytes += b.bytes;
+        a.domains.extend(b.domains);
+        a.dirs.extend(b.dirs);
+        a
+    }
+
+    fn rename_need(&self, from: (u64, &[u8]), to: u64) -> Need {
+        let mut need = Self::add(self.dir_need(from.0), self.dir_need(to));
+        // Un fichier déplacé est recompté dans le domaine d'arrivée.
+        if let Ok(id) = self.m.lookup(from.0, from.1) {
+            let len = self.file_len(id);
+            need.blocks += len / BLOCK + Self::tree_bound(len) + 2;
+        }
+        need
+    }
+
+    /// Juge un refus du cœur là où le modèle acceptait : il n'est légitime
+    /// que si la ressource pouvait manquer, comptée au plus large. `mem` et
+    /// `usage` sont la mémoire en attente et les usages d'avant l'opération.
+    fn judge(&self, refusal: Error, need: &Need, mem: u64, usage: &[(u64, u64)]) {
+        let sb = self.w.committed().superblock();
+        let what = format!("{refusal:?} à tort : {need:?}");
+        match refusal {
+            Error::NoSpace => {
+                let user = need.domains.iter().any(|d| *d != 0);
+                let kept = self.floor_bound() + if user { sb.reserved_blocks } else { 0 };
+                let room = self.free() < self.pending_blocks + need.blocks + kept;
+                // Ou un dossier au bout de ce que le plancher couvre.
+                let allowance = (sb.reserved_blocks / 8).max(1);
+                let capped = need.dirs.iter().any(|d| match self.m.nodes.get(d) {
+                    Some(Node::Dir(entries)) => entries.len() as u64 >= 12 * allowance,
+                    _ => false,
+                });
+                assert!(room || capped, "{what} ; {} blocs libres", self.free());
+            }
+            Error::QuotaExceeded => {
+                let short = need.domains.iter().any(|d| {
+                    let (used, limit) = usage.get(*d as usize).copied().unwrap_or((0, 0));
+                    *d != 0 && used.saturating_add(need.blocks) > limit
+                });
+                assert!(short, "{what} ; usages {usage:?}");
+            }
+            Error::PendingLimit => {
+                assert!(mem + need.bytes > self.max_pending, "{what} ; {mem} octets");
+            }
+            _ => {}
+        }
+    }
+
+    /// Applique une opération au cœur et au modèle et compare les deux
+    /// verdicts. Un refus faute de place, de quota ou de mémoire, que le
+    /// modèle ne prononce pas, est jugé ([`Self::judge`]) puis annulé dans
+    /// le modèle ; une opération acceptée ne dépasse aucune borne.
+    fn run<T: PartialEq + core::fmt::Debug>(
         &mut self,
-        before: Model,
-        real: Result<T, Error>,
-        model: Result<T, Error>,
+        need: &Need,
+        real: impl FnOnce(&mut FsWriter<D>) -> Result<T, Error>,
+        model: impl FnOnce(&mut Model) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.tick();
+        // Validé ou abandonné sans passer par le banc : aucun objet
+        // n'attend plus (un domaine créé peut attendre, il ne tient rien).
+        if self.w.pending_memory() == 0 {
+            self.settled();
+        }
+        let before = self.m.clone();
+        let mem = self.w.pending_memory();
+        let usage: Vec<(u64, u64)> = self
+            .w
+            .domains()
+            .iter()
+            .map(|d| (d.usage, d.limit))
+            .collect();
+        let real = real(&mut self.w);
+        let model = model(&mut self.m);
         match (&real, &model) {
-            (Err(e), _) if space(*e) => {
+            (Err(e), verdict) if space(*e) => {
+                if verdict.is_ok() {
+                    self.judge(*e, need, mem, &usage);
+                }
+                // Sans effet : ni au modèle, ni au cœur.
                 self.m = before;
                 self.refused += 1;
+                self.limited += u64::from(*e == Error::PendingLimit);
+                assert_eq!(self.w.pending_memory(), mem);
             }
             _ => assert_eq!(real, model),
         }
+        if real.is_ok() {
+            self.pending_blocks += need.blocks;
+            self.pending_ops += 1;
+        }
         real
+    }
+
+    /// Plus rien n'attend : les comptes du banc repartent de zéro.
+    fn settled(&mut self) {
+        self.pending_blocks = 0;
+        self.pending_ops = 0;
+        self.fresh.clear();
+    }
+
+    /// Bornes de la mémoire en attente : jamais au-delà du plafond, jamais
+    /// en deçà de ce que les fichiers vivants ont reçu depuis la dernière
+    /// validation.
+    fn held(&mut self) {
+        let m = &self.m;
+        self.fresh
+            .retain(|id, _| matches!(m.nodes.get(id), Some(Node::File(_))));
+        for (id, blocks) in &mut self.fresh {
+            let len = match m.nodes.get(id) {
+                Some(Node::File(data)) => data.len() as u64,
+                _ => 0,
+            };
+            blocks.retain(|b| *b < len.div_ceil(BLOCK));
+        }
+        let least: u64 = self.fresh.values().map(|b| b.len() as u64 * BLOCK).sum();
+        let mem = self.w.pending_memory();
+        assert!(mem <= self.max_pending, "{mem} octets en attente");
+        assert!(mem >= least, "{mem} octets comptés, {least} tenus au moins");
     }
 
     fn tick(&mut self) {
@@ -280,40 +490,61 @@ impl<D: BlockDeviceMut> World<D> {
     }
 
     pub fn create(&mut self, parent: u64, name: &[u8], dir: bool) -> Result<u64, Error> {
-        self.tick();
-        let before = self.m.clone();
         let kind = if dir {
             ObjectKind::Directory
         } else {
             ObjectKind::File
         };
-        let real = self.w.create(parent, name, kind, &mut budget());
-        let model = self.m.create(parent, name, dir);
-        self.settle(before, real, model)
+        let need = self.dir_need(parent);
+        let r = self.run(
+            &need,
+            |w| w.create(parent, name, kind, &mut budget()),
+            |m| m.create(parent, name, dir),
+        );
+        self.held();
+        r
     }
 
     pub fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
-        self.tick();
-        let before = self.m.clone();
-        let real = self.w.write_at(id, offset, data, &mut budget());
-        let model = self.m.write_at(id, offset, data);
-        self.settle(before, real, model)
+        let need = self.file_need(id, offset, data.len() as u64);
+        let r = self.run(
+            &need,
+            |w| w.write_at(id, offset, data, &mut budget()),
+            |m| m.write_at(id, offset, data),
+        );
+        if r.is_ok() && !data.is_empty() {
+            let end = (offset + data.len() as u64).div_ceil(BLOCK);
+            self.fresh
+                .entry(id)
+                .or_default()
+                .extend(offset / BLOCK..end);
+        }
+        self.held();
+        r
     }
 
     pub fn truncate(&mut self, id: u64, size: u64) -> Result<(), Error> {
-        self.tick();
-        let before = self.m.clone();
-        let real = self.w.truncate(id, size, &mut budget());
-        let model = self.m.truncate(id, size);
-        self.settle(before, real, model)
+        let need = self.file_need(id, size, 0);
+        let r = self.run(
+            &need,
+            |w| w.truncate(id, size, &mut budget()),
+            |m| m.truncate(id, size),
+        );
+        // Vider un fichier ne demande rien : jamais refusé faute de place.
+        assert!(size != 0 || !matches!(r, Err(Error::NoSpace)), "{r:?}");
+        self.held();
+        r
     }
 
     pub fn remove(&mut self, dir: u64, name: &[u8]) -> Result<(), Error> {
-        self.tick();
-        let before = self.m.clone();
-        let real = self.w.remove(dir, name, &mut budget());
-        let model = self.m.remove(dir, name);
-        self.settle(before, real, model)
+        let need = self.dir_need(dir);
+        let r = self.run(
+            &need,
+            |w| w.remove(dir, name, &mut budget()),
+            |m| m.remove(dir, name),
+        );
+        self.held();
+        r
     }
 
     pub fn rename(
@@ -322,19 +553,33 @@ impl<D: BlockDeviceMut> World<D> {
         to: (u64, &[u8]),
         replace: bool,
     ) -> Result<(), Error> {
-        self.tick();
-        let before = self.m.clone();
-        let real = self.w.rename(from, to, replace, &mut budget());
-        let model = self.m.rename(from, to, replace);
-        self.settle(before, real, model)
+        let need = self.rename_need(from, to.0);
+        let r = self.run(
+            &need,
+            |w| w.rename(from, to, replace, &mut budget()),
+            |m| m.rename(from, to, replace),
+        );
+        self.held();
+        r
     }
 
     pub fn apply(&mut self, ops: &[Op<'_>]) -> Result<(), Error> {
-        self.tick();
-        let before = self.m.clone();
-        let real = self.w.apply(ops, &mut budget());
-        let model = self.m.apply(ops);
-        self.settle(before, real, model)
+        let need = ops.iter().fold(Need::default(), |need, op| {
+            let one = match *op {
+                Op::Rename {
+                    from_dir,
+                    from_name,
+                    to_dir,
+                    ..
+                } => self.rename_need((from_dir, from_name), to_dir),
+                Op::Remove { dir, .. } | Op::CreateDir { dir, .. } => self.dir_need(dir),
+                Op::Truncate { id, size } => self.file_need(id, size, 0),
+            };
+            Self::add(need, one)
+        });
+        let r = self.run(&need, |w| w.apply(ops, &mut budget()), |m| m.apply(ops));
+        self.held();
+        r
     }
 
     /// La génération validée laisse-t-elle libre le plancher des
@@ -430,18 +675,46 @@ impl<D: BlockDeviceMut> World<D> {
 }
 
 impl<D: BlockDeviceMut + Snapshot> World<D> {
-    /// Valide ; le volume écrit est sain et égale le modèle.
+    /// Valide ; le volume écrit est sain et égale le modèle. Une
+    /// validation refusée faute de place est jugée comme un refus
+    /// d'opération, puis abandonnée.
     pub fn sync(&mut self) {
         self.tick();
-        match self.w.sync() {
-            // Volume plein : la validation n'a rien écrit ; on abandonne.
+        let synced = self.w.sync();
+        match synced {
+            Err(Error::NoSpace) => {
+                // Les chemins de la table des objets, par objet touché.
+                let need = self.pending_blocks + 8 * self.pending_ops + self.floor_bound();
+                assert!(
+                    self.free() < need,
+                    "validation refusée à tort : {} blocs libres, {need} au plus demandés",
+                    self.free()
+                );
+            }
+            Err(Error::QuotaExceeded) => {
+                // La fragmentation a coûté un nœud d'arbre à un domaine.
+                let short = self
+                    .w
+                    .domains()
+                    .iter()
+                    .skip(1)
+                    .any(|d| d.limit.saturating_sub(d.usage) < self.pending_blocks);
+                assert!(short, "quota refusé à tort à la validation");
+            }
+            _ => {}
+        }
+        match synced {
             Err(Error::NoSpace | Error::QuotaExceeded) => {
                 self.w.discard().unwrap();
                 self.m = self.committed.clone();
                 self.refused += 1;
             }
-            r => drop(r.unwrap()),
+            r => {
+                let _report = r.unwrap();
+                self.syncs += 1;
+            }
         }
+        self.settled();
         self.committed = self.m.clone();
         assert_eq!(
             sound(&self.w.committed().device().snapshot()),
@@ -452,5 +725,40 @@ impl<D: BlockDeviceMut + Snapshot> World<D> {
         let above = self.above_floor();
         assert!(above || !self.floored, "plancher entamé par une validation");
         self.floored = above;
+        if above {
+            self.probe();
+        }
+    }
+
+    /// La promesse du plancher, mise à l'épreuve sur une copie du volume
+    /// validé : la suppression d'un fichier, puis la troncature à zéro d'un
+    /// autre, chacune validée seule, passent — quel que soit le
+    /// remplissage. Le volume du banc n'est pas touché.
+    fn probe(&self) {
+        let files: Vec<u64> = self
+            .m
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::File(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let pick = |k: u64| files[((self.syncs + k) % files.len() as u64) as usize];
+        let (gone, cut) = (pick(0), pick(1));
+        let dir = self.m.parents[&gone];
+        let Some(Node::Dir(entries)) = self.m.nodes.get(&dir) else {
+            panic!("dossier {dir} absent du modèle");
+        };
+        let name = entries.iter().find(|(_, id)| **id == gone).unwrap().0;
+        let copy = self.w.committed().device().snapshot();
+        let mut w = FsWriter::mount(copy, WriteOptions::default()).unwrap();
+        w.remove(dir, name, &mut budget()).unwrap();
+        w.sync().unwrap();
+        if cut != gone {
+            w.truncate(cut, 0, &mut budget()).unwrap();
+            w.sync().unwrap();
+        }
     }
 }

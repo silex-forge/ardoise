@@ -143,7 +143,7 @@ fn script(w: &mut World<SimDisk>, steps: &mut Vec<Step>) -> Result<(), Error> {
     w.remove(e, b"h")?;
     sync(w, steps)?;
     let dom = w.w.create_domain(50, 1, 2, DomainKind::Data)?;
-    w.w.set_domain(e, dom, &mut budget())?;
+    w.set_domain(e, dom)?;
     sync(w, steps)?;
     w.remove(OBJ_ROOT, b"e")?;
     sync(w, steps)

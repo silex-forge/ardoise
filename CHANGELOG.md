@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 — 2026-12-13 · « Le modèle juge les refus »
+
+- **I4 (relecture n° 2) — un refus n'est plus cru sur parole.** Le banc d'essai (`ardoise_sim::world::World`) suivait le cœur chaque fois qu'il répondait `NoSpace`, `QuotaExceeded`, `PendingLimit` ou `CrossDomain` : un moteur qui refusait à tort passait tous les essais aléatoires, et C1 comme I2 étaient passés au travers. Désormais :
+  - le modèle connaît les **domaines** (héritage à la création, `set_domain`, fichier déplacé) et prononce lui-même `CrossDomain` : égalité stricte avec le cœur ;
+  - chaque refus de **place**, de **quota** ou de **mémoire** là où le modèle acceptait est **jugé** par une borne haute indépendante du cœur de ce que l'opération pouvait coûter (`Need`) : il n'est légitime que si la ressource pouvait manquer — blocs libres contre le besoin en attente, le plancher et la réserve bornés large ; usage du domaine contre sa limite ; mémoire en attente contre le plafond. Une validation refusée est jugée de même. Vider un fichier n'est jamais refusé faute de place ;
+  - un refus est **sans effet** (mémoire en attente inchangée), et après toute opération la mémoire comptée reste entre ce que les fichiers vivants ont reçu depuis la dernière validation et le plafond ;
+  - après chaque validation qui laisse le plancher libre, une **sonde** sur une copie du volume supprime un fichier puis en vide un autre, chacun validé seul : la promesse de 5.11, vérifiée à tout remplissage rencontré.
+- Essai `refusals_are_judged_by_the_model` : 12 mondes de 96 à 2 048 blocs sous 192 Kio de mémoire en attente et un quota serré, 678 refus jugés dont 11 de mémoire. Tous les essais aléatoires existants, la campagne de coupures et les cibles de fuzzing passent par le même banc.
+- Sept mutations du cœur que l'ancien banc laissait passer sont détectées : plancher multiplié par 40, limite de quota divisée par 4, plafond de mémoire divisé par 8, mémoire jamais refusée, mémoire sous-comptée, dossier déplacé entre domaines, libération qui garde la réserve.
+- `World::with_options`, `World::set_domain` ; `Model::domains`.
+- Dette datée du 2026-12-13, après le premier bureau : M3 (déchirures simulées en préfixes), M4 (portée de l'énumération « complète » à redire), S1 (allocation sur grand volume fragmenté, à mesurer), S3 (échec du dernier vidage : « rien de promis ») ; Miri, fuzzing long et campagne de mutations sur 0.4.2 et 0.5.0.
+- Tests : 219. Porte rapide (fmt, clippy, tests de l'hôte).
+
 ## 0.4.2 — 2026-12-13 · « Le plancher des libérations »
 
 Relecture indépendante n° 2 du moteur d'écriture : le critique, les trois importants de l'écriture et de l'outil, deux mineurs et le mutant survivant. Le modèle de référence qui juge les refus (I4) suit ; M3, M4, S1 et S3 sont une dette datée, notée au plan.
