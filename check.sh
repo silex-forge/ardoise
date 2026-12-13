@@ -83,6 +83,22 @@ if [[ "$MODE" != "--miri-only" ]]; then
         cargo build --quiet -p "$lib" --target x86_64-unknown-none
     done
 
+    # Les services (`services/`, espace de travail à part) dépendent du
+    # clone épinglé de Basalte, posé par `scripts/basalte.sh`. Sans lui, le
+    # pas est sauté (REQUIRE_SERVICES=1 : échec). Les scénarios QEMU ne sont
+    # pas dans la porte : `scripts/services.sh`, `scripts/essai-fichiers.py`.
+    step "services (fmt, clippy pour x86_64-unknown-none)"
+    if [[ -f target/basalte/Cargo.toml ]]; then
+        cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoised -p ardoise-witness -- --check
+        CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
+            --locked --release --target x86_64-unknown-none --all-features -- -D warnings
+    elif [[ "${REQUIRE_SERVICES:-0}" == 1 ]]; then
+        echo "clone de Basalte absent (scripts/basalte.sh)" >&2
+        exit 1
+    else
+        echo "sauté : clone de Basalte absent (scripts/basalte.sh)"
+    fi
+
     # Aucun code C (décision du 2026-12-11) : ni crate `*-sys`, ni liaison
     # FFI, ni outil de construction de C (`cc`, `cmake`, `bindgen`,
     # `pkg-config`), dépendances de développement et de construction

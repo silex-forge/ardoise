@@ -1,0 +1,22 @@
+[package]
+name = "ardoise-rt"
+description = "Ce que les services d'Ardoise partagent au-dessus de basalte-sys : tampon de messages du fil, lien du protocole de fichiers, lignes du journal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+basalte-abi = { path = "../../target/basalte/lib/abi" }
+basalte-manifest = { path = "../../target/basalte/lib/manifest" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+
+[lints]
+workspace = true

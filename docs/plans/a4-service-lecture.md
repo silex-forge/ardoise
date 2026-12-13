@@ -5,7 +5,7 @@ et sert des poignées de dossier aux étiquettes sans état ; toute donnée
 est vérifiée à la lecture ; sans disque valide, Silex continue sans
 fichiers. Correspond au jalon 3.3 de Silex.
 
-**Version :** → **0.6.0**.
+**Version :** à venir. En avance sur ce plan, 0.7.0 (2026-12-13) a livré `ardoised` sur un volume en mémoire, lecture et écriture, avec droits par table et non par poignées de dossier (`services/`, scénarios `fichiers` et `mort`) ; ce plan reste dû pour le volume sur disque et les poignées de dossier.
 
 **Dépendances :**
 

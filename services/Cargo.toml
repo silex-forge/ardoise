@@ -1,0 +1,39 @@
+# Services d'Ardoise : les binaires qui tournent sur Basalte.
+#
+# Espace de travail à part : il dépend de Basalte (`basalte-sys`,
+# `basalte-abi`, `basalte-manifest`), pris dans le clone épinglé par
+# `basalte.rev` que `scripts/basalte.sh` pose dans `target/basalte`. Les
+# bibliothèques (`crates/`) n'en dépendent pas et gardent leur règle :
+# aucune dépendance tierce.
+[workspace]
+resolver = "3"
+members = ["rt", "ardoised", "witness"]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/silex-forge/ardoise"
+rust-version = "1.96"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+overflow-checks = true

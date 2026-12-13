@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ardoise"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -12,18 +12,18 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ardoise-format",
 ]
 
 [[package]]
 name = "ardoise-format"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "ardoise-fuzz"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -32,11 +32,11 @@ dependencies = [
 
 [[package]]
 name = "ardoise-proto"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "ardoise-serve"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-sim"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",

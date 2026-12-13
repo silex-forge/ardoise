@@ -1,0 +1,22 @@
+[package]
+name = "ardoise-witness"
+description = "Programme d'essai : client du service de fichiers, il crée, relit, renomme et supprime, et écrit au journal ce qu'il voit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ardoise-witness"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-rt = { path = "../rt" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+
+[lints]
+workspace = true

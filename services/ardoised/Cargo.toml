@@ -1,0 +1,31 @@
+[package]
+name = "ardoised"
+description = "Service de fichiers d'Ardoise, processus isolé sur Basalte : un volume en mémoire, formaté au démarrage, servi par le protocole SFS1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ardoised"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Pour le scénario de relance : le service meurt une fois, à la première
+# demande de métadonnées du chemin `essai-mort`.
+essai-mort = []
+
+[dependencies]
+ardoise-core = { path = "../../crates/ardoise-core" }
+ardoise-format = { path = "../../crates/ardoise-format" }
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-rt = { path = "../rt" }
+ardoise-serve = { path = "../../crates/ardoise-serve" }
+basalte-manifest = { path = "../../target/basalte/lib/manifest" }
+basalte-sys = { path = "../../target/basalte/user/sys", features = ["alloc"] }
+
+[lints]
+workspace = true

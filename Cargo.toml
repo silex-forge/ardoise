@@ -4,6 +4,10 @@
 # les tests.
 [workspace]
 resolver = "3"
+# `services/` est un espace de travail à part (il dépend de Basalte), et le
+# clone épinglé de Basalte vit sous `target/` : ni l'un ni l'autre n'hérite
+# de cet espace-ci.
+exclude = ["services", "target"]
 members = [
     "crates/ardoise",
     "crates/ardoise-core",
@@ -15,9 +19,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/silex-forge/ardoise"
 rust-version = "1.96"
 publish = false
 

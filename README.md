@@ -69,7 +69,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.6.0 — le protocole de fichiers est posé et servi sur l'hôte : un client isolé ouvre, liste, lit, écrit, crée, renomme, supprime et synchronise dans le seul sous-arbre que le service lui donne (`ardoise-proto`, `ardoise-serve`). Le service ne tourne pas encore dans Silex. Jalon A.2 clos, relecture n° 2 fermée sauf quatre mineurs notés en dette (M3, M4, S1, S3) ; Miri, fuzzing et mutations du cœur restent à repasser depuis 0.4.2. Ce qui n'est pas prouvé est dit ci-dessous.**
+**0.7.0 — Ardoise tourne dans Silex : `ardoised`, processus isolé sur Basalte, formate un volume en mémoire et sert par messages un client isolé qui liste, lit, crée, écrit, renomme, supprime et valide dans le seul sous-arbre qu'il reçoit ; tué, le service est relancé par `init` (deux scénarios QEMU). Le volume est en mémoire : rien ne survit à l'arrêt ni à la mort du service, faute de pilote de disque. Rien n'est prouvé sur matériel réel. Jalon A.2 clos, relecture n° 2 fermée sauf quatre mineurs notés en dette (M3, M4, S1, S3) ; Miri, fuzzing et mutations du cœur restent à repasser depuis 0.4.2. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
@@ -80,7 +80,8 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 | **domaines et quotas** appliqués à l'écriture, métadonnées comprises ; réserve fermée aux autres domaines ; **plancher des libérations** : sur un volume rempli jusqu'au refus, par quelque domaine que ce soit, la suppression d'un fichier ou sa troncature à zéro, validée seule, passe toujours | redondance des données : `scrub` signale une étendue abîmée, il ne la répare pas |
 | **coupures de courant** : pour chaque opération suivie d'une validation, tous les états qu'un disque peut laisser (pertes, réordonnancements, déchirures à 512 octets) sont énumérés ; chacun se monte, passe `check`, et vaut l'état d'avant ou celui d'après | modification en place d'un grand fichier sans recharger sa liste d'étendues ; allocateur qui évite la fragmentation |
 | fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, qui juge aussi les refus de place, de quota et de mémoire, et sur images mutées), mutations du format, de la lecture et de la validation (`commit.rs`, `scrub.rs`, `tree.rs`), Miri | CRC32C matériel |
-| **protocole de fichiers `SFS1`** ([description mot par mot](docs/design/protocole-fichiers.md)) : messages encodés et décodés strictement, client sans allocation qui tient le service pour hostile (`ardoise-proto`) ; serveur générique sur un trait `Volume`, clients confinés à leur sous-arbre, poignées bornées, refus typés et sans effet (`ardoise-serve`) ; essayés sur l'hôte par un transport en mémoire, mutations : 257 détectées, 1 équivalente | le service en processus sur Basalte (`ardoised`), la mémoire partagée pour les grandes lectures, les poignées de dossier transmissibles |
+| **protocole de fichiers `SFS1`** ([description mot par mot](docs/design/protocole-fichiers.md)) : messages encodés et décodés strictement, client sans allocation qui tient le service pour hostile (`ardoise-proto`) ; serveur générique sur un trait `Volume`, clients confinés à leur sous-arbre, poignées bornées, refus typés et sans effet (`ardoise-serve`) ; essayés sur l'hôte par un transport en mémoire, mutations : 257 détectées, 1 équivalente | la mémoire partagée pour les grandes lectures, les poignées de dossier transmissibles |
+| **`ardoised` sur Basalte** (`services/`) : processus qui ne reçoit que son point de réception, volume de 8 Mio en mémoire formaté au démarrage avec des fichiers d'accueil, dossier `home` donné aux appelants que le manifeste autorise, `system` à personne ; scénarios QEMU `fichiers` et `mort`, vus rouges sous quatre défauts du service | un volume sur disque (le pilote de blocs n'existe pas encore) : rien ne survit à l'arrêt ; un droit par client (tous reçoivent `home`) ; deux clients à la fois sous QEMU ; matériel réel |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
 
 ## Essayer en trois commandes
@@ -120,6 +121,31 @@ sortie : 0 sain, 1 arbre corrompu, 2 image illisible, commande fautive ou sortie
 3 arbre sain mais copies de superbloc dégradées (refusée, illisible, ou
 miroir qui ne dit pas la même chose que son primaire).
 
+## Dans Silex : le service de fichiers
+
+`services/` est un espace de travail à part : il dépend de Basalte, pris
+à la révision de `basalte.rev` dans un clone que `scripts/basalte.sh` pose
+sous `target/basalte` (le dépôt source n'est jamais modifié).
+
+```sh
+scripts/services.sh fichiers                      # services, image de démarrage, partition
+scripts/essai-fichiers.py target/essai/fichiers/esp target/essai/fichiers/travail
+scripts/services.sh fichiers ardoised/essai-mort  # le service meurt sur commande
+scripts/essai-fichiers.py target/essai/fichiers/esp target/essai/fichiers/travail mort
+```
+
+| Programme | Rôle |
+|---|---|
+| `ardoised` | le service : fabrique le volume, reçoit, fait servir par `ardoise-serve`, répond ; deux `unsafe` (point d'entrée, tampon de messages) |
+| `ardoise-witness` | programme d'essai à la place de l'explorateur ; jamais livré |
+| `ardoise-rt` | tampon de messages du fil et `FsLink`, le transport du client sur Basalte : le modèle à recopier par un autre dépôt |
+
+Brancher le service dans un assemblage : `[fs] source = boot:ardoised`,
+`caps = [receive]`, `quota = 24M`, `restart = 5/30s` ; chez le client,
+`after = [fs]` et `caps = [endpoint:fs, …]`, puis
+`ardoise_proto::Client::new(FsLink { endpoint, buffer })`
+([protocole](docs/design/protocole-fichiers.md)).
+
 ## Chiffres mesurés
 
 `ardoise-mesure`, profil release, volume de 64 Mio en mémoire, sur une
@@ -148,8 +174,8 @@ Silex (l'assemblage), Basalte (le noyau), Galet (le chargeur), Jaspe (la
 boîte à outils graphique), Pyrite (le compilateur et la bibliothèque
 standard), Géode (les applications) et **Ardoise** (les fichiers).
 
-Ardoise tient le format, le cœur, l'outil hôte et, à terme, le service
-`fs` et son protocole. Elle ne décide pas **qui** reçoit quel dossier
+Ardoise tient le format, le cœur, l'outil hôte, le protocole de fichiers
+et le service `ardoised`. Elle ne décide pas **qui** reçoit quel dossier
 (c'est `permd`, dans Silex) : elle fournit le mécanisme (poignées de
 dossier, domaines de quota).
 
@@ -182,7 +208,8 @@ python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendan
 | A.2 | 0.3.2 à 0.4.0 | hôte | écriture COW, lots atomiques, quotas, preuve des coupures, `scrub` (fait) |
 | A.3 | 0.6.0 pour le protocole | hôte | protocole de fichiers (fait, en avance, à la demande du premier bureau) ; cache partagé, lectures parallèles (à faire) |
 | — | 0.5.0 | hôte | relecture n° 2 : le banc juge les refus (fait) |
-| A.4 | à venir | Silex | service `fs` en lecture |
+| — | 0.7.0 | Silex (QEMU) | `ardoised` sur un volume en mémoire, lecture et écriture, relance (fait, en avance) |
+| A.4 | à venir | Silex | service `fs` en lecture sur un disque (attend le protocole de blocs de Quartz) |
 | A.5 | à venir | Silex | service `fs` en écriture |
 | A.6 | à venir | hôte puis Silex | instantanés |
 
