@@ -19,6 +19,7 @@ mod check;
 mod commit;
 mod device;
 mod error;
+mod floor;
 mod fs;
 mod scrub;
 mod tree;

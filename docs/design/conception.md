@@ -71,7 +71,7 @@ mémoire.
 | Rémanence | un bloc n'est publié qu'entièrement écrit ; un trou se lit en zéros sans bloc |
 | Objet réemployé | identifiant 48 bits **jamais réemployé** (compteur dans le superbloc) |
 | Volume d'un format plus récent | version et bits incompatibles vérifiés sur chaque copie du superbloc : refus du volume entier, jamais de repli sur une génération plus ancienne |
-| Épuisement du disque | domaines de quota par application, réserve de 2 % pour le système et les validations |
+| Épuisement du disque | domaines de quota par application, réserve de 2 % pour le système et les validations, plancher des libérations fermé à tous (5.11) |
 
 ## 3. Idées reprises de l'existant
 
@@ -95,7 +95,7 @@ sourcé » marque ce qui n'a pas été relu pour ce document.
 | Données en ligne dans le nœud | ext4 (`inline_data`), btrfs | **adoptée** | légèreté, performance : un petit fichier coûte un bloc | — | — |
 | Répertoires indexés | ext4 (htree), XFS, F2FS, btrfs | **adoptée** : arbre B+ COW | performance : une insertion coûte O(log n) blocs au lieu de réécrire la suite triée | un arbre B+ à écrire et prouver (le même code de descente sert aux étendues) | ordre de clés trompeur dans une image fabriquée : vérifié à chaque nœud |
 | Arbres B+ COW génériques | btrfs, bcachefs | **adaptée** | qualité : un arbre B+ pour les dossiers et les longues listes d'étendues ; la table des objets reste un **radix** (identifiants croissants jamais réemployés : dense, sans rééquilibrage) | — | **ENOSPC des arbres** : une suppression COW a besoin de blocs neufs → réserve |
-| Réserve d'espace | btrfs (réserve globale), ext4 (blocs réservés) | **adoptée** (Q-A2) | stabilité : une suppression passe **toujours** | 2 % du volume (bornes en 5.11) | sans réserve, un volume plein ne peut plus rien supprimer |
+| Réserve d'espace | btrfs (réserve globale), ext4 (blocs réservés) | **adoptée** (Q-A2) | stabilité : une suppression validée seule passe **toujours**, même quand le domaine système a rempli le volume (plancher des libérations, 5.11) | 2 % du volume (bornes en 5.11) | sans réserve, un volume plein ne peut plus rien supprimer |
 | Instantanés | ZFS, btrfs, APFS, bcachefs | **adaptée : prête dans le format, livrée après l'étape 3** (Q-A4) | la naissance dans chaque pointeur les rend peu coûteux ; YAGNI tant qu'aucun client ne les demande | rien en v2 (objet 3 réservé) | compter l'espace partagé : un bloc est compté au domaine qui l'a fait naître |
 | Clones inscriptibles, `reflink` | ZFS, btrfs, XFS, APFS | **écartée en v2** | légèreté : exige des comptes de références par bloc ; Géode déduplique par empreinte | — | comptes de références désynchronisés après coupure |
 | Sous-volumes | btrfs, ZFS | **écartée** | les domaines de quota donnent la frontière de compte | — | — |
@@ -455,9 +455,65 @@ multiple de 128, au moins 128 et au plus 4 Mio (32 768 domaines). Tout
 objet ordinaire désigne un domaine existant.
 
 Réserve (Q-A2) : `r = min(max(2 % de N, 4 096), 262 144, N / 8)` blocs
-(16 Mio ≤ r ≤ 1 Gio sur un volume d'au moins 128 Mio). Seuls le domaine
-système et la validation des lots peuvent y puiser ; une suppression ne
-peut donc jamais échouer faute de place.
+(16 Mio ≤ r ≤ 1 Gio sur un volume d'au moins 128 Mio). Hors du domaine
+système, ce qui ne libère ni ne raccourcit rien la laisse libre.
+
+**Plancher des libérations.** La réserve ne suffit pas à tenir « une
+suppression passe toujours » : le domaine système, celui de la racine et
+donc de tout ce que l'outil écrit, peut y puiser jusqu'au dernier bloc, et
+une libération s'écrit par copie sur écriture comme le reste — il lui faut
+des blocs libres avant d'en rendre (relecture n° 2, C1 : un volume rempli
+refusait à jamais toute suppression). Le plancher est la part de l'espace
+libre fermée à **tout** ce qui ne libère rien, domaine système compris. Il
+borne par excès ce qu'alloue la validation d'**une** suppression :
+
+| Terme | Blocs |
+|---|---|
+| le dossier : son nœud, une feuille, ses nœuds internes | 2 + max(1, r / 8) |
+| la table des objets : chemins de l'objet, de son dossier et de la table des domaines, racine commune | 3 × (hauteur − 1) + 1 |
+| la carte d'espace, réécrite en entier | feuilles + nœuds de radix |
+| les blocs de la carte qui n'existent pas encore (une validation peut les faire naître sans que rien ne les ait comptés) | carte − (niveau de la racine + 2) |
+| la table des domaines : son nœud, et hors du nœud deux blocs de données et son arbre d'étendues | 1, ou min(blocs, 2) + arbre + 1 |
+
+Soit 7 blocs sur un volume de 64 blocs, 582 (2,3 Mio) sur 4 Gio, environ
+49 400 (193 Mio, 0,02 %) sur 1 Tio. S'y ajoute, tant qu'elle attend, la
+croissance des métadonnées de la validation en cours : les nœuds de la
+table des objets sur le chemin des identifiants neufs (niveau gagné, nœud
+vidé qui renaît) et les blocs de plus de la table des domaines.
+
+Trois classes d'opérations (6.1) :
+
+- une **libération** — retirer une entrée d'un dossier, supprimer un objet,
+  tronquer un fichier à zéro — n'est jamais refusée faute de place à
+  l'opération et ne garde rien, pourvu que l'objet qu'elle modifie ne
+  grossisse pas (retirer la première entrée d'une feuille peut allonger
+  une clé et coûter un nœud interne au dossier) et que son dossier tienne
+  dans ce que le plancher prévoit ; sinon elle garde le plancher ;
+- un **raccourcissement** (troncature à une taille non nulle) garde le
+  plancher : il ouvre la réserve, pas le plancher, parce qu'il réécrit
+  l'arbre d'étendues du fichier, sans borne ;
+- **tout le reste** garde le plancher dans le domaine système, et le plus
+  grand du plancher et de la réserve dans les autres.
+
+Pour que le terme du dossier soit une borne, un dossier ne grandit pas
+au-delà de max(1, r / 8) nœuds internes (`NoSpace`) : 512 sur un volume de
+4 Gio, plus que ses 65 536 entrées n'en demandent sauf noms tous très
+longs ; 1 sur un volume de 64 blocs. Pour que celui de la table des
+domaines en soit une, elle s'écrit en étendues d'**un bloc** : changer un
+usage réécrit un bloc, pas un granule de seize, et aucune fragmentation ne
+change sa forme entre l'opération et la validation.
+
+Ce qui est garanti : dès qu'une génération validée a laissé le plancher
+libre, toutes les suivantes le laissent, et sur un tel volume la
+suppression d'un fichier ou d'un dossier vide, ou la troncature d'un
+fichier à zéro, **validée seule**, ne répond jamais `NoSpace`. Ce qui ne
+l'est pas : plusieurs libérations dans une même validation (leurs coûts
+s'ajoutent ; chacune seule passe) ; une suppression qui fait grossir
+l'index de son dossier (elle garde le plancher comme une écriture) ; un
+volume **construit** plus plein que son plancher (`mkfs --blocks` au plus
+juste : le rapport de construction donne le plancher, l'outil le dit, et
+un tel volume est fait pour être lu) ; un volume écrit par une version
+antérieure à 0.4.2 et déjà plein.
 
 ### 5.12 Limites
 
@@ -671,8 +727,20 @@ travers lui rend l'état en attente. Rien ne touche le disque avant `sync`.
   à l'usage de son domaine et refuse **sans effet** si la limite du domaine
   (`QuotaExceeded`), l'espace hors réserve (`NoSpace`) ou la mémoire des
   modifications en attente (`PendingLimit`, 64 Mio par défaut) seraient
-  dépassés. Les métadonnées comptent comme les données. La réserve n'est
-  ouverte qu'au domaine système et aux opérations qui libèrent.
+  dépassés. Les métadonnées comptent comme les données. Ce que chaque
+  opération doit laisser libre dépend de sa classe — libération,
+  raccourcissement, le reste (5.11) : le plancher des libérations est
+  fermé à tout ce qui ne libère rien, la réserve à ce qui ne libère ni ne
+  raccourcit rien hors du domaine système. La mémoire comptée est celle
+  qui est tenue : supprimer un fichier rend celle de ses écritures en
+  attente (512 octets restent comptés par objet touché).
+- **Identifiants** : une création vérifie que l'identifiant qu'elle
+  attribue est libre dans la table des objets ; un superbloc qui annonce
+  un prochain identifiant déjà pris est refusé (`Corrupted`), jamais suivi.
+- **Suppression** : ce que la validation devra relire pour libérer l'objet
+  (son arbre d'étendues) est lu à l'opération, sous le budget de
+  l'appelant ; un arbre abîmé refuse la suppression (`Corrupted`) sans
+  toucher au volume ni à ce qu'attendent les autres.
 - **Lots** (`apply`) : au plus 64 opérations sur au plus 4 dossiers
   (renommage, remplaçant ou non, suppression, création de dossier,
   troncature) ; un journal d'annulation en mémoire défait tout le lot au
@@ -705,10 +773,12 @@ liste d'étendues et réécrit son arbre d'étendues en entier ; un dossier
 modifié relit et réécrit tous ses nœuds internes à chaque validation ; la
 granularité des trous est celle du bloc à l'écriture mais une écriture
 réécrit les étendues entières qu'elle touche (jusqu'à 64 Kio pour un
-octet) ; l'allocateur ne cherche pas la meilleure plage ; une suppression
-est admise sans contrôle d'espace et s'appuie sur la réserve pour ses
-métadonnées — sur un volume plein au point que même la réserve est
-entamée par le système, sa validation peut répondre `NoSpace`.
+octet) ; l'allocateur ne cherche pas la meilleure plage ; la validation
+peut encore répondre `NoSpace` quand elle porte plusieurs libérations ou
+beaucoup d'objets modifiés à la fois sur un volume réduit à son plancher
+(la table des objets se réécrit par chemins) — les modifications restent
+en attente, en retirer ou les valider par parts ; une suppression lit
+l'arbre d'étendues deux fois, à l'opération puis à la validation.
 
 ### 6.2 Vérification de surface (`scrub`)
 
@@ -749,7 +819,7 @@ signalée, pas réparée.
 | Question | Décision | Coût |
 |---|---|---|
 | **Q-A1** sommes des données | **oui**, une somme par étendue de ≤ 16 blocs | 0,05 % d'espace ; lire 64 Kio au plus pour vérifier une lecture de 4 Kio ; sans elles, une corruption silencieuse passerait, et les ajouter changerait le format |
-| **Q-A2** réserve | **oui**, `min(max(2 %, 16 Mio), 1 Gio, N/8)`, réglable par l'outil à la création | 2 % d'espace ; trop petite, un volume plein se bloque |
+| **Q-A2** réserve | **oui**, `min(max(2 %, 16 Mio), 1 Gio, N/8)`, réglable par l'outil à la création | 2 % d'espace ; la réserve seule ne suffit pas (le domaine système y puise) : le plancher des libérations (5.11) garantit qu'un volume plein se vide |
 | **Q-A3** métadonnées en double | **non en v2** ; quatre superblocs ; champ « copies » réservé | une métadonnée corrompue rend un sous-arbre illisible (`Corrupted` localisé) au lieu d'être réparée |
 | **Q-A4** instantanés | **après l'étape 3** ; format prêt (objet 3, naissance dans chaque pointeur et étendue) | nul en format |
 | **Q3** chemin des données de `fs` | hors d'Ardoise : le cœur lit dans un tampon de l'appelant (`&mut [u8]`), le service copie dans la `Memory` du client par l'appel que Basalte fournira (`memory_write`) ou par le repli mesuré | aucun dans le cœur ; exigence envers Basalte (K1) |

@@ -630,7 +630,8 @@ fn a_tree_node_forced_by_fragmentation_is_charged_within_the_quota() {
     // 128 blocs reste hors de portée du domaine).
     let free = 1024 - w.w.committed().superblock().used_blocks;
     let ballast = w.create(OBJ_ROOT, b"lest", false).unwrap();
-    w.write(ballast, 0, &rng.bytes((free as usize - 14) * 4096))
+    // (le plancher des libérations reste libre, 5.11).
+    w.write(ballast, 0, &rng.bytes((free as usize - 40) * 4096))
         .unwrap();
     w.sync();
     for i in (0..300u32).step_by(2) {

@@ -242,8 +242,19 @@ impl<D: BlockDevice> Filesystem<D> {
         if id == 0 || id >= self.sb.next_object {
             return Err(Error::NotFound);
         }
+        self.table_entry(id, budget)
+    }
+
+    /// Entrée de la table des objets pour `id`, quoi qu'annonce le
+    /// superbloc comme prochain identifiant.
+    pub(crate) fn table_entry(&self, id: u64, budget: &mut Budget) -> Result<Pointer, Error> {
         let mut ptr = self.sb.object_table;
         let mut level = ptr.level;
+        // Au-delà de ce que couvre la racine, le chiffre de `id` désignerait
+        // l'entrée d'un autre objet.
+        if id >= radix_capacity(level.saturating_add(1)) {
+            return Err(Error::NotFound);
+        }
         // Premier identifiant couvert par le bloc courant : l'en-tête de
         // chaque bloc doit le porter (5.7).
         let mut base = 0u64;

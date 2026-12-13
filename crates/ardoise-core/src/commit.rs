@@ -788,6 +788,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         self.fs.sb = new;
         self.dirty.clear();
         self.dirty_domains.clear();
+        self.committed_domains = self.domains.len();
         self.gross = 0;
         self.mem = 0;
         Ok(SyncReport {

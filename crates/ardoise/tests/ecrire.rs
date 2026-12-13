@@ -148,3 +148,118 @@ fn scrub_says_healthy_then_names_a_damaged_block() {
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&dir2).unwrap();
 }
+
+/// Image de `blocks` blocs construite depuis un dossier vide, dans un
+/// dossier de travail propre au test.
+fn empty_image(name: &str, blocks: u64) -> (PathBuf, String) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/essais-cli")
+        .join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("vide")).unwrap();
+    let img = dir.join("img").to_str().unwrap().to_string();
+    let source = dir.join("vide");
+    let out = run(&[
+        "mkfs",
+        source.to_str().unwrap(),
+        &img,
+        "--blocks",
+        &blocks.to_string(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    (dir, img)
+}
+
+/// Relecture n° 2, I2 : sur un volume rempli par l'outil jusqu'au refus
+/// (tout y est dans le domaine système), `rm` supprime chaque fichier.
+#[test]
+fn rm_empties_a_volume_filled_to_the_refusal() {
+    let (dir, img) = empty_image("plein", 64);
+    let zero = dir.join("zero");
+    let one = dir.join("un");
+    std::fs::write(&zero, b"").unwrap();
+    std::fs::write(&one, [b'x'; 4096]).unwrap();
+    let mut n = 0;
+    while run(&["put", &img, zero.to_str().unwrap(), &format!("f{n}")])
+        .status
+        .success()
+    {
+        n += 1;
+    }
+    assert!(n > 20, "{n} fichiers");
+    let out = run(&["put", &img, one.to_str().unwrap(), "f0"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(errors(&out).contains("plus de place"), "{out:?}");
+    assert!(text(&run(&["check", &img])).contains("sain"));
+    // Le refus n'a rien laissé derrière lui.
+    assert!(!text(&run(&["ls", &img])).contains("partiel"));
+    for i in 0..n {
+        let out = run(&["rm", &img, &format!("f{i}")]);
+        assert_eq!(out.status.code(), Some(0), "f{i} : {out:?}");
+    }
+    assert!(text(&run(&["check", &img])).contains("sain"));
+    assert_eq!(text(&run(&["ls", &img])).trim(), "");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Relecture n° 2, I3 : `put` par-dessus un fichier existant garde l'ancien
+/// contenu tant que le nouveau n'est pas entier, même au-delà des 32 Mio
+/// où la copie se valide par tranches. Un fichier qui ne tient pas laisse
+/// l'ancien intact et rien d'autre ; un fichier qui tient le remplace.
+#[test]
+#[cfg_attr(miri, ignore = "140 Mio écrits")]
+fn put_keeps_the_old_file_until_the_new_one_is_whole() {
+    let (dir, img) = empty_image("remplacer", 15_360);
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::write(path("ancien"), vec![b'A'; 10 << 20]).unwrap();
+    std::fs::write(path("trop"), vec![b'B'; 70 << 20]).unwrap();
+    std::fs::write(path("neuf"), vec![b'C'; 36 << 20]).unwrap();
+    let out = run(&["put", &img, &path("ancien"), "precieux"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // 70 Mio dans un volume de 60 : refusé après deux tranches validées.
+    let out = run(&["put", &img, &path("trop"), "precieux"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(errors(&out).contains("plus de place"), "{out:?}");
+    let kept = run(&["cat", &img, "precieux"]).stdout;
+    assert!(kept.len() == 10 << 20 && kept.iter().all(|b| *b == b'A'));
+    let listing = text(&run(&["ls", &img]));
+    assert!(!listing.contains("partiel"), "{listing}");
+    assert!(text(&run(&["check", &img])).contains("sain"));
+    // Un `put` interrompu sans pouvoir nettoyer laisse un fichier partiel
+    // que le suivant retire : on le simule par un fichier de ce nom.
+    let out = run(&["put", &img, &path("ancien"), ".ardoise-put.partiel"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = run(&["put", &img, &path("neuf"), "precieux"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let now = run(&["cat", &img, "precieux"]).stdout;
+    assert!(now.len() == 36 << 20 && now.iter().all(|b| *b == b'C'));
+    let listing = text(&run(&["ls", &img]));
+    assert!(!listing.contains("partiel"), "{listing}");
+    assert!(text(&run(&["check", &img])).contains("sain"));
+    // Un dossier ne se remplace pas par un fichier.
+    assert_eq!(run(&["mkdir", &img, "d"]).status.code(), Some(0));
+    let out = run(&["put", &img, &path("ancien"), "d"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Un volume construit au plus juste le dit : il est fait pour être lu.
+#[test]
+fn mkfs_says_when_a_volume_is_built_without_room_to_write() {
+    let (dir, _) = image("juste");
+    let source = dir.join("src").to_str().unwrap().to_string();
+    let roomy = dir.join("large").to_str().unwrap().to_string();
+    let tight = dir.join("juste").to_str().unwrap().to_string();
+    let out = run(&["mkfs", &source, &roomy, "--blocks", "64"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!text(&out).contains("fait pour être lu"), "{out:?}");
+    std::fs::write(dir.join("src/gros"), vec![7u8; 48 * 4096]).unwrap();
+    let out = run(&["mkfs", &source, &tight, "--blocks", "64"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(text(&out).contains("fait pour être lu"), "{out:?}");
+    // Et l'écriture y est refusée, sans rien casser.
+    let out = run(&["mkdir", &tight, "d"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(errors(&out).contains("plus de place"), "{out:?}");
+    assert!(text(&run(&["check", &tight])).contains("sain"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

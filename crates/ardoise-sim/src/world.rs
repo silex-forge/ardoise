@@ -221,6 +221,9 @@ pub struct World<D: BlockDeviceMut> {
     pub refused: u64,
     /// Le modèle à la dernière validation réussie.
     pub committed: Model,
+    /// La génération validée a-t-elle laissé libre le plancher des
+    /// libérations ? Une fois vrai, toujours vrai (conception, 5.11).
+    pub floored: bool,
 }
 
 pub const NAMES: [&str; 6] = ["a", "b", "c", "d", "été", "un nom nettement plus long.txt"];
@@ -231,13 +234,16 @@ impl<D: BlockDeviceMut> World<D> {
     pub fn new(dev: D) -> Self {
         let w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
         let m = Model::new(w.committed().superblock().next_object);
-        Self {
+        let mut world = Self {
             w,
             committed: m.clone(),
             m,
             clock: 1_766_000_000_000_000_000,
             refused: 0,
-        }
+            floored: false,
+        };
+        world.floored = world.above_floor();
+        world
     }
 
     /// Crée à la racine un dossier « quota » dans un domaine neuf limité à
@@ -329,6 +335,13 @@ impl<D: BlockDeviceMut> World<D> {
         let real = self.w.apply(ops, &mut budget());
         let model = self.m.apply(ops);
         self.settle(before, real, model)
+    }
+
+    /// La génération validée laisse-t-elle libre le plancher des
+    /// libérations ? À demander sans modification en attente.
+    pub fn above_floor(&self) -> bool {
+        let sb = self.w.committed().superblock();
+        sb.used_blocks + self.w.floor_blocks() <= sb.total_blocks
     }
 
     /// L'état en attente du cœur égale le modèle ; aucun domaine ne dépasse
@@ -435,5 +448,9 @@ impl<D: BlockDeviceMut + Snapshot> World<D> {
             self.m.paths()
         );
         self.same();
+        // Le plancher des libérations, une fois libre, le reste.
+        let above = self.above_floor();
+        assert!(above || !self.floored, "plancher entamé par une validation");
+        self.floored = above;
     }
 }

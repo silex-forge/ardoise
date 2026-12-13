@@ -267,7 +267,7 @@ fn the_object_table_grows_two_levels_in_one_commit() {
 #[test]
 #[cfg_attr(miri, ignore = "127 Mio écrits : hors de portée de Miri")]
 fn the_space_map_takes_another_round_when_its_own_blocks_open_a_leaf() {
-    let n = BITMAP_BITS + 300;
+    let n = BITMAP_BITS + 1000;
     let mut dev = Sparse {
         blocks: n,
         ..Sparse::default()
@@ -327,4 +327,65 @@ fn the_space_map_takes_another_round_when_its_own_blocks_open_a_leaf() {
         opened += u32::from((3..=5).contains(&second));
     }
     assert!(opened > 0);
+}
+
+/// Un volume de trois feuilles de carte rempli jusqu'au refus par le
+/// domaine système : chaque fichier se tronque puis se supprime, seul,
+/// alors que la troncature d'un fichier à cheval sur deux feuilles réécrit
+/// plus de blocs de carte que l'écriture qui a rempli le volume (5.11).
+#[test]
+#[cfg_attr(miri, ignore = "250 Mio écrits : hors de portée de Miri")]
+fn a_full_volume_of_three_map_leaves_still_releases_every_file() {
+    let n = 2 * BITMAP_BITS + 600;
+    let mut dev = Sparse {
+        blocks: n,
+        ..Sparse::default()
+    };
+    build(&mut dev, &tree(&[("f", b"x")]), &options(n)).unwrap();
+    let opts = WriteOptions {
+        max_pending: 64 << 20,
+        ..WriteOptions::default()
+    };
+    let mut w = FsWriter::mount(dev, opts).unwrap();
+    let chunk = bytes(9, 3 << 20);
+    let mut names = Vec::new();
+    // Des fichiers de 12 Mio, puis de plus en plus petits, jusqu'au refus.
+    for size in [12usize << 20, 1 << 20, 64 << 10, 4096, 0] {
+        loop {
+            let name = format!("g{:03}", names.len());
+            let done = w
+                .create(OBJ_ROOT, name.as_bytes(), ObjectKind::File, &mut budget())
+                .and_then(|f| {
+                    (0..size).step_by(chunk.len()).try_for_each(|at| {
+                        let len = chunk.len().min(size - at);
+                        w.write_at(f, at as u64, &chunk[..len], &mut budget())
+                    })
+                });
+            if done.and_then(|()| w.sync().map(drop)) != Ok(()) {
+                w.discard().unwrap();
+                break;
+            }
+            names.push(name);
+        }
+    }
+    let sb = w.committed().superblock();
+    let free = sb.total_blocks - sb.used_blocks;
+    assert!(
+        names.len() > 25 && free < 560,
+        "{} fichiers, {free}",
+        names.len()
+    );
+    sane(&w);
+    for name in &names {
+        let f = w
+            .lookup(OBJ_ROOT, name.as_bytes(), &mut budget())
+            .unwrap()
+            .0;
+        w.truncate(f, 0, &mut budget()).unwrap();
+        w.sync().unwrap();
+        w.remove(OBJ_ROOT, name.as_bytes(), &mut budget()).unwrap();
+        w.sync().unwrap();
+    }
+    sane(&w);
+    assert!(w.committed().superblock().used_blocks < 40);
 }

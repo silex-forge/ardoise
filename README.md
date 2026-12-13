@@ -27,7 +27,7 @@ systèmes de fichiers, et dit pourquoi
 | Étendues | ext4, XFS | **oui**, de 16 blocs au plus, chacune avec sa somme |
 | Superblocs multiples | ext4, btrfs | **oui** : deux cases alternées et leurs miroirs en fin de volume |
 | Données courtes dans le nœud | ext4 (`inline_data`), btrfs | **oui**, jusqu'à 3 072 octets |
-| Réserve d'espace | btrfs, ext4 | **oui** : 2 %, pour qu'une suppression passe toujours |
+| Réserve d'espace | btrfs, ext4 | **oui** : 2 %, et un plancher des libérations fermé à tous, domaine système compris, pour qu'une suppression passe toujours |
 | Quotas par projet | XFS, btrfs | **oui**, en *domaines* comptés exactement au bloc |
 | Journal | ext3/4, XFS | **non** : la copie sur écriture le rend inutile |
 | Clés de dossier hachées | ext4 (`htree`), btrfs | **non** : la clé est le nom lui-même, aucune collision fabriquée |
@@ -69,7 +69,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.4.1 — jalon A.2 clos : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé. Ce qui n'est pas prouvé est dit ci-dessous.**
+**0.4.2 — jalon A.2 clos, relecture n° 2 en cours de fermeture : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
@@ -77,7 +77,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 | montage sur quatre copies du superbloc, lecture vérifiée sous budget | cache des blocs et des dossiers (A.3) |
 | construction d'image hors ligne en flux (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
 | **écriture** (`FsWriter`) : création, écriture, troncature, suppression, renommage remplaçant, lots atomiques (`apply`), validation d'une génération, lecture seule au premier échec | instantanés (A.6) |
-| **domaines et quotas** appliqués à l'écriture, métadonnées comprises ; réserve gardée au système et aux suppressions | redondance des données : `scrub` signale une étendue abîmée, il ne la répare pas |
+| **domaines et quotas** appliqués à l'écriture, métadonnées comprises ; réserve fermée aux autres domaines ; **plancher des libérations** : sur un volume rempli jusqu'au refus, par quelque domaine que ce soit, la suppression d'un fichier ou sa troncature à zéro, validée seule, passe toujours | redondance des données : `scrub` signale une étendue abîmée, il ne la répare pas |
 | **coupures de courant** : pour chaque opération suivie d'une validation, tous les états qu'un disque peut laisser (pertes, réordonnancements, déchirures à 512 octets) sont énumérés ; chacun se monte, passe `check`, et vaut l'état d'avant ou celui d'après | modification en place d'un grand fichier sans recharger sa liste d'étendues ; allocateur qui évite la fragmentation |
 | fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, et sur images mutées), mutations du format, de la lecture et de la validation (`commit.rs`, `scrub.rs`, `tree.rs`), Miri | CRC32C matériel |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
@@ -108,7 +108,7 @@ génération validée par commande :
 
 ```sh
 ardoise mkdir ardoise.img notes                    # dossier créé : génération 2, 9 blocs écrits
-ardoise put ardoise.img README.md notes/lisez-moi  # copier un fichier de l'hôte (ou le remplacer)
+ardoise put ardoise.img README.md notes/lisez-moi  # copier un fichier de l'hôte ; un fichier remplacé garde son contenu jusqu'à ce que le nouveau soit entier
 ardoise rm ardoise.img notes/lisez-moi             # fichier, ou dossier vide
 ardoise scrub ardoise.img                          # relire chaque bloc ; réparer une copie de superbloc
 ```

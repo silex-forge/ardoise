@@ -15,6 +15,7 @@ use ardoise_format::{
     encode_radix, radix_capacity, radix_height_for, seal_bitmap, validate_name,
 };
 
+use crate::floor::{Shape, floor};
 use crate::tree::{dir_levels, extent_tree, pack};
 
 /// Entrées d'un bloc de radix, pour les tableaux de la construction.
@@ -82,6 +83,10 @@ pub struct BuildReport {
     pub objects: u64,
     /// Blocs alloués (superblocs compris).
     pub used_blocks: u64,
+    /// Plancher des libérations (conception, 5.11) : blocs qui doivent
+    /// rester libres pour qu'une écriture soit admise. Un volume construit
+    /// plus plein est fait pour être lu.
+    pub floor_blocks: u64,
 }
 
 /// Refus de la construction.
@@ -408,6 +413,15 @@ pub fn build_with<D: BlockDeviceMut>(
     table.sort_by_key(|(id, _)| *id);
     let object_table = radix(&mut w, &table, next, BlockKind::ObjectTable)?;
     let (space_map, used_blocks) = space_map(&mut w, total)?;
+    // Plancher des libérations (5.11) : un volume construit plus plein
+    // se lit, mais n'a pas de quoi valider une écriture.
+    let floor_blocks = floor(&Shape {
+        total,
+        reserved,
+        map_level: space_map.level,
+        objects: next,
+        domains: 1,
+    });
     let sb = Superblock {
         mirror: false,
         ro_compat: 0,
@@ -430,6 +444,7 @@ pub fn build_with<D: BlockDeviceMut>(
     Ok(BuildReport {
         objects: table.len() as u64,
         used_blocks,
+        floor_blocks,
     })
 }
 

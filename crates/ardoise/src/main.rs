@@ -500,8 +500,9 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
         let _ = std::fs::remove_file(image);
         format!("{image} : {e:?}")
     })?;
+    let out = &mut io::stdout().lock();
     say(
-        &mut io::stdout().lock(),
+        out,
         format_args!(
             "{image} : {total} blocs ({} Kio), {} objets, {} blocs utilisés",
             total.saturating_mul(BLOCK_SIZE as u64) / 1024,
@@ -509,6 +510,17 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
             report.used_blocks
         ),
     )?;
+    let free = total.saturating_sub(report.used_blocks);
+    if free < report.floor_blocks {
+        say(
+            out,
+            format_args!(
+                "{image} : {free} blocs libres pour un plancher de {} : volume fait pour être lu, \
+                 toute écriture y sera refusée",
+                report.floor_blocks
+            ),
+        )?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -578,6 +590,54 @@ fn rm(args: &[String]) -> Result<ExitCode, String> {
     commit(&mut w, format_args!("supprimé"))
 }
 
+/// Nom sous lequel `put` écrit avant de renommer : le fichier n'apparaît
+/// sous son nom, et ne remplace l'ancien, qu'une fois entier.
+const PUT_PARTIAL: &[u8] = b".ardoise-put.partiel";
+
+/// Retire ce qu'un `put` interrompu a laissé ; dit s'il y avait quelque
+/// chose. Une suppression validée seule passe même sur un volume plein.
+fn drop_partial(w: &mut FsWriter<FileDevice>, dir: u64) -> Result<bool, Error> {
+    let budget = &mut Budget::new(COMMAND_BUDGET);
+    match w.remove(dir, PUT_PARTIAL, budget) {
+        Ok(()) => w.sync().map(|_| true),
+        Err(Error::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Copie `src` dans un fichier neuf `PUT_PARTIAL` de `dir`, validé tous
+/// les 32 Mio, puis le renomme en `name` ; rend la taille écrite.
+fn put_whole(
+    w: &mut FsWriter<FileDevice>,
+    src: &mut File,
+    dir: u64,
+    name: &[u8],
+) -> Result<u64, String> {
+    let budget = || Budget::new(COMMAND_BUDGET);
+    let id = w
+        .create(dir, PUT_PARTIAL, ObjectKind::File, &mut budget())
+        .map_err(describe)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let (mut offset, mut pending) = (0u64, 0u64);
+    loop {
+        let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        w.write_at(id, offset, buf.get(..n).unwrap_or(&[]), &mut budget())
+            .map_err(describe)?;
+        offset = offset.saturating_add(n as u64);
+        pending = pending.saturating_add(n as u64);
+        if pending >= PUT_SYNC_BYTES {
+            w.sync().map_err(describe)?;
+            pending = 0;
+        }
+    }
+    w.rename((dir, PUT_PARTIAL), (dir, name), true, &mut budget())
+        .map_err(describe)?;
+    Ok(offset)
+}
+
 fn put(args: &[String]) -> Result<ExitCode, String> {
     let (Some(image), Some(host), Some(path)) = (args.first(), args.get(1), args.get(2)) else {
         return Err(USAGE.into());
@@ -586,31 +646,27 @@ fn put(args: &[String]) -> Result<ExitCode, String> {
     let mut w = writer(image)?;
     let (dir, name) = parent(&w, path)?;
     let fail = |e| format!("{path} : {}", describe(e));
-    let budget = || Budget::new(COMMAND_BUDGET);
-    // Un fichier existant est vidé puis réécrit dans la même génération.
-    let id = match w.lookup(dir, name, &mut budget()) {
-        Ok((id, _)) => w.truncate(id, 0, &mut budget()).map(|()| id),
-        Err(Error::NotFound) => w.create(dir, name, ObjectKind::File, &mut budget()),
-        Err(e) => Err(e),
+    match w.lookup(dir, name, &mut Budget::new(COMMAND_BUDGET)) {
+        Ok((_, ObjectKind::File)) | Err(Error::NotFound) => {}
+        Ok(_) => return Err(fail(Error::NotAFile)),
+        Err(e) => return Err(fail(e)),
     }
-    .map_err(fail)?;
-    let mut buf = vec![0u8; 1 << 20];
-    let (mut offset, mut pending) = (0u64, 0u64);
-    loop {
-        let n = src.read(&mut buf).map_err(|e| format!("{host} : {e}"))?;
-        if n == 0 {
-            break;
-        }
-        w.write_at(id, offset, buf.get(..n).unwrap_or(&[]), &mut budget())
-            .map_err(fail)?;
-        offset = offset.saturating_add(n as u64);
-        pending = pending.saturating_add(n as u64);
-        if pending >= PUT_SYNC_BYTES {
-            w.sync().map_err(fail)?;
-            pending = 0;
+    drop_partial(&mut w, dir).map_err(fail)?;
+    // Le fichier s'écrit à côté puis prend son nom dans la validation
+    // finale : jusque-là, un fichier déjà présent garde son contenu.
+    match put_whole(&mut w, &mut src, dir, name) {
+        Ok(size) => commit(&mut w, format_args!("{size} octets écrits")),
+        Err(e) => {
+            // Rien du fichier incomplet ne reste, pas même en attente.
+            let cleaned = w.discard().and_then(|()| drop_partial(&mut w, dir));
+            let left = if cleaned.is_ok() {
+                ""
+            } else {
+                " (un fichier incomplet reste sous le nom .ardoise-put.partiel)"
+            };
+            Err(format!("{path} : {e}{left}"))
         }
     }
-    commit(&mut w, format_args!("{offset} octets écrits"))
 }
 
 fn scrub(args: &[String]) -> Result<ExitCode, String> {

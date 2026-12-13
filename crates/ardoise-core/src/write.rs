@@ -23,6 +23,7 @@ use ardoise_format::{
     validate_name,
 };
 
+use crate::floor::{Shape, dir_allowance, floor, growth};
 use crate::fs::{check_bounds, copy_range, corrupt, public_id};
 use crate::tree::{dir_inner_nodes, extent_tree_nodes};
 use crate::{BlockDevice, BlockDeviceMut, Budget, Error, Filesystem, MAX_LIST, MAX_PATH_LEN, Stat};
@@ -178,6 +179,44 @@ pub(crate) struct Obj {
     pub(crate) dead: Vec<(u64, u64)>,
 }
 
+/// Ce qu'une opération doit laisser libre (5.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    /// Rien : libération dont la validation tient dans le plancher.
+    Nothing,
+    /// Le plancher des libérations.
+    Floor,
+    /// La réserve entière, et au moins le plancher.
+    Reserve,
+}
+
+/// Ce que fait une opération à l'objet qu'elle modifie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// Retire une entrée ou vide un fichier.
+    Release,
+    /// Raccourcit un fichier sans le vider.
+    Shrink,
+    /// Tout le reste.
+    Grow,
+}
+
+/// Ce qu'une opération de classe `class` laisse libre. Une libération ne
+/// garde rien si sa validation tient dans le plancher : l'objet ne grossit
+/// pas (`grows` : retirer une entrée peut allonger une clé et coûter un
+/// nœud interne au dossier) et son dossier reste dans ce que le plancher
+/// prévoit (`over`). La table des domaines (`system`) s'écrit à la
+/// validation : sa place est déjà gardée. Hors du domaine système (`user`),
+/// ce qui ne libère ni ne raccourcit laisse toute la réserve.
+const fn keep_for(class: Class, system: bool, user: bool, grows: bool, over: bool) -> Keep {
+    match class {
+        _ if system => Keep::Nothing,
+        Class::Release if !grows && !over => Keep::Nothing,
+        Class::Grow if user => Keep::Reserve,
+        _ => Keep::Floor,
+    }
+}
+
 /// Comptes d'un objet en attente : blocs comptés (5.9), blocs à écrire à la
 /// validation, mémoire tenue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,6 +224,8 @@ pub(crate) struct Counts {
     pub(crate) blocks: u64,
     gross: u64,
     mem: u64,
+    /// Nœuds internes d'un dossier chargé.
+    inner: u64,
 }
 
 fn leaf_size(entries: &[DirEntry]) -> usize {
@@ -195,13 +236,17 @@ fn leaf_size(entries: &[DirEntry]) -> usize {
 
 pub(crate) fn measure(o: &Obj) -> Counts {
     if o.removed {
-        return Counts::default();
+        return Counts {
+            mem: OBJECT_MEMORY,
+            ..Counts::default()
+        };
     }
     match &o.body {
         Body::Clean => Counts {
             blocks: o.node.blocks,
             gross: 1,
             mem: OBJECT_MEMORY,
+            inner: 0,
         },
         Body::File(f) => {
             let mem = OBJECT_MEMORY
@@ -212,13 +257,19 @@ pub(crate) fn measure(o: &Obj) -> Counts {
                     blocks: 1,
                     gross: 1,
                     mem,
+                    inner: 0,
                 };
             }
             let tree = extent_tree_nodes(f.exts.len()).saturating_add(1);
+            // Au pire, la validation ne trouve que des blocs épars : chaque
+            // bloc neuf devient une étendue, et l'arbre grandit d'autant.
+            let fresh = usize::try_from(f.fresh).unwrap_or(usize::MAX);
+            let split = extent_tree_nodes(f.exts.len().saturating_add(fresh)).saturating_add(1);
             Counts {
                 blocks: tree.saturating_add(f.data),
-                gross: tree.saturating_add(f.fresh),
+                gross: split.saturating_add(f.fresh),
                 mem,
+                inner: 0,
             }
         }
         Body::Dir(leaves) => {
@@ -226,6 +277,7 @@ pub(crate) fn measure(o: &Obj) -> Counts {
                 blocks: 1,
                 gross: 1,
                 mem: OBJECT_MEMORY,
+                inner: 0,
             };
             for l in leaves {
                 c.blocks = c.blocks.saturating_add(1);
@@ -238,6 +290,7 @@ pub(crate) fn measure(o: &Obj) -> Counts {
             let inner = dir_inner_nodes(leaves.iter().map(|l| l.key.len()).collect());
             c.blocks = c.blocks.saturating_add(inner);
             c.gross = c.gross.saturating_add(inner);
+            c.inner = inner;
             c
         }
     }
@@ -558,6 +611,7 @@ fn edit_file<D: BlockDevice>(
     o: &mut Obj,
     size: u64,
     patch: Option<(u64, &[u8])>,
+    granule: u64,
     budget: &mut Budget,
 ) -> Result<(), Error> {
     let id = o.node.id;
@@ -591,8 +645,8 @@ fn edit_file<D: BlockDevice>(
     if let Some((a, b)) = range {
         // La plage, étendue à ce que ses granules portent déjà : au plus
         // une étendue par granule, sans rien allouer au-delà du besoin.
-        let from = a.saturating_sub(a % GRANULE);
-        let to = b.div_ceil(GRANULE).saturating_mul(GRANULE);
+        let from = a.saturating_sub(a.checked_rem(granule).unwrap_or(0));
+        let to = b.div_ceil(granule).saturating_mul(granule);
         let i = f.exts.partition_point(|e| e.end() <= from);
         let j = f.exts.partition_point(|e| e.logical() < to).max(i);
         let (mut lo, mut hi) = (a, b);
@@ -629,9 +683,11 @@ fn edit_file<D: BlockDevice>(
         let mut fresh = Vec::new();
         let mut s = lo;
         while s < hi {
-            let e = (s / GRANULE)
+            let e = s
+                .checked_div(granule)
+                .unwrap_or(s)
                 .saturating_add(1)
-                .saturating_mul(GRANULE)
+                .saturating_mul(granule)
                 .min(hi);
             let from = usize::try_from(s.saturating_sub(lo).saturating_mul(BLOCK_SIZE_U64));
             let to = usize::try_from(e.saturating_sub(lo).saturating_mul(BLOCK_SIZE_U64));
@@ -679,6 +735,8 @@ pub struct FsWriter<D> {
     /// Blocs que la validation en attente écrira pour les objets.
     pub(crate) gross: u64,
     pub(crate) mem: u64,
+    /// Nombre de domaines de la génération validée.
+    pub(crate) committed_domains: usize,
     undo: Option<Undo>,
 }
 
@@ -723,6 +781,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             fs,
             opts,
             dirty: BTreeMap::new(),
+            committed_domains: domains.len(),
             domains,
             dirty_domains: BTreeSet::new(),
             gross: 0,
@@ -744,6 +803,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// Le volume refuse-t-il toute écriture ?
     pub const fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Mémoire tenue par les modifications en attente (octets), bornée par
+    /// [`WriteOptions::max_pending`] : contenus écrits, feuilles de dossier
+    /// modifiées, 512 octets par objet touché, supprimé ou non.
+    pub const fn pending_memory(&self) -> u64 {
+        self.mem
     }
 
     /// Y a-t-il des modifications en attente de validation ?
@@ -768,6 +834,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// Table des domaines illisible.
     pub fn discard(&mut self) -> Result<(), Error> {
         self.domains = load_domains(&self.fs)?;
+        self.committed_domains = self.domains.len();
         self.dirty.clear();
         self.dirty_domains.clear();
         self.next_object = self.fs.sb.next_object;
@@ -820,11 +887,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         if !self.dirty.contains_key(&id) {
             let ptr = self.fs.node_pointer_any(id, budget)?;
             let node = self.fs.node_at(&ptr, id, budget)?;
+            let system = id == OBJ_DOMAINS;
             self.total(
                 Counts::default(),
                 measure_clean(&node),
-                true,
-                id == OBJ_DOMAINS,
+                Keep::Nothing,
+                system,
             )?;
             self.dirty.insert(
                 id,
@@ -859,16 +927,38 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         Ok(())
     }
 
+    /// Blocs libres fermés à ce qui ne libère rien (conception, 5.11) : le
+    /// plancher des libérations et ce que la validation en attente ajoute
+    /// de métadonnées. Tant qu'une génération validée a laissé ce plancher
+    /// libre, les suivantes le laissent aussi, et la suppression d'un
+    /// fichier ou d'un dossier vide, ou la troncature d'un fichier à
+    /// zéro, validée seule, ne répond jamais [`Error::NoSpace`].
+    pub fn floor_blocks(&self) -> u64 {
+        let sb = &self.fs.sb;
+        let shape = |objects, domains: usize| Shape {
+            total: sb.total_blocks,
+            reserved: sb.reserved_blocks,
+            map_level: sb.space_map.level,
+            objects,
+            domains: domains as u64,
+        };
+        let after = shape(self.next_object, self.domains.len());
+        floor(&after).saturating_add(growth(
+            &shape(sb.next_object, self.committed_domains),
+            &after,
+        ))
+    }
+
     /// Met à jour les totaux de la validation en attente. Tout bloc neuf
     /// s'écrit dans l'espace libre de la génération validée, ce qu'elle
-    /// libère n'étant réemployable qu'après elle ; la réserve (5.11) n'est
-    /// ouverte qu'au domaine système et aux opérations qui libèrent
-    /// (`spare`).
+    /// libère n'étant réemployable qu'après elle ; `keep` dit ce qu'il doit
+    /// en rester (5.11). Une libération n'est jamais refusée ici faute de
+    /// place : seule sa validation sait si elle tient.
     fn total(
         &mut self,
         before: Counts,
         after: Counts,
-        spare: bool,
+        keep: Keep,
         system: bool,
     ) -> Result<(), Error> {
         let gross = self
@@ -880,10 +970,15 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             .saturating_sub(before.mem)
             .saturating_add(after.mem);
         let sb = &self.fs.sb;
-        let room = sb
-            .total_blocks
-            .saturating_sub(if spare { 0 } else { sb.reserved_blocks });
-        if after.gross > before.gross && sb.used_blocks.saturating_add(gross) > room {
+        let kept = match keep {
+            Keep::Nothing => None,
+            Keep::Floor => Some(self.floor_blocks()),
+            Keep::Reserve => Some(self.floor_blocks().max(sb.reserved_blocks)),
+        };
+        if let Some(kept) = kept
+            && after.gross > before.gross
+            && sb.used_blocks.saturating_add(gross) > sb.total_blocks.saturating_sub(kept)
+        {
             return Err(Error::NoSpace);
         }
         if !system && after.mem > before.mem && mem > self.opts.max_pending {
@@ -895,14 +990,23 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     }
 
     /// Comptes de l'objet `id` passés de `before` à leur valeur courante :
-    /// quota du domaine, place, mémoire.
-    fn admit(&mut self, id: u64, before: Counts, spare: bool) -> Result<(), Error> {
+    /// quota du domaine, place ([`keep_for`]), mémoire.
+    fn admit(&mut self, id: u64, before: Counts, class: Class) -> Result<(), Error> {
         let (domain, after) = self
             .dirty
             .get(&id)
             .map_or((0, Counts::default()), |o| (o.node.domain, measure(o)));
         self.usage(domain, before.blocks, after.blocks)?;
-        self.total(before, after, spare || domain == 0, id == OBJ_DOMAINS)
+        let grows = after.blocks > before.blocks;
+        let over = after.inner > dir_allowance(self.fs.sb.reserved_blocks);
+        // Un dossier ne grandit pas au-delà de ce que le plancher garde
+        // pour ses suppressions.
+        if class == Class::Grow && over && grows {
+            return Err(Error::NoSpace);
+        }
+        let system = id == OBJ_DOMAINS;
+        let keep = keep_for(class, system, domain != 0, grows, over);
+        self.total(before, after, keep, system)
     }
 
     /// Applique `f` au contenu modifiable de l'objet `id`, chargé au
@@ -910,7 +1014,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     fn edit<T>(
         &mut self,
         id: u64,
-        spare: bool,
+        class: Class,
         budget: &mut Budget,
         f: impl FnOnce(&Filesystem<D>, &mut Obj, &mut Budget) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -930,7 +1034,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         o.node.modified = clock.max(o.node.modified.saturating_add(1));
         self.dirty.insert(id, o);
         let out = r?;
-        self.admit(id, before, spare)?;
+        self.admit(id, before, class)?;
         Ok(out)
     }
 
@@ -941,9 +1045,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         new: Option<(u64, ObjectKind)>,
         budget: &mut Budget,
     ) -> Result<Option<(u64, ObjectKind)>, Error> {
-        self.edit(dir, new.is_none(), budget, |fs, o, b| {
-            edit_dir(fs, o, name, new, b)
-        })
+        let class = if new.is_none() {
+            Class::Release
+        } else {
+            Class::Grow
+        };
+        self.edit(dir, class, budget, |fs, o, b| edit_dir(fs, o, name, new, b))
     }
 
     fn file_set(
@@ -962,8 +1069,17 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             offset.checked_add(data.len() as u64)
         });
         let size = size.unwrap_or(old).max(end.ok_or(Error::TooLarge)?);
-        self.edit(id, size <= old && patch.is_none(), budget, |fs, o, b| {
-            edit_file(fs, o, size, patch, b)
+        let class = match patch {
+            None if size == 0 => Class::Release,
+            None if size <= old => Class::Shrink,
+            _ => Class::Grow,
+        };
+        // La table des domaines s'écrit bloc par bloc : aucune de ses
+        // étendues ne peut être coupée par la fragmentation, sa forme est
+        // connue avant la validation.
+        let granule = if id == OBJ_DOMAINS { 1 } else { GRANULE };
+        self.edit(id, class, budget, |fs, o, b| {
+            edit_file(fs, o, size, patch, granule, b)
         })
     }
 
@@ -976,11 +1092,38 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let before = measure(o);
         let domain = o.node.domain;
         o.removed = true;
-        if o.old.is_none() {
-            self.dirty.remove(&id);
-        }
+        let file = o.node.kind != ObjectKind::Directory;
+        let after = match o.old {
+            // Né depuis la dernière validation : il n'en reste rien.
+            None => {
+                self.dirty.remove(&id);
+                Counts::default()
+            }
+            // Fichier validé : la validation relira son contenu pour le
+            // libérer. Rien de ce qui attendait pour lui ne reste en
+            // mémoire, et son nœud redevient celui du disque.
+            Some(ptr) if file => {
+                let node = self.fs.node_at(&ptr, id, budget)?;
+                // Ce que la validation relira se lit d'abord ici, sous le
+                // budget de l'appelant : un arbre abîmé refuse la
+                // suppression au lieu de faire tomber la validation, et
+                // avec elle ce qu'attendaient les autres.
+                let limit = (self.opts.max_pending / BLOCK_SIZE_U64).max(64);
+                bounded(budget, limit, |b| {
+                    load_body(&self.fs, &node, &mut Vec::new(), b)
+                })?;
+                let o = self.dirty.get_mut(&id).ok_or(Error::NotFound)?;
+                o.node = node;
+                o.body = Body::Clean;
+                o.dead = Vec::new();
+                measure(o)
+            }
+            // Dossier validé, vide : ses feuilles retirées attendent déjà
+            // dans `dead`, rien d'autre n'est à relire.
+            Some(_) => self.dirty.get(&id).map(measure).unwrap_or_default(),
+        };
         self.usage(domain, before.blocks, 0)?;
-        self.total(before, Counts::default(), true, true)
+        self.total(before, after, Keep::Nothing, true)
     }
 
     fn expect_dir(&self, id: u64, budget: &mut Budget) -> Result<Stat, Error> {
@@ -1009,6 +1152,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let id = self.next_object;
         if id >= OBJECT_ID_LIMIT {
             return Err(Error::TooLarge);
+        }
+        // Un superbloc dont le prochain identifiant est déjà pris ment : le
+        // suivre écraserait un objet vivant sans rien dire.
+        match self.fs.table_entry(id, budget) {
+            Err(Error::NotFound) => {}
+            Ok(taken) => return Err(corrupt(taken.block, id)(FormatError::BadObjectId)),
+            Err(e) => return Err(e),
         }
         self.next_object = id.saturating_add(1);
         let (content, body) = match kind {
@@ -1042,7 +1192,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 dead: Vec::new(),
             },
         );
-        self.admit(id, Counts::default(), false)?;
+        self.admit(id, Counts::default(), Class::Grow)?;
         self.dir_set(parent, name, Some((id, kind)), budget)?;
         Ok(id)
     }
@@ -1240,7 +1390,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     ///
     /// # Errors
     /// [`Error::TooLarge`] au-delà de 32 768 domaines ;
-    /// [`Error::UnknownDomain`] pour un genre système.
+    /// [`Error::UnknownDomain`] pour un genre système ;
+    /// [`Error::NoSpace`] si la table agrandie entamait le plancher des
+    /// libérations.
     pub fn create_domain(
         &mut self,
         limit: u64,
@@ -1264,6 +1416,14 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         }
         check_domain(index, &d).map_err(|_| Error::UnknownDomain)?;
         self.domains.push(d);
+        // Une table des domaines plus grande renchérit toute libération :
+        // le plancher doit rester libre.
+        let sb = &self.fs.sb;
+        let need = sb.used_blocks.saturating_add(self.gross);
+        if need.saturating_add(self.floor_blocks()) > sb.total_blocks {
+            self.domains.pop();
+            return Err(Error::NoSpace);
+        }
         self.dirty_domains.insert(index);
         u32::try_from(index).map_err(|_| Error::TooLarge)
     }
@@ -1363,6 +1523,7 @@ fn measure_clean(node: &ObjectNode) -> Counts {
         blocks: node.blocks,
         gross: 1,
         mem: OBJECT_MEMORY,
+        inner: 0,
     }
 }
 
@@ -1524,5 +1685,36 @@ impl<D: BlockDevice> FsWriter<D> {
             cur = self.lookup(cur.0, comp, budget)?;
         }
         Ok(cur)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_release_that_fits_the_floor_keeps_nothing() {
+        use Class::{Grow, Release, Shrink};
+        use Keep::{Floor, Nothing, Reserve};
+        // (classe, système, hors domaine système, grossit, dossier trop grand)
+        for (class, system, user, grows, over, keep) in [
+            (Release, false, false, false, false, Nothing),
+            (Release, false, true, false, false, Nothing),
+            // Une libération qui coûte plus que le plancher ne prévoit.
+            (Release, false, false, true, false, Floor),
+            (Release, false, true, false, true, Floor),
+            // Raccourcir ouvre la réserve, pas le plancher.
+            (Shrink, false, false, false, false, Floor),
+            (Shrink, false, true, false, false, Floor),
+            (Grow, false, false, false, false, Floor),
+            (Grow, false, true, false, false, Reserve),
+            (Grow, false, true, true, true, Reserve),
+            // La table des domaines : sa place est déjà gardée.
+            (Grow, true, false, true, true, Nothing),
+            (Shrink, true, true, false, false, Nothing),
+        ] {
+            let what = (class, system, user, grows, over);
+            assert_eq!(keep_for(class, system, user, grows, over), keep, "{what:?}");
+        }
     }
 }
