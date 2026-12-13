@@ -1,0 +1,16 @@
+[package]
+name = "ardoise-serve"
+description = "Service de fichiers d'Ardoise sans appel au noyau : sert les demandes du protocole sur un volume, chaque client confiné à son sous-arbre"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ardoise-core = { path = "../ardoise-core" }
+ardoise-format = { path = "../ardoise-format" }
+ardoise-proto = { path = "../ardoise-proto" }
+
+[lints]
+workspace = true

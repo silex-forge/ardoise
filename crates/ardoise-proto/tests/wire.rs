@@ -1,0 +1,660 @@
+//! Messages du protocole : aller-retour de chacun, refus de chaque champ.
+
+// Code de test : paniquer est sa façon d'échouer.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+use ardoise_proto::{
+    DATA_MAX, Expect, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, Reply, Request,
+    Status, Words, components, split_last, valid_name, valid_path,
+};
+
+fn h(raw: u32) -> Handle {
+    Handle::new(raw).unwrap()
+}
+
+fn round(request: Request<'_>) {
+    let mut data = [0xEE; DATA_MAX];
+    let (words, len) = request.encode(&mut data).expect("encodable");
+    assert_eq!(Request::decode(words, &data[..len]), Ok(request));
+}
+
+fn requests() -> Vec<Request<'static>> {
+    vec![
+        Request::Open {
+            path: b"",
+            flags: OpenFlags::DIRECTORY,
+        },
+        Request::Open {
+            path: b"a/b.txt",
+            flags: OpenFlags::WRITE
+                .union(OpenFlags::CREATE)
+                .union(OpenFlags::EXCLUSIVE)
+                .union(OpenFlags::TRUNCATE),
+        },
+        Request::Close { handle: h(1) },
+        Request::Read {
+            handle: h(0x0102),
+            offset: u64::MAX - 256,
+            len: 256,
+        },
+        Request::Read {
+            handle: h(3),
+            offset: 0,
+            len: 1,
+        },
+        Request::Write {
+            handle: h(u32::MAX),
+            offset: 7,
+            data: b"x",
+        },
+        Request::Truncate {
+            handle: h(2),
+            size: u64::MAX,
+        },
+        Request::List {
+            handle: h(2),
+            after: b"",
+        },
+        Request::List {
+            handle: h(2),
+            after: "été".as_bytes(),
+        },
+        Request::Stat { handle: h(9) },
+        Request::StatPath { path: b"" },
+        Request::StatPath { path: b"d/e/f" },
+        Request::MakeDir { path: b"d" },
+        Request::Rename {
+            from: b"a",
+            to: b"b/c",
+            replace: true,
+        },
+        Request::Rename {
+            from: b"a",
+            to: b"b",
+            replace: false,
+        },
+        Request::Remove { path: b"a/b" },
+        Request::Sync,
+    ]
+}
+
+#[test]
+fn every_request_round_trips() {
+    for request in requests() {
+        round(request);
+    }
+    let full = [b'z'; DATA_MAX];
+    round(Request::Write {
+        handle: h(1),
+        offset: 0,
+        data: &full,
+    });
+}
+
+#[test]
+fn every_request_expects_its_reply() {
+    let expected = [
+        Expect::Opened,
+        Expect::Opened,
+        Expect::Done,
+        Expect::Data,
+        Expect::Data,
+        Expect::Written,
+        Expect::Done,
+        Expect::Entry,
+        Expect::Entry,
+        Expect::Meta,
+        Expect::Meta,
+        Expect::Meta,
+        Expect::Done,
+        Expect::Done,
+        Expect::Done,
+        Expect::Done,
+        Expect::Synced,
+    ];
+    let got: Vec<Expect> = requests().iter().map(Request::expect).collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn names_follow_the_format_rule() {
+    assert!(valid_name(b"a"));
+    assert!(valid_name(&[b'n'; NAME_MAX]));
+    assert!(valid_name("é".as_bytes()));
+    assert!(!valid_name(b""));
+    assert!(!valid_name(&[b'n'; NAME_MAX + 1]));
+    assert!(!valid_name(b"."));
+    assert!(!valid_name(b".."));
+    assert!(valid_name(b"..."));
+    assert!(!valid_name(b"a/b"));
+    assert!(!valid_name(b"a\0"));
+    assert!(!valid_name(&[0xFF]));
+}
+
+#[test]
+fn paths_are_bounded_and_never_climb() {
+    assert!(valid_path(b""));
+    assert!(valid_path(b"a"));
+    assert!(valid_path(b"a/b/c"));
+    assert!(!valid_path(b"/a"));
+    assert!(!valid_path(b"a/"));
+    assert!(!valid_path(b"a//b"));
+    assert!(!valid_path(b"a/../b"));
+    assert!(!valid_path(b".."));
+    assert!(!valid_path(b"a/./b"));
+    assert!(!valid_path(b"/"));
+    let mut long = vec![b'a'; PATH_MAX];
+    long[100] = b'/';
+    assert!(valid_path(&long));
+    long.push(b'a');
+    assert!(!valid_path(&long));
+}
+
+#[test]
+fn a_path_splits_into_components() {
+    assert_eq!(components(b"").count(), 0);
+    let parts: Vec<&[u8]> = components(b"a/bc/d").collect();
+    assert_eq!(parts, [b"a".as_slice(), b"bc", b"d"]);
+    assert_eq!(split_last(b""), None);
+    assert_eq!(split_last(b"a"), Some((b"".as_slice(), b"a".as_slice())));
+    assert_eq!(
+        split_last(b"a/bc/d"),
+        Some((b"a/bc".as_slice(), b"d".as_slice()))
+    );
+}
+
+#[test]
+fn unsendable_requests_are_not_encoded() {
+    let mut data = [0; DATA_MAX];
+    let long = [b'a'; PATH_MAX + 1];
+    let big = [0u8; DATA_MAX + 1];
+    let bad = [
+        Request::Open {
+            path: b"../x",
+            flags: OpenFlags::READ,
+        },
+        Request::Open {
+            path: &long,
+            flags: OpenFlags::READ,
+        },
+        // Drapeaux incohérents.
+        Request::Open {
+            path: b"a",
+            flags: OpenFlags::CREATE,
+        },
+        Request::Read {
+            handle: h(1),
+            offset: 0,
+            len: 0,
+        },
+        Request::Read {
+            handle: h(1),
+            offset: 0,
+            len: 257,
+        },
+        Request::Read {
+            handle: h(1),
+            offset: u64::MAX - 255,
+            len: 256,
+        },
+        Request::Write {
+            handle: h(1),
+            offset: 0,
+            data: b"",
+        },
+        Request::Write {
+            handle: h(1),
+            offset: 0,
+            data: &big,
+        },
+        Request::Write {
+            handle: h(1),
+            offset: u64::MAX,
+            data: b"x",
+        },
+        Request::List {
+            handle: h(1),
+            after: b"a/b",
+        },
+        Request::StatPath { path: b"a//b" },
+        Request::MakeDir { path: b"" },
+        Request::Remove { path: b"" },
+        Request::Rename {
+            from: b"",
+            to: b"a",
+            replace: false,
+        },
+        Request::Rename {
+            from: b"a",
+            to: b"",
+            replace: false,
+        },
+        // Les deux chemins ne tiennent pas dans un message.
+        Request::Rename {
+            from: &long[..200],
+            to: &long[..57],
+            replace: false,
+        },
+    ];
+    for request in bad {
+        assert_eq!(request.encode(&mut data), None, "{request:?}");
+    }
+    // À la borne : 256 octets de chemins tiennent.
+    assert!(
+        Request::Rename {
+            from: &long[..200],
+            to: &long[..56],
+            replace: false,
+        }
+        .encode(&mut data)
+        .is_some()
+    );
+}
+
+/// Modifie un mot d'une demande valide : refus attendu.
+fn refused(request: &Request<'_>, word: usize, value: u64, status: Status) {
+    let mut data = [0; DATA_MAX];
+    let (mut words, len) = request.encode(&mut data).unwrap();
+    words[word] = value;
+    assert_eq!(
+        Request::decode(words, &data[..len]),
+        Err(status),
+        "{request:?} mot {word} = {value:#x}"
+    );
+}
+
+#[test]
+fn every_field_of_a_request_is_checked() {
+    for request in requests() {
+        let mut data = [0; DATA_MAX];
+        let (words, len) = request.encode(&mut data).unwrap();
+        // Opération inconnue, ou bits hauts.
+        refused(&request, 0, 0, Status::BadRequest);
+        refused(&request, 0, 12, Status::BadRequest);
+        refused(&request, 0, words[0] | 1 << 8, Status::BadRequest);
+        refused(&request, 0, words[0] | 1 << 63, Status::BadRequest);
+        // Un mot inutilisé doit être nul.
+        for (word, value) in words.iter().enumerate().skip(1) {
+            if *value == 0 && !uses(&request, word) {
+                refused(&request, word, 1, Status::BadRequest);
+            }
+        }
+        // Données là où il n'en faut pas.
+        if len == 0 && !takes_data(&request) {
+            assert_eq!(Request::decode(words, b"x"), Err(Status::BadRequest));
+        }
+    }
+    let open = Request::Open {
+        path: b"a",
+        flags: OpenFlags::READ,
+    };
+    // Drapeaux inconnus ou incohérents.
+    refused(&open, 1, 32, Status::BadRequest);
+    refused(&open, 1, 1 << 8, Status::BadRequest);
+    refused(&open, 1, 1, Status::BadRequest); // CREATE sans WRITE
+    refused(&open, 1, 4, Status::BadRequest); // TRUNCATE sans WRITE
+    refused(&open, 1, 16 | 2, Status::BadRequest); // EXCLUSIVE sans CREATE
+    refused(&open, 1, 8 | 16, Status::BadRequest); // DIRECTORY et WRITE
+    refused(&open, 1, 8 | 1, Status::BadRequest); // DIRECTORY et CREATE
+    assert!(Request::decode([1, 16 | 1 | 2 | 4, 0, 0], b"a").is_ok());
+    assert!(Request::decode([1, 8, 0, 0], b"a").is_ok());
+
+    // Poignée nulle ou au-delà de 32 bits.
+    for request in [
+        Request::Close { handle: h(1) },
+        Request::Read {
+            handle: h(1),
+            offset: 0,
+            len: 1,
+        },
+        Request::Write {
+            handle: h(1),
+            offset: 0,
+            data: b"x",
+        },
+        Request::Truncate {
+            handle: h(1),
+            size: 0,
+        },
+        Request::List {
+            handle: h(1),
+            after: b"",
+        },
+    ] {
+        refused(&request, 1, 0, Status::BadHandle);
+        refused(&request, 1, 1 << 32, Status::BadHandle);
+    }
+    // `Stat` sans poignée est une demande par chemin ; au-delà de 32 bits,
+    // refusée.
+    refused(
+        &Request::Stat { handle: h(1) },
+        1,
+        1 << 32,
+        Status::BadHandle,
+    );
+
+    // Longueur de lecture.
+    let read = Request::Read {
+        handle: h(1),
+        offset: 0,
+        len: 1,
+    };
+    refused(&read, 3, 0, Status::BadRequest);
+    refused(&read, 3, 257, Status::BadRequest);
+    refused(&read, 3, 1 << 32 | 1, Status::BadRequest);
+    refused(&read, 2, u64::MAX, Status::TooLarge);
+    // Écriture au-delà de 2⁶⁴, ou vide.
+    let write = Request::Write {
+        handle: h(1),
+        offset: 0,
+        data: b"ab",
+    };
+    refused(&write, 2, u64::MAX - 1, Status::TooLarge);
+    assert_eq!(Request::decode([4, 1, 0, 0], b""), Err(Status::BadRequest));
+
+    // Chemins et noms.
+    assert_eq!(
+        Request::decode([1, 0, 0, 0], b"a/../b"),
+        Err(Status::InvalidName)
+    );
+    assert_eq!(
+        Request::decode([6, 1, 0, 0], b"a/b"),
+        Err(Status::InvalidName)
+    );
+    assert_eq!(
+        Request::decode([7, 0, 0, 0], b"/"),
+        Err(Status::InvalidName)
+    );
+    assert_eq!(Request::decode([7, 1, 0, 0], b"a"), Err(Status::BadRequest));
+    assert_eq!(Request::decode([8, 0, 0, 0], b""), Err(Status::InvalidName));
+    assert_eq!(
+        Request::decode([10, 0, 0, 0], b""),
+        Err(Status::InvalidName)
+    );
+    // Renommage : coupure hors des données, moitié vide, drapeau inconnu.
+    assert_eq!(
+        Request::decode([9, 3, 0, 0], b"ab"),
+        Err(Status::BadRequest)
+    );
+    assert_eq!(
+        Request::decode([9, 0, 0, 0], b"ab"),
+        Err(Status::InvalidName)
+    );
+    assert_eq!(
+        Request::decode([9, 2, 0, 0], b"ab"),
+        Err(Status::InvalidName)
+    );
+    assert_eq!(
+        Request::decode([9, 1, 2, 0], b"ab"),
+        Err(Status::BadRequest)
+    );
+    assert_eq!(
+        Request::decode([9, 1, 1, 0], b"ab"),
+        Ok(Request::Rename {
+            from: b"a",
+            to: b"b",
+            replace: true
+        })
+    );
+    // Données plus longues qu'un message.
+    let big = [b'a'; DATA_MAX + 1];
+    assert_eq!(Request::decode([4, 1, 0, 0], &big), Err(Status::BadRequest));
+}
+
+fn uses(request: &Request<'_>, word: usize) -> bool {
+    match request {
+        Request::Open { .. } => word == 1,
+        // Le mot 1 d'une demande de métadonnées choisit poignée ou chemin.
+        Request::Close { .. }
+        | Request::List { .. }
+        | Request::Stat { .. }
+        | Request::StatPath { .. } => word == 1,
+        Request::Read { .. } => true,
+        Request::Write { .. } | Request::Truncate { .. } | Request::Rename { .. } => word <= 2,
+        Request::MakeDir { .. } | Request::Remove { .. } | Request::Sync => false,
+    }
+}
+
+fn takes_data(request: &Request<'_>) -> bool {
+    matches!(
+        request,
+        Request::Open { .. } | Request::List { .. } | Request::StatPath { .. }
+    )
+}
+
+fn meta(kind: Kind) -> Metadata {
+    Metadata {
+        kind,
+        size: 42,
+        modified: 7,
+    }
+}
+
+fn replies() -> Vec<(Expect, Reply<'static>)> {
+    vec![
+        (Expect::Done, Reply::Done),
+        (
+            Expect::Opened,
+            Reply::Opened {
+                handle: h(0x0301),
+                kind: Kind::File,
+                size: u64::MAX,
+            },
+        ),
+        (Expect::Data, Reply::Data(b"")),
+        (Expect::Data, Reply::Data(b"abc")),
+        (Expect::Written, Reply::Written(256)),
+        (
+            Expect::Entry,
+            Reply::Entry {
+                name: b"n",
+                meta: meta(Kind::Directory),
+            },
+        ),
+        (Expect::Entry, Reply::End),
+        (Expect::Meta, Reply::Meta(meta(Kind::File))),
+        (Expect::Synced, Reply::Synced { generation: 9 }),
+    ]
+}
+
+#[test]
+fn every_reply_round_trips() {
+    for (expect, reply) in replies() {
+        let mut data = [0xEE; DATA_MAX];
+        let (words, len) = reply.encode(&mut data).expect("encodable");
+        assert_eq!(Reply::decode(expect, words, &data[..len]), Some(reply));
+    }
+    for expect in [
+        Expect::Done,
+        Expect::Opened,
+        Expect::Data,
+        Expect::Written,
+        Expect::Entry,
+        Expect::Meta,
+        Expect::Synced,
+    ] {
+        for code in 1..=18 {
+            let status = Status::from_code(code).unwrap();
+            assert_eq!(status.code(), code);
+            let mut data = [0; DATA_MAX];
+            let reply = Reply::Refused(status);
+            let (words, len) = reply.encode(&mut data).unwrap();
+            assert_eq!((words, len), ([code, 0, 0, 0], 0));
+            assert_eq!(Reply::decode(expect, words, &[]), Some(reply));
+        }
+    }
+    assert_eq!(Status::from_code(0), None);
+    assert_eq!(Status::from_code(19), None);
+}
+
+#[test]
+fn unrepresentable_replies_are_not_encoded() {
+    let mut data = [0; DATA_MAX];
+    let big = [b'a'; DATA_MAX + 1];
+    assert_eq!(Reply::Data(&big).encode(&mut data), None);
+    assert!(Reply::Data(&big[..DATA_MAX]).encode(&mut data).is_some());
+    assert_eq!(Reply::Written(257).encode(&mut data), None);
+    assert_eq!(Reply::Written(0).encode(&mut data), None);
+    for name in [b"".as_slice(), b"a/b", &big[..NAME_MAX + 1]] {
+        let entry = Reply::Entry {
+            name,
+            meta: meta(Kind::File),
+        };
+        assert_eq!(entry.encode(&mut data), None);
+    }
+}
+
+/// Modifie un mot d'une réponse valide : illisible.
+fn malformed(expect: Expect, reply: &Reply<'_>, word: usize, value: u64) {
+    let mut data = [0; DATA_MAX];
+    let (mut words, len) = reply.encode(&mut data).unwrap();
+    words[word] = value;
+    assert_eq!(
+        Reply::decode(expect, words, &data[..len]),
+        None,
+        "{reply:?} mot {word} = {value:#x}"
+    );
+}
+
+#[test]
+fn every_field_of_a_reply_is_checked() {
+    for (expect, reply) in replies() {
+        let mut data = [0; DATA_MAX];
+        let (words, len): (Words, usize) = reply.encode(&mut data).unwrap();
+        // État inconnu.
+        malformed(expect, &reply, 0, 19);
+        malformed(expect, &reply, 0, u64::MAX);
+        // Un refus ne porte rien d'autre.
+        let mut refusal = words;
+        refusal[0] = 3;
+        if words[1..] != [0, 0, 0] || len != 0 {
+            assert_eq!(Reply::decode(expect, refusal, &data[..len]), None);
+        }
+    }
+    let opened = Reply::Opened {
+        handle: h(1),
+        kind: Kind::File,
+        size: 0,
+    };
+    malformed(Expect::Opened, &opened, 1, 0);
+    malformed(Expect::Opened, &opened, 1, 1 << 32);
+    malformed(Expect::Opened, &opened, 2, 0);
+    malformed(Expect::Opened, &opened, 2, 3);
+    assert_eq!(Reply::decode(Expect::Opened, [0, 1, 1, 0], b"x"), None);
+
+    // Données : la longueur annoncée est celle reçue.
+    assert_eq!(Reply::decode(Expect::Data, [0, 2, 0, 0], b"abc"), None);
+    assert_eq!(Reply::decode(Expect::Data, [0, 3, 1, 0], b"abc"), None);
+    assert_eq!(Reply::decode(Expect::Data, [0, 3, 0, 1], b"abc"), None);
+    let big = [0u8; DATA_MAX + 1];
+    assert_eq!(Reply::decode(Expect::Data, [0, 257, 0, 0], &big), None);
+
+    let written = Reply::Written(5);
+    malformed(Expect::Written, &written, 1, 0);
+    malformed(Expect::Written, &written, 1, 257);
+    malformed(Expect::Written, &written, 2, 1);
+    malformed(Expect::Written, &written, 3, 1);
+    assert_eq!(Reply::decode(Expect::Written, [0, 5, 0, 0], b"x"), None);
+
+    // Entrée : genre connu, nom valide ; la fin ne porte rien.
+    assert_eq!(Reply::decode(Expect::Entry, [0, 3, 0, 0], b"n"), None);
+    assert_eq!(Reply::decode(Expect::Entry, [0, 1, 0, 0], b"a/b"), None);
+    assert_eq!(Reply::decode(Expect::Entry, [0, 1, 0, 0], b""), None);
+    assert_eq!(Reply::decode(Expect::Entry, [0, 0, 1, 0], b""), None);
+    assert_eq!(Reply::decode(Expect::Entry, [0, 0, 0, 1], b""), None);
+    assert_eq!(Reply::decode(Expect::Entry, [0, 0, 0, 0], b"n"), None);
+
+    let metadata = Reply::Meta(meta(Kind::File));
+    malformed(Expect::Meta, &metadata, 1, 0);
+    malformed(Expect::Meta, &metadata, 1, 3);
+    assert_eq!(Reply::decode(Expect::Meta, [0, 1, 0, 0], b"x"), None);
+
+    assert_eq!(Reply::decode(Expect::Synced, [0, 1, 1, 0], b""), None);
+    assert_eq!(Reply::decode(Expect::Synced, [0, 1, 0, 1], b""), None);
+    assert_eq!(Reply::decode(Expect::Synced, [0, 1, 0, 0], b"x"), None);
+
+    assert_eq!(Reply::decode(Expect::Done, [0, 1, 0, 0], b""), None);
+    assert_eq!(Reply::decode(Expect::Done, [0, 0, 1, 0], b""), None);
+    assert_eq!(Reply::decode(Expect::Done, [0, 0, 0, 1], b""), None);
+    assert_eq!(Reply::decode(Expect::Done, [0, 0, 0, 0], b"x"), None);
+}
+
+/// Générateur déterministe (xorshift) : aucune dépendance.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+#[test]
+fn any_message_decodes_without_panic_and_re_encodes_to_itself() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut accepted = 0;
+    for _ in 0..200_000 {
+        let small = |r: &mut Rng| match r.next() % 4 {
+            0 => r.next(),
+            1 => r.next() % 20,
+            2 => r.next() % 300,
+            _ => 0,
+        };
+        let words = [
+            rng.next() % 14,
+            small(&mut rng),
+            small(&mut rng),
+            small(&mut rng),
+        ];
+        let len = (rng.next() % 8) as usize;
+        let mut data = [0u8; 8];
+        for byte in &mut data {
+            *byte = b"ab/.\0"[(rng.next() % 5) as usize];
+        }
+        if let Ok(request) = Request::decode(words, &data[..len]) {
+            accepted += 1;
+            let mut out = [0; DATA_MAX];
+            let (again, n) = request.encode(&mut out).expect("décodé donc encodable");
+            assert_eq!((again, &out[..n]), (words, &data[..len]));
+        }
+        for expect in [
+            Expect::Done,
+            Expect::Opened,
+            Expect::Data,
+            Expect::Written,
+            Expect::Entry,
+            Expect::Meta,
+            Expect::Synced,
+        ] {
+            let mut words = words;
+            words[0] %= 3;
+            if let Some(reply) = Reply::decode(expect, words, &data[..len]) {
+                let mut out = [0; DATA_MAX];
+                let (again, n) = reply.encode(&mut out).expect("décodée donc encodable");
+                assert_eq!((again, &out[..n]), (words, &data[..len]));
+            }
+        }
+    }
+    assert!(accepted > 1000, "{accepted} demandes acceptées seulement");
+}
+
+#[test]
+fn flags_combine_as_a_set() {
+    let both = OpenFlags::WRITE.union(OpenFlags::CREATE);
+    // Réunir deux fois le même drapeau ne l'ôte pas.
+    assert_eq!(both.union(OpenFlags::WRITE), both);
+    assert_eq!(both.bits(), 17);
+    assert!(both.contains(OpenFlags::WRITE) && both.contains(OpenFlags::CREATE));
+    assert!(!both.contains(OpenFlags::TRUNCATE));
+    assert!(!OpenFlags::WRITE.contains(both));
+    assert!(both.coherent() && !OpenFlags::CREATE.coherent());
+}

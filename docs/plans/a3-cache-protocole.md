@@ -5,7 +5,7 @@ de blocs partagé entre fils, des lectures concurrentes mesurées, `check`
 et `scrub` parallèles, et le protocole `silex-proto-fs` 1.0 encodé,
 décodé et fuzzé.
 
-**Version :** → **0.5.0**. **Dépendances :** A.2 ; l'explorateur
+**Version :** le protocole est livré en **0.6.0** (2026-12-13, en avance sur le cache, à la demande du premier bureau : `ardoise-proto`, `ardoise-serve`, `docs/design/protocole-fichiers.md` ; étiquette `SFS1`, crate nommée `ardoise-proto` et non `silex-proto-fs`) ; le cache et le parallélisme restent à faire. **Dépendances :** A.2 ; l'explorateur
 d'entrelacements de Basalte s'il existe en crate (sinon : fils réels et
 propriétés, écart noté).
 

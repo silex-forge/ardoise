@@ -9,11 +9,13 @@ members = [
     "crates/ardoise-core",
     "crates/ardoise-format",
     "crates/ardoise-fuzz",
+    "crates/ardoise-proto",
+    "crates/ardoise-serve",
     "crates/ardoise-sim",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"

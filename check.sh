@@ -27,7 +27,7 @@ MIRI_TOOLCHAIN="${MIRI_TOOLCHAIN:-nightly-2026-12-06}"
 # fuzzing ne font qu'appeler leur code). Le disque simulé `ardoise-sim`
 # n'y passe pas : outil de développement sans `unsafe`, il n'apporte à
 # Miri que des copies de blocs déjà couvertes par `ardoise-core`.
-MIRI_PACKAGES=(ardoise-format ardoise-core)
+MIRI_PACKAGES=(ardoise-format ardoise-core ardoise-proto ardoise-serve)
 
 step() { printf '\n== %s\n' "$*"; }
 
@@ -79,7 +79,7 @@ if [[ "$MODE" != "--miri-only" ]]; then
     # seule une construction pour une cible sans `std` prouve que les
     # bibliothèques restent `no_std` + `alloc`.
     step "construction no_std (x86_64-unknown-none)"
-    for lib in ardoise-format ardoise-core ardoise-sim; do
+    for lib in ardoise-format ardoise-core ardoise-sim ardoise-proto ardoise-serve; do
         cargo build --quiet -p "$lib" --target x86_64-unknown-none
     done
 

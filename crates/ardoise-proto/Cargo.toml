@@ -1,0 +1,11 @@
+[package]
+name = "ardoise-proto"
+description = "Protocole de fichiers d'Ardoise entre le service et ses clients isolés : messages à l'octet et client, sans appel au noyau"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [ardoise-format, ardoise-core]
+        crate: [ardoise-format, ardoise-core, ardoise-proto, ardoise-serve]
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne nocturne et Miri

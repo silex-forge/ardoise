@@ -69,7 +69,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.5.0 — jalon A.2 clos, relecture n° 2 fermée sauf quatre mineurs notés en dette (M3, M4, S1, S3) ; Miri, fuzzing et mutations restent à repasser sur 0.4.2 et 0.5.0 : Ardoise écrit (copie sur écriture, lots, quotas, `scrub`), l'outil aussi (`mkdir`, `put`, `rm`, `scrub`), et la tenue aux coupures est prouvée sur disque simulé. Ce qui n'est pas prouvé est dit ci-dessous.**
+**0.6.0 — le protocole de fichiers est posé et servi sur l'hôte : un client isolé ouvre, liste, lit, écrit, crée, renomme, supprime et synchronise dans le seul sous-arbre que le service lui donne (`ardoise-proto`, `ardoise-serve`). Le service ne tourne pas encore dans Silex. Jalon A.2 clos, relecture n° 2 fermée sauf quatre mineurs notés en dette (M3, M4, S1, S3) ; Miri, fuzzing et mutations du cœur restent à repasser depuis 0.4.2. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
@@ -80,6 +80,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 | **domaines et quotas** appliqués à l'écriture, métadonnées comprises ; réserve fermée aux autres domaines ; **plancher des libérations** : sur un volume rempli jusqu'au refus, par quelque domaine que ce soit, la suppression d'un fichier ou sa troncature à zéro, validée seule, passe toujours | redondance des données : `scrub` signale une étendue abîmée, il ne la répare pas |
 | **coupures de courant** : pour chaque opération suivie d'une validation, tous les états qu'un disque peut laisser (pertes, réordonnancements, déchirures à 512 octets) sont énumérés ; chacun se monte, passe `check`, et vaut l'état d'avant ou celui d'après | modification en place d'un grand fichier sans recharger sa liste d'étendues ; allocateur qui évite la fragmentation |
 | fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, qui juge aussi les refus de place, de quota et de mémoire, et sur images mutées), mutations du format, de la lecture et de la validation (`commit.rs`, `scrub.rs`, `tree.rs`), Miri | CRC32C matériel |
+| **protocole de fichiers `SFS1`** ([description mot par mot](docs/design/protocole-fichiers.md)) : messages encodés et décodés strictement, client sans allocation qui tient le service pour hostile (`ardoise-proto`) ; serveur générique sur un trait `Volume`, clients confinés à leur sous-arbre, poignées bornées, refus typés et sans effet (`ardoise-serve`) ; essayés sur l'hôte par un transport en mémoire, mutations : 257 détectées, 1 équivalente | le service en processus sur Basalte (`ardoised`), la mémoire partagée pour les grandes lectures, les poignées de dossier transmissibles |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
 
 ## Essayer en trois commandes
@@ -179,15 +180,18 @@ python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendan
 | A.1 | 0.2.0 | hôte | format v1, lecture vérifiée, outil `mkfs`/`ls`/`cat`/`check`, fuzzing d'images hostiles (fait) |
 | relecture n° 1 | 0.2.1 à 0.3.1 | hôte | les 21 constats de la relecture adversariale, format v2 (fait) |
 | A.2 | 0.3.2 à 0.4.0 | hôte | écriture COW, lots atomiques, quotas, preuve des coupures, `scrub` (fait) |
-| A.3 | 0.5.0 | hôte | cache partagé, lectures parallèles, protocole `silex-proto-fs` |
-| A.4 | 0.6.0 | Silex | service `fs` en lecture |
-| A.5 | 0.7.0 | Silex | service `fs` en écriture |
-| A.6 | 0.8.0 | hôte puis Silex | instantanés |
+| A.3 | 0.6.0 pour le protocole | hôte | protocole de fichiers (fait, en avance, à la demande du premier bureau) ; cache partagé, lectures parallèles (à faire) |
+| — | 0.5.0 | hôte | relecture n° 2 : le banc juge les refus (fait) |
+| A.4 | à venir | Silex | service `fs` en lecture |
+| A.5 | à venir | Silex | service `fs` en écriture |
+| A.6 | à venir | hôte puis Silex | instantanés |
 
 ## Documentation
 
 - [Conception](docs/design/conception.md) — frontière, menace, état de
   l'art, **format v2 à l'octet**, décisions.
+- [Protocole de fichiers](docs/design/protocole-fichiers.md) — ce que se
+  disent le service et ses clients, mot par mot.
 - [Questions ouvertes](docs/design/questions-ouvertes.md).
 - [Plans des jalons](docs/plans/00-regles-communes.md).
 - [Journal des versions](CHANGELOG.md).

@@ -1,0 +1,331 @@
+//! Le client face à un faux transport : ce qu'il envoie, ce qu'il rend, et
+//! ce qu'il refuse d'un service défaillant ou hostile.
+
+// Code de test : paniquer est sa façon d'échouer.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+use std::collections::VecDeque;
+
+use ardoise_proto::{
+    Client, DATA_MAX, Entry, Error, Handle, Kind, Link, Metadata, NAME_MAX, OpenFlags, Opened,
+    Status, Words,
+};
+
+/// Transport scénarisé : réponses dans l'ordre, demandes consignées.
+#[derive(Default)]
+struct Fake {
+    replies: VecDeque<Result<(Words, Vec<u8>), u8>>,
+    sent: Vec<(Words, Vec<u8>)>,
+    /// Longueur annoncée à la place de la vraie (réponse menteuse).
+    lie: Option<usize>,
+}
+
+impl Link for Fake {
+    type Error = u8;
+
+    fn call(
+        &mut self,
+        words: Words,
+        data: &[u8],
+        reply: &mut [u8; DATA_MAX],
+    ) -> Result<(Words, usize), u8> {
+        self.sent.push((words, data.to_vec()));
+        let (words, bytes) = self.replies.pop_front().expect("réponse scénarisée")?;
+        reply[..bytes.len()].copy_from_slice(&bytes);
+        Ok((words, self.lie.unwrap_or(bytes.len())))
+    }
+}
+
+fn client(replies: &[(Words, &[u8])]) -> Client<Fake> {
+    Client::new(Fake {
+        replies: replies
+            .iter()
+            .map(|(words, data)| Ok((*words, data.to_vec())))
+            .collect(),
+        ..Fake::default()
+    })
+}
+
+fn sent(client: &mut Client<Fake>) -> Vec<(Words, Vec<u8>)> {
+    std::mem::take(&mut client.link_mut().sent)
+}
+
+fn h(raw: u32) -> Handle {
+    Handle::new(raw).unwrap()
+}
+
+const FILE: Metadata = Metadata {
+    kind: Kind::File,
+    size: 5,
+    modified: 9,
+};
+
+#[test]
+fn open_sends_the_path_and_returns_the_handle() {
+    let mut c = client(&[([0, 7, 1, 12], b"")]);
+    let flags = OpenFlags::WRITE.union(OpenFlags::CREATE);
+    assert_eq!(
+        c.open(b"notes/a.txt", flags),
+        Ok(Opened {
+            handle: h(7),
+            kind: Kind::File,
+            size: 12
+        })
+    );
+    assert_eq!(sent(&mut c), [([1, 17, 0, 0], b"notes/a.txt".to_vec())]);
+
+    let mut c = client(&[([0, 2, 2, 3], b"")]);
+    let opened = c.open(b"", OpenFlags::DIRECTORY).unwrap();
+    assert_eq!((opened.kind, opened.size), (Kind::Directory, 3));
+    assert_eq!(sent(&mut c), [([1, 8, 0, 0], vec![])]);
+}
+
+#[test]
+fn an_object_of_the_wrong_kind_is_not_accepted() {
+    // Un dossier rendu pour un fichier, et l'inverse.
+    let mut c = client(&[([0, 7, 2, 0], b""), ([0, 7, 1, 0], b"")]);
+    assert_eq!(c.open(b"a", OpenFlags::READ), Err(Error::Malformed));
+    assert_eq!(c.open(b"a", OpenFlags::DIRECTORY), Err(Error::Malformed));
+}
+
+#[test]
+fn a_refusal_a_dead_link_and_a_bad_reply_are_told_apart() {
+    let mut c = client(&[([3, 0, 0, 0], b"")]);
+    assert_eq!(
+        c.open(b"a", OpenFlags::READ),
+        Err(Error::Refused(Status::NotFound))
+    );
+
+    let mut c = client(&[]);
+    c.link_mut().replies.push_back(Err(42));
+    assert_eq!(c.sync(), Err(Error::Link(42)));
+
+    // État inconnu, refus qui porte autre chose, forme d'une autre réponse.
+    let mut c = client(&[
+        ([99, 0, 0, 0], b""),
+        ([3, 1, 0, 0], b""),
+        ([0, 1, 1, 0], b""),
+    ]);
+    assert_eq!(c.sync(), Err(Error::Malformed));
+    assert_eq!(c.sync(), Err(Error::Malformed));
+    assert_eq!(c.close(h(1)), Err(Error::Malformed));
+
+    // Longueur annoncée au-delà d'un message.
+    let mut c = client(&[([0, 257, 0, 0], b"")]);
+    c.link_mut().lie = Some(DATA_MAX + 1);
+    let mut buf = [0; 300];
+    assert_eq!(c.read(h(1), 0, &mut buf), Err(Error::Malformed));
+}
+
+#[test]
+fn an_unsendable_request_never_leaves() {
+    let mut c = client(&[]);
+    let long = [b'a'; 256];
+    assert_eq!(c.open(b"../a", OpenFlags::READ), Err(Error::Unsendable));
+    assert_eq!(c.open(b"/a", OpenFlags::READ), Err(Error::Unsendable));
+    assert_eq!(c.open(&long, OpenFlags::READ), Err(Error::Unsendable));
+    assert_eq!(c.open(b"a", OpenFlags::CREATE), Err(Error::Unsendable));
+    assert_eq!(c.stat_path(b"a//b"), Err(Error::Unsendable));
+    assert_eq!(c.make_dir(b""), Err(Error::Unsendable));
+    assert_eq!(c.remove(b"."), Err(Error::Unsendable));
+    assert_eq!(c.rename(b"a", b"..", false), Err(Error::Unsendable));
+    let mut name = [0; NAME_MAX];
+    assert_eq!(
+        c.next_entry(h(1), b"a/b", &mut name),
+        Err(Error::Unsendable)
+    );
+    let mut buf = [0; 16];
+    assert_eq!(
+        c.read(h(1), u64::MAX - 15, &mut buf),
+        Err(Error::Unsendable)
+    );
+    assert_eq!(c.write(h(1), u64::MAX, b"x"), Err(Error::Unsendable));
+    assert!(sent(&mut c).is_empty());
+}
+
+#[test]
+fn a_long_read_is_cut_into_messages() {
+    let a = [b'a'; 256];
+    let b = [b'b'; 256];
+    let mut c = client(&[
+        ([0, 256, 0, 0], &a),
+        ([0, 256, 0, 0], &b),
+        ([0, 88, 0, 0], &a[..88]),
+    ]);
+    let mut buf = [0; 600];
+    assert_eq!(c.read(h(4), 1000, &mut buf), Ok(600));
+    assert_eq!(&buf[..256], &a);
+    assert_eq!(&buf[256..512], &b);
+    assert_eq!(&buf[512..], &a[..88]);
+    assert_eq!(
+        sent(&mut c),
+        [
+            ([3, 4, 1000, 256], vec![]),
+            ([3, 4, 1256, 256], vec![]),
+            ([3, 4, 1512, 88], vec![]),
+        ]
+    );
+}
+
+#[test]
+fn a_short_read_is_the_end_of_the_file() {
+    let a = [b'a'; 256];
+    let mut c = client(&[([0, 256, 0, 0], &a), ([0, 10, 0, 0], &a[..10])]);
+    let mut buf = [0; 600];
+    assert_eq!(c.read(h(4), 0, &mut buf), Ok(266));
+    assert_eq!(sent(&mut c).len(), 2);
+
+    let mut c = client(&[([0, 0, 0, 0], b"")]);
+    assert_eq!(c.read(h(4), 0, &mut buf), Ok(0));
+    // Rien à lire : rien n'est demandé.
+    let mut c = client(&[]);
+    assert_eq!(c.read(h(4), 0, &mut []), Ok(0));
+    assert!(sent(&mut c).is_empty());
+}
+
+#[test]
+fn more_bytes_than_asked_are_refused() {
+    let mut c = client(&[([0, 5, 0, 0], b"abcde")]);
+    let mut buf = [0; 4];
+    assert_eq!(c.read(h(4), 0, &mut buf), Err(Error::Malformed));
+    assert_eq!(buf, [0; 4]);
+}
+
+#[test]
+fn a_long_write_is_cut_into_messages() {
+    let data: Vec<u8> = (0..600u32).map(|i| i as u8).collect();
+    let mut c = client(&[
+        ([0, 256, 0, 0], b""),
+        ([0, 256, 0, 0], b""),
+        ([0, 88, 0, 0], b""),
+    ]);
+    assert_eq!(c.write(h(4), 50, &data), Ok(()));
+    assert_eq!(
+        sent(&mut c),
+        [
+            ([4, 4, 50, 0], data[..256].to_vec()),
+            ([4, 4, 306, 0], data[256..512].to_vec()),
+            ([4, 4, 562, 0], data[512..].to_vec()),
+        ]
+    );
+    // Rien à écrire : rien n'est envoyé.
+    let mut c = client(&[]);
+    assert_eq!(c.write(h(4), 0, b""), Ok(()));
+    assert!(sent(&mut c).is_empty());
+}
+
+#[test]
+fn a_partial_write_is_refused() {
+    let mut c = client(&[([0, 2, 0, 0], b"")]);
+    assert_eq!(c.write(h(4), 0, b"abc"), Err(Error::Malformed));
+    let mut c = client(&[([0, 4, 0, 0], b"")]);
+    assert_eq!(c.write(h(4), 0, b"abc"), Err(Error::Malformed));
+    // Un refus au deuxième message arrête l'écriture.
+    let data = [0u8; 300];
+    let mut c = client(&[([0, 256, 0, 0], b""), ([9, 0, 0, 0], b"")]);
+    assert_eq!(
+        c.write(h(4), 0, &data),
+        Err(Error::Refused(Status::NoSpace))
+    );
+    assert_eq!(sent(&mut c).len(), 2);
+}
+
+#[test]
+fn a_listing_walks_forward_only() {
+    let mut c = client(&[
+        ([0, 1, 5, 9], b"b"),
+        ([0, 2, 0, 9], b"c"),
+        ([0, 0, 0, 0], b""),
+    ]);
+    let mut name = [0; NAME_MAX];
+    let first = c.next_entry(h(2), b"", &mut name).unwrap().unwrap();
+    assert_eq!(first, Entry { len: 1, meta: FILE });
+    assert_eq!(&name[..1], b"b");
+    let second = c.next_entry(h(2), b"b", &mut name).unwrap().unwrap();
+    assert_eq!(second.meta.kind, Kind::Directory);
+    assert_eq!(&name[..1], b"c");
+    assert_eq!(c.next_entry(h(2), b"c", &mut name), Ok(None));
+    assert_eq!(
+        sent(&mut c),
+        [
+            ([6, 2, 0, 0], vec![]),
+            ([6, 2, 0, 0], b"b".to_vec()),
+            ([6, 2, 0, 0], b"c".to_vec()),
+        ]
+    );
+
+    // Un service qui rend le même nom, ou un nom d'avant, ferait tourner
+    // un parcours sans fin : refusé.
+    let mut c = client(&[([0, 1, 0, 0], b"b"), ([0, 1, 0, 0], b"a")]);
+    assert_eq!(c.next_entry(h(2), b"b", &mut name), Err(Error::Malformed));
+    assert_eq!(c.next_entry(h(2), b"b", &mut name), Err(Error::Malformed));
+    // Le nom le plus long tient.
+    let long = [b'n'; NAME_MAX];
+    let mut c = client(&[([0, 1, 0, 0], &long)]);
+    let entry = c.next_entry(h(2), b"", &mut name).unwrap().unwrap();
+    assert_eq!(entry.len, NAME_MAX);
+    assert_eq!(name, long);
+}
+
+#[test]
+fn the_small_operations_send_exactly_their_message() {
+    let done: (Words, &[u8]) = ([0; 4], b"");
+    let mut c = client(&[
+        done,
+        done,
+        done,
+        done,
+        done,
+        ([0, 1, 5, 9], b""),
+        ([0, 1, 5, 9], b""),
+        ([0, 77, 0, 0], b""),
+    ]);
+    assert_eq!(c.close(h(3)), Ok(()));
+    assert_eq!(c.truncate(h(3), 100), Ok(()));
+    assert_eq!(c.make_dir(b"d/e"), Ok(()));
+    assert_eq!(c.rename(b"ab", b"c/d", true), Ok(()));
+    assert_eq!(c.remove(b"c/d"), Ok(()));
+    assert_eq!(c.stat(h(3)), Ok(FILE));
+    assert_eq!(c.stat_path(b"c"), Ok(FILE));
+    assert_eq!(c.sync(), Ok(77));
+    assert_eq!(
+        sent(&mut c),
+        [
+            ([2, 3, 0, 0], vec![]),
+            ([5, 3, 100, 0], vec![]),
+            ([8, 0, 0, 0], b"d/e".to_vec()),
+            ([9, 2, 1, 0], b"abc/d".to_vec()),
+            ([10, 0, 0, 0], b"c/d".to_vec()),
+            ([7, 3, 0, 0], vec![]),
+            ([7, 0, 0, 0], b"c".to_vec()),
+            ([11, 0, 0, 0], vec![]),
+        ]
+    );
+}
+
+#[test]
+fn a_reply_of_another_shape_is_refused_by_each_operation() {
+    // « Fait » là où un résultat est attendu se lit comme un genre ou une
+    // poignée nuls ; un résultat là où « fait » est attendu, de même.
+    let mut name = [0; NAME_MAX];
+    let mut buf = [0; 4];
+    let mut c = client(&[([0, 0, 0, 0], b"".as_slice()); 4]);
+    assert_eq!(c.open(b"a", OpenFlags::READ), Err(Error::Malformed));
+    assert_eq!(c.stat(h(1)), Err(Error::Malformed));
+    assert_eq!(c.stat_path(b"a"), Err(Error::Malformed));
+    assert_eq!(c.write(h(1), 0, b"a"), Err(Error::Malformed));
+    let mut c = client(&[([0, 1, 0, 0], b"".as_slice()); 6]);
+    assert_eq!(c.truncate(h(1), 0), Err(Error::Malformed));
+    assert_eq!(c.make_dir(b"a"), Err(Error::Malformed));
+    assert_eq!(c.rename(b"a", b"b", false), Err(Error::Malformed));
+    assert_eq!(c.remove(b"a"), Err(Error::Malformed));
+    assert_eq!(c.read(h(1), 0, &mut buf), Err(Error::Malformed));
+    assert_eq!(c.next_entry(h(1), b"", &mut name), Err(Error::Malformed));
+}

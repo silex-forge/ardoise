@@ -1,0 +1,275 @@
+//! Protocole de fichiers d'Ardoise (`SFS1`) entre le service et ses
+//! clients.
+//!
+//! Le service de fichiers est un processus isolé ; ses clients aussi. Ils
+//! se parlent par les messages de Basalte : le client appelle, le service
+//! répond aussitôt, quatre mots et au plus 256 octets dans chaque sens.
+//! Cette crate tient les deux côtés du protocole, sans aucun appel au
+//! noyau :
+//!
+//! - [`Request`] et [`Reply`] : chaque message, à l'octet, encodé et
+//!   décodé strictement ;
+//! - [`Client`] : ce qu'un programme appelle (ouvrir, lister, lire,
+//!   écrire, créer, renommer, supprimer, métadonnées, synchroniser), au-
+//!   dessus d'un [`Link`] de quelques lignes que le programme réalise.
+//!
+//! Chaque côté tient l'autre pour **hostile** : le service refuse toute
+//! demande qui n'est pas exacte, le client vérifie chaque mot d'une
+//! réponse avant d'en rendre quoi que ce soit, et aucune de ses boucles ne
+//! dépend de la bonne foi du service.
+//!
+//! Un client ne nomme jamais un objet hors du sous-arbre que sa capacité
+//! désigne : un chemin est relatif à ce sous-arbre, ne commence pas par
+//! `/` et ne contient ni `.` ni `..` ([`valid_path`]).
+//!
+//! La description mot par mot est dans `docs/design/protocole-fichiers.md`.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod client;
+mod path;
+mod wire;
+
+pub use client::{Client, Entry, Error, Link, Opened};
+pub use path::{components, split_last, valid_name, valid_path};
+pub use wire::{Expect, Reply, Request};
+
+/// Étiquette du protocole dans le mot `info` d'un message : `SFS1`.
+pub const LABEL: u32 = 0x5346_5331;
+/// Octets de données d'un message, au plus (ceux d'un message de Basalte).
+pub const DATA_MAX: usize = 256;
+/// Longueur d'un chemin, au plus.
+pub const PATH_MAX: usize = 255;
+/// Longueur d'un nom, au plus (celle du format d'Ardoise).
+pub const NAME_MAX: usize = 255;
+/// Poignées ouvertes par client, au plus.
+pub const HANDLES_MAX: usize = 16;
+
+/// Les quatre mots d'un message de Basalte.
+pub type Words = [u64; 4];
+
+/// Genre d'un objet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Fichier.
+    File,
+    /// Dossier.
+    Directory,
+}
+
+impl Kind {
+    /// Code dans un message.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::File => 1,
+            Self::Directory => 2,
+        }
+    }
+
+    /// Genre d'un code ; `None` s'il est inconnu.
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::File),
+            2 => Some(Self::Directory),
+            _ => None,
+        }
+    }
+}
+
+/// Poignée d'un fichier ou d'un dossier ouvert : un nombre non nul choisi
+/// par le service, qui ne vaut que pour le client qui l'a reçu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handle(u32);
+
+impl Handle {
+    /// La poignée `raw` ; `None` pour 0.
+    #[must_use]
+    pub const fn new(raw: u32) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
+    }
+
+    /// Le nombre.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// La poignée d'un mot de message ; `None` pour 0 ou au-delà de 32 bits.
+    pub(crate) fn from_word(word: u64) -> Option<Self> {
+        Self::new(u32::try_from(word).ok()?)
+    }
+}
+
+/// Métadonnées d'un objet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    /// Genre.
+    pub kind: Kind,
+    /// Octets (fichier) ou entrées (dossier).
+    pub size: u64,
+    /// Dernière modification, à l'horloge du service (ns).
+    pub modified: u64,
+}
+
+/// Drapeaux d'une ouverture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenFlags(u8);
+
+impl OpenFlags {
+    /// Lecture d'un fichier existant.
+    pub const READ: Self = Self(0);
+    /// Créer le fichier s'il manque (avec [`Self::WRITE`]).
+    pub const CREATE: Self = Self(1);
+    /// Avec [`Self::CREATE`] : refuser un nom déjà pris.
+    pub const EXCLUSIVE: Self = Self(2);
+    /// Vider le fichier (avec [`Self::WRITE`]).
+    pub const TRUNCATE: Self = Self(4);
+    /// Ouvrir un dossier, pour le lister ; seul.
+    pub const DIRECTORY: Self = Self(8);
+    /// Écrire dans le fichier.
+    pub const WRITE: Self = Self(16);
+
+    /// Tous les bits connus.
+    const ALL: u8 = 31;
+
+    /// Les drapeaux de `self` et de `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// `self` porte-t-il tous les drapeaux de `other` ?
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Les bits.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Une combinaison qui a un sens : un dossier s'ouvre seul, créer et
+    /// vider demandent d'écrire, l'exclusivité demande de créer.
+    #[must_use]
+    pub const fn coherent(self) -> bool {
+        if self.0 & !Self::ALL != 0 {
+            return false;
+        }
+        if self.contains(Self::DIRECTORY) {
+            return self.0 == Self::DIRECTORY.0;
+        }
+        let writes = self.contains(Self::WRITE);
+        let creates = self.contains(Self::CREATE);
+        (writes || !(creates || self.contains(Self::TRUNCATE)))
+            && (creates || !self.contains(Self::EXCLUSIVE))
+    }
+
+    /// Les drapeaux d'un mot de message ; `None` s'ils sont inconnus ou
+    /// incohérents.
+    pub(crate) fn from_word(word: u64) -> Option<Self> {
+        let flags = Self(u8::try_from(word).ok()?);
+        flags.coherent().then_some(flags)
+    }
+}
+
+/// Refus du service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Demande mal formée : opération inconnue, mot inutilisé non nul,
+    /// drapeaux incohérents, longueur hors bornes.
+    BadRequest,
+    /// Poignée nulle, inconnue, fermée, ou d'avant une relance du service.
+    BadHandle,
+    /// Objet ou nom absent.
+    NotFound,
+    /// Le nom existe déjà.
+    Exists,
+    /// Un dossier était attendu.
+    NotADirectory,
+    /// Un fichier était attendu.
+    NotAFile,
+    /// Le dossier n'est pas vide.
+    NotEmpty,
+    /// Nom ou chemin invalide.
+    InvalidName,
+    /// Le volume n'a plus la place.
+    NoSpace,
+    /// Le quota du domaine serait dépassé.
+    QuotaExceeded,
+    /// Le volume est en lecture seule.
+    ReadOnly,
+    /// Au-delà des limites du format, ou d'un décalage de 64 bits.
+    TooLarge,
+    /// Le client tient déjà [`HANDLES_MAX`] poignées.
+    TooManyHandles,
+    /// Ce client n'a pas ce droit : aucun sous-arbre ne lui est donné, ou
+    /// il est en lecture seule, ou la poignée n'est pas ouverte en
+    /// écriture.
+    Denied,
+    /// Le volume est abîmé à cet endroit ; le reste ne l'est pas.
+    Corrupted,
+    /// Le périphérique a échoué.
+    Io,
+    /// Travail ou mémoire plafonnés : la demande coûterait trop.
+    Limit,
+    /// Déplacement refusé : un dossier dans son propre sous-arbre, ou vers
+    /// un autre domaine de quota.
+    InvalidMove,
+}
+
+impl Status {
+    /// Code dans un message (jamais 0, qui dit « fait »).
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::BadRequest => 1,
+            Self::BadHandle => 2,
+            Self::NotFound => 3,
+            Self::Exists => 4,
+            Self::NotADirectory => 5,
+            Self::NotAFile => 6,
+            Self::NotEmpty => 7,
+            Self::InvalidName => 8,
+            Self::NoSpace => 9,
+            Self::QuotaExceeded => 10,
+            Self::ReadOnly => 11,
+            Self::TooLarge => 12,
+            Self::TooManyHandles => 13,
+            Self::Denied => 14,
+            Self::Corrupted => 15,
+            Self::Io => 16,
+            Self::Limit => 17,
+            Self::InvalidMove => 18,
+        }
+    }
+
+    /// Refus d'un code ; `None` s'il est inconnu (ou 0).
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            1 => Self::BadRequest,
+            2 => Self::BadHandle,
+            3 => Self::NotFound,
+            4 => Self::Exists,
+            5 => Self::NotADirectory,
+            6 => Self::NotAFile,
+            7 => Self::NotEmpty,
+            8 => Self::InvalidName,
+            9 => Self::NoSpace,
+            10 => Self::QuotaExceeded,
+            11 => Self::ReadOnly,
+            12 => Self::TooLarge,
+            13 => Self::TooManyHandles,
+            14 => Self::Denied,
+            15 => Self::Corrupted,
+            16 => Self::Io,
+            17 => Self::Limit,
+            18 => Self::InvalidMove,
+            _ => return None,
+        })
+    }
+}
