@@ -89,7 +89,10 @@ if [[ "$MODE" != "--miri-only" ]]; then
     # pas dans la porte : `scripts/services.sh`, `scripts/essai-fichiers.py`.
     step "services (fmt, clippy pour x86_64-unknown-none)"
     if [[ -f target/basalte/Cargo.toml ]]; then
-        cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle -p ardoised -p ardoise-witness -- --check
+        # `ext4d` embarque son disque d'essai : il faut l'avoir fabriqué.
+        [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
+        cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle -p ardoised \
+            -p ardoise-witness -p ext4d -p ext4-witness -- --check
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked --release --target x86_64-unknown-none --all-features -- -D warnings
     elif [[ "${REQUIRE_SERVICES:-0}" == 1 ]]; then

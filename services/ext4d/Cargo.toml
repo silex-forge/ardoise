@@ -1,0 +1,31 @@
+[package]
+name = "ext4d"
+description = "Service de fichiers ext4 en lecture seule, processus isolé sur Basalte : le même protocole SFS1 qu'ardoised, sur un disque embarqué tant que le protocole de blocs n'existe pas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ext4d"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Scénario : le disque embarqué a un journal à rejouer.
+essai-journal = []
+
+[dependencies]
+ardoise-core = { path = "../../crates/ardoise-core" }
+ardoise-ext4 = { path = "../../crates/ardoise-ext4" }
+ardoise-format = { path = "../../crates/ardoise-format" }
+ardoise-gpt = { path = "../../crates/ardoise-gpt" }
+ardoise-boucle = { path = "../boucle" }
+ardoise-rt = { path = "../rt" }
+ardoise-serve = { path = "../../crates/ardoise-serve" }
+basalte-sys = { path = "../../target/basalte/user/sys", features = ["alloc"] }
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 """Scénario QEMU du service de fichiers : sur Basalte, `ardoised` sert un
 client isolé, le témoin, qui tient la place de l'explorateur.
 
-Usage : essai-fichiers.py <partition de démarrage> <dossier de travail> [fichiers|mort]
+Usage : essai-fichiers.py <partition de démarrage> <dossier de travail> [fichiers|mort|ext4|ext4-journal]
 
 La partition vient de `scripts/services.sh fichiers` (avec
 `ardoised/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -17,6 +17,14 @@ peut rien nommer hors de son sous-arbre. Variante `mort` : le service
 meurt sur une demande convenue, son superviseur le relance, et le témoin
 constate que sa poignée d'avant est refusée et que le volume, en mémoire,
 est neuf.
+
+Variantes `ext4` et `ext4-journal` (partition de `scripts/services.sh ext4`,
+avec `ext4d/essai-journal` pour la seconde) : `ext4d`, qui ne reçoit que
+son point de réception, lit la table GPT d'un disque d'essai embarqué dans
+son binaire, monte sa partition ext4 faite par `mke2fs` et la sert en
+lecture seule au témoin, par le même protocole ; un volume dont le journal
+est à rejouer est refusé et rien n'est servi. Cela ne prouve pas la lecture
+d'un disque réel : aucun pilote de blocs n'est branché.
 
 Ce que cela ne prouve pas : un disque (aucun pilote de blocs n'existe
 encore, rien ne survit à l'arrêt ni à la mort du service), deux clients à
@@ -115,13 +123,70 @@ HOME = [
 ]
 
 
+ROOT = [
+    r"^ext4-witness: entry bonjour\.txt file 13$",
+    r"^ext4-witness: entry creux\.bin file 65539$",
+    r"^ext4-witness: entry dossier directory 0$",
+    r"^ext4-witness: entry lien link 11$",
+    r"^ext4-witness: entry lost\+found directory 0$",
+    r"^ext4-witness: listed 5 entries$",
+]
+
+
+def ext4(machine: Machine, variant: str) -> int:
+    """`ext4d` sert son disque d'essai (table GPT, partition ext4 de
+    `mke2fs`) au témoin ; variante `ext4-journal` : le volume a un journal à
+    rejouer, le service le refuse et ne sert rien."""
+    if variant == "ext4-journal":
+        machine.refused = ["panic", "ext4-witness: entry", "ext4d: serving"]
+        machine.expect(r"^ext4d: FAILED journal needs recovery, volume refused$")
+        # Refus définitif : relancé, le service refuserait le même disque.
+        machine.expect(r"^init: ext4 exited \(3\), not restarted$")
+        log = machine.log()
+        if log.count("ext4d: FAILED") != 1:
+            raise SystemExit(f"le service a été relancé\n{log[-3000:]}")
+        for line in ("ext4d: serving", "ext4-witness: entry", "ext4-witness: read", "panic",
+                     "restarting"):
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print("essai-fichiers (ext4-journal) : volume à journal à rejouer refusé, rien de servi")
+    else:
+        machine.expect(
+            r"^ext4d: partition 1, ext4 volume of 3008 KiB, blocks of 1024, checksums verified$")
+        at = machine.expect(r"^ext4d: serving, read-only$").end()
+        for line in ROOT:
+            at = machine.expect(line, at).end()
+        at = machine.expect(r"^ext4-witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
+        at = machine.expect(
+            r"^ext4-witness: read dossier/sous/profond\.txt, 8 bytes: au fond$", at).end()
+        at = machine.expect(r"^ext4-witness: link lien -> bonjour\.txt, not followed$", at).end()
+        at = machine.expect(
+            r"^ext4-witness: sparse file of 65539 bytes, hole read as zeros$", at).end()
+        at = machine.expect(r"^ext4-witness: nothing can be written$", at).end()
+        # Après les refus, le fichier se lit comme avant.
+        at = machine.expect(r"^ext4-witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
+        machine.expect(r"^ext4-witness: done$", at)
+        log = machine.log()
+        for line in ("FAILED", "panic", "crashed", "restarting"):
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print("essai-fichiers (ext4) : table GPT lue, partition ext4 montée, racine listée, "
+              "fichier, fichier profond, lien et fichier creux lus, aucune écriture acceptée")
+    for line in machine.log().splitlines():
+        if line.startswith(("ext4d: ", "ext4-witness: ", "init: ")):
+            print("  " + line)
+    return 0
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "fichiers"
-    if variant not in ("fichiers", "mort"):
+    if variant not in ("fichiers", "mort", "ext4", "ext4-journal"):
         raise SystemExit(f"variante inconnue : {variant}")
     machine = Machine(pathlib.Path(sys.argv[1]), work)
     try:
+        if variant.startswith("ext4"):
+            return ext4(machine, variant)
         machine.expect(r"^ardoised: memory volume of 8192 KiB formatted, nothing survives a restart$")
         machine.expect(r"^ardoised: serving home$")
         at = 0

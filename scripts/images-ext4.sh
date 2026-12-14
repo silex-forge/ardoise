@@ -5,8 +5,10 @@
 # versé au dépôt : les images se refont à l'identique à la demande.
 #
 # Usage : scripts/images-ext4.sh <dossier>   (par défaut target/ext4-images)
-# Résultat : <dossier>/arbre (la source, l'oracle des essais) et
-# <dossier>/<variante>.img ; <dossier>/pret marque une fabrication finie.
+# Résultat : <dossier>/arbre (la source, l'oracle des essais),
+# <dossier>/<variante>.img, et <dossier>/disque/ (disque à table GPT du
+# service `ext4d`, sain et à journal à rejouer) ; <dossier>/pret marque une
+# fabrication finie. Outils : e2fsprogs, util-linux (sfdisk), python3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/ext4-images}"
@@ -65,5 +67,47 @@ for image in "$out"/*.img; do
         exit 1
     }
 done
+
+# Disque d'essai du service `ext4d` : 4 Mio, table GPT faite par `sfdisk`,
+# une partition « système de fichiers Linux » à 1 Mio, formatée par
+# `mke2fs` à ce décalage. Un petit arbre : le binaire du service l'embarque.
+disk="$out/disque"
+mkdir -p "$disk/arbre/dossier/sous"
+printf 'bonjour ext4\n' >"$disk/arbre/bonjour.txt"
+printf 'au fond\n' >"$disk/arbre/dossier/sous/profond.txt"
+ln -s bonjour.txt "$disk/arbre/lien"
+python3 - "$disk/arbre/creux.bin" <<'PY'
+import sys
+# Fichier creux : un début, un trou jusqu'à 64 Kio, une fin.
+with open(sys.argv[1], "wb") as f:
+    f.write(b"debut")
+    f.seek(65536)
+    f.write(b"fin")
+PY
+find "$disk/arbre" -depth -exec touch -h -d '2026-12-13 12:00:00 UTC' {} +
+offset=1048576
+truncate -s 4M "$disk/disque.img"
+sfdisk --quiet "$disk/disque.img" <<'TABLE'
+label: gpt
+label-id: 5A5A5A5A-0000-4000-8000-0000000000D1
+start=2048, size=6016, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=5A5A5A5A-0000-4000-8000-0000000000D2, name=linux
+TABLE
+E2FSPROGS_FAKE_TIME=1797163200 mke2fs -q -F -t ext4 -b 1024 -L disque \
+    -U 5a5a5a5a-0000-4000-8000-00000000e4e6 \
+    -E "offset=$offset,hash_seed=5a5a5a5a-0000-4000-8000-00000000e4e5" \
+    -d "$disk/arbre" "$disk/disque.img" 3008k
+e2fsck -fn "$disk/disque.img?offset=$offset" >/dev/null 2>&1 || {
+    echo "disque d'essai refusé par e2fsck" >&2
+    exit 1
+}
+# Le même, tel qu'un système qui n'a pas démonté le volume le laisse : le
+# journal est à rejouer (`needs_recovery`). `ext4d` doit le refuser.
+cp "$disk/disque.img" "$disk/disque-journal.img"
+debugfs -w -R "feature needs_recovery" "$disk/disque-journal.img?offset=$offset" >/dev/null 2>&1
+features="$(debugfs -R "stats -h" "$disk/disque-journal.img?offset=$offset" 2>/dev/null || true)"
+[[ "$features" == *needs_recovery* ]] || {
+    echo "disque-journal.img : needs_recovery non posé" >&2
+    exit 1
+}
 touch "$out/pret"
 echo "images ext4 : $out"

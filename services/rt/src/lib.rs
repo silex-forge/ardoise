@@ -206,6 +206,9 @@ pub fn fail(name: &[u8], why: &[u8], code: u64) -> ! {
     basalte_sys::process_exit(code)
 }
 
+/// Code de sortie définitif de Basalte : le superviseur ne relance pas.
+pub use basalte_manifest::EXIT_DEFINITIVE;
+
 /// Code de sortie : appel au noyau refusé. Ce n'est pas le code définitif
 /// de Basalte (3) : le superviseur relance.
 pub const EXIT_KERNEL: u64 = 4;

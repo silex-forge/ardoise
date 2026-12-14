@@ -5,6 +5,8 @@
 # Usage : scripts/services.sh <manifeste sans extension> [fonctionnalité…]
 #   scripts/services.sh fichiers
 #   scripts/services.sh fichiers ardoised/essai-mort
+#   scripts/services.sh ext4
+#   scripts/services.sh ext4 ext4d/essai-journal
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau, image).
 #
@@ -27,6 +29,26 @@ manifest="$root/services/manifests/$name.silex"
     exit 1
 }
 
+# Les programmes de chaque manifeste.
+case "$name" in
+    fichiers) programs=(ardoised ardoise-witness) ;;
+    ext4)
+        programs=(ext4d ext4-witness)
+        # `ext4d` embarque son disque d'essai.
+        [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
+        ;;
+    *)
+        echo "manifeste sans liste de programmes : $name" >&2
+        exit 1
+        ;;
+esac
+packages=()
+image_programs=()
+for program in "${programs[@]}"; do
+    packages+=(-p "$program")
+    image_programs+=(--program "$program=$root/target/services/x86_64-unknown-none/release/$program")
+done
+
 scripts/basalte.sh
 out="$root/target/services"
 
@@ -36,18 +58,15 @@ sep=$'\x1f'
 CARGO_TARGET_DIR="$out" \
     CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
-    --target x86_64-unknown-none -p ardoised -p ardoise-witness \
+    --target x86_64-unknown-none "${packages[@]}" \
     ${features:+--features "$features"}
 
 work="$root/target/essai/$name"
 rm -rf "$work/esp"
 mkdir -p "$work/esp"
-bin="$out/x86_64-unknown-none/release"
 (
     cd target/basalte
-    cargo xtask image --manifest "$manifest" \
-        --program "ardoised=$bin/ardoised" \
-        --program "ardoise-witness=$bin/ardoise-witness" \
+    cargo xtask image --manifest "$manifest" "${image_programs[@]}" \
         --out "$work/boot.img"
     # Noyau aux appels de développement : les services écrivent au journal
     # par `debug_write`.
