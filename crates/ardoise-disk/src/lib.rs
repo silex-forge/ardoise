@@ -1,0 +1,341 @@
+//! Du disque au volume : ce qu'un service de fichiers fait d'un disque
+//! servi par un pilote de blocs.
+//!
+//! Le pilote sert un disque entier, par secteurs ([`Sectors`]). Ce crate en
+//! tire le périphérique de blocs de 4 096 octets que lisent Ardoise et
+//! ext4, borné à **une** partition choisie dans la table GPT par son type
+//! et, si on la donne, son étiquette ([`find`]).
+//!
+//! Deux règles de sécurité sont tenues par les types, pas par l'usage :
+//!
+//! - **ext4 ne s'écrit pas.** [`Area`] n'a aucun chemin d'écriture : il ne
+//!   demande au disque que [`Sectors`], qui ne sait que lire. Un service
+//!   écrit sur `Sectors` seul ne peut pas écrire, quel que soit le droit
+//!   que le pilote lui laisse.
+//! - **Ardoise n'écrit que chez elle.** Le seul périphérique inscriptible,
+//!   [`ArdoisePartition`], ne se construit que par [`ardoise_partition`] :
+//!   partition du type [`ARDOISE_VOLUME`], seule de son espèce (ou de son
+//!   étiquette), et déjà formatée Ardoise (un superbloc valide y est lu).
+//!   Une écriture hors de ses blocs est refusée avant le disque. Rien ici
+//!   ne formate : une partition vide n'est jamais écrite.
+//!
+//! Dans le doute, refus : deux partitions qui conviennent
+//! ([`DiskError::Ambiguous`]), une table abîmée, des secteurs d'une taille
+//! que le lecteur GPT ne connaît pas.
+//!
+//! `no_std`, sans `unsafe`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use ardoise_core::{BlockDevice, BlockDeviceMut, Filesystem, IoError};
+use ardoise_format::Block;
+use ardoise_gpt::{GptError, LINUX_FILESYSTEM, Partition};
+
+/// Taille du bloc des systèmes de fichiers, en octets.
+const BLOCK: u64 = 4096;
+
+/// Type de partition « volume Ardoise »
+/// (AD324926-5D8C-402A-98C8-372AA0E8EE4B), tel qu'il est rangé sur le
+/// disque.
+pub const ARDOISE_VOLUME: [u8; 16] = [
+    0x26, 0x49, 0x32, 0xAD, 0x8C, 0x5D, 0x2A, 0x40, 0x98, 0xC8, 0x37, 0x2A, 0xA0, 0xE8, 0xEE, 0x4B,
+];
+
+/// Un disque lu par secteurs entiers. C'est tout ce qu'un service en
+/// lecture seule demande à son pilote.
+pub trait Sectors {
+    /// Taille d'un secteur, en octets : 512, 1 024, 2 048 ou 4 096.
+    fn sector_bytes(&self) -> u32;
+    /// Nombre de secteurs.
+    fn sectors(&self) -> u64;
+    /// Lit dans `buf`, qui fait un nombre entier de secteurs, à partir du
+    /// secteur `lba`.
+    ///
+    /// # Errors
+    /// [`IoError`] : refus ou échec du pilote ; `buf` est alors quelconque.
+    fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), IoError>;
+}
+
+/// Un disque qui s'écrit.
+pub trait SectorsMut: Sectors {
+    /// Le pilote laisse-t-il écrire ? Un point d'appel en lecture seule
+    /// répond non.
+    fn writable(&self) -> bool;
+    /// Écrit `data`, un nombre entier de secteurs, à partir de `lba`.
+    ///
+    /// # Errors
+    /// [`IoError`] : ce que le disque a écrit est alors inconnu.
+    fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), IoError>;
+    /// Fait écrire au disque ce qu'il garde en cache.
+    ///
+    /// # Errors
+    /// [`IoError`].
+    fn flush(&mut self) -> Result<(), IoError>;
+    /// Le disque sait-il rendre ses écritures durables (`flush` honoré) ?
+    fn durable(&self) -> bool;
+}
+
+impl<S: Sectors + ?Sized> Sectors for &S {
+    fn sector_bytes(&self) -> u32 {
+        (**self).sector_bytes()
+    }
+    fn sectors(&self) -> u64 {
+        (**self).sectors()
+    }
+    fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        (**self).read(lba, buf)
+    }
+}
+
+/// Pourquoi le disque ne donne pas de volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskError {
+    /// Le disque annonce une taille de secteur ou un nombre de secteurs
+    /// impossibles, ou la zone demandée n'est pas dedans.
+    Geometry,
+    /// Secteurs d'une autre taille que 512 octets : la table n'est pas lue.
+    SectorSize,
+    /// La table de partitions est refusée.
+    Table(GptError),
+    /// Aucune partition de ce type (et de cette étiquette).
+    NoPartition,
+    /// Plusieurs partitions conviennent : aucune n'est prise.
+    Ambiguous,
+    /// La partition n'est pas formatée Ardoise.
+    NotArdoise,
+    /// Le pilote ne laisse pas écrire.
+    ReadOnly,
+}
+
+/// Une zone d'un disque, lue par blocs de 4 096 octets. **Aucune
+/// écriture** : ce type ne demande au disque que de lire.
+///
+/// Une zone qui ne finit pas sur un bloc entier a un dernier bloc partiel,
+/// dont la fin se lit comme des zéros : rien n'est lu hors de la zone.
+#[derive(Debug)]
+pub struct Area<S> {
+    disk: S,
+    /// Premier secteur de la zone.
+    first: u64,
+    /// Secteurs de la zone.
+    count: u64,
+    /// Octets d'un secteur.
+    sector: u64,
+}
+
+impl<S: Sectors> Area<S> {
+    /// La zone de `bytes` octets qui commence à l'octet `first_byte` du
+    /// disque.
+    ///
+    /// # Errors
+    /// [`DiskError::Geometry`] : géométrie impossible, zone vide, qui ne
+    /// tombe pas sur des secteurs entiers ou qui sort du disque.
+    pub fn new(disk: S, first_byte: u64, bytes: u64) -> Result<Self, DiskError> {
+        let sector = u64::from(disk.sector_bytes());
+        if !matches!(sector, 512 | 1024 | 2048 | 4096) {
+            return Err(DiskError::Geometry);
+        }
+        let total = disk.sectors();
+        if total == 0 || total > (u64::MAX >> 1).checked_div(sector).unwrap_or(0) {
+            return Err(DiskError::Geometry);
+        }
+        if bytes == 0 || !first_byte.is_multiple_of(sector) || !bytes.is_multiple_of(sector) {
+            return Err(DiskError::Geometry);
+        }
+        let (Some(first), Some(count)) =
+            (first_byte.checked_div(sector), bytes.checked_div(sector))
+        else {
+            return Err(DiskError::Geometry);
+        };
+        match first.checked_add(count) {
+            Some(end) if end <= total => Ok(Self {
+                disk,
+                first,
+                count,
+                sector,
+            }),
+            _ => Err(DiskError::Geometry),
+        }
+    }
+
+    /// Le disque entier.
+    ///
+    /// # Errors
+    /// [`DiskError::Geometry`].
+    pub fn whole(disk: S) -> Result<Self, DiskError> {
+        let bytes = disk
+            .sectors()
+            .checked_mul(u64::from(disk.sector_bytes()))
+            .ok_or(DiskError::Geometry)?;
+        Self::new(disk, 0, bytes)
+    }
+
+    /// Taille de la zone, en octets.
+    pub fn bytes(&self) -> u64 {
+        // Tient dans 63 bits : vérifié à la construction.
+        self.count.saturating_mul(self.sector)
+    }
+
+    /// Premier octet de la zone sur le disque.
+    pub fn first_byte(&self) -> u64 {
+        self.first.saturating_mul(self.sector)
+    }
+
+    /// Rend le disque.
+    pub fn into_disk(self) -> S {
+        self.disk
+    }
+
+    /// Les secteurs du bloc `index` qui sont dans la zone : premier secteur
+    /// sur le disque, et nombre.
+    fn span(&self, index: u64) -> Option<(u64, u64)> {
+        let per_block = BLOCK.checked_div(self.sector)?;
+        let start = index.checked_mul(per_block)?;
+        if start >= self.count {
+            return None;
+        }
+        Some((
+            self.first.checked_add(start)?,
+            per_block.min(self.count.checked_sub(start)?),
+        ))
+    }
+}
+
+impl<S: Sectors> BlockDevice for Area<S> {
+    fn block_count(&self) -> u64 {
+        self.bytes().div_ceil(BLOCK)
+    }
+
+    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
+        let (lba, sectors) = self.span(index).ok_or(IoError)?;
+        let len = usize::try_from(sectors.saturating_mul(self.sector)).map_err(|_| IoError)?;
+        let (inside, outside) = buf.split_at_mut(len);
+        outside.fill(0);
+        self.disk.read(lba, inside)
+    }
+}
+
+/// La partition qui convient, seule de son espèce : type `kind` et, si
+/// `label` est donnée, ce nom exact.
+///
+/// # Errors
+/// [`DiskError`] ; deux partitions qui conviennent sont
+/// [`DiskError::Ambiguous`], jamais « la première ».
+pub fn find<S: Sectors>(
+    disk: &S,
+    kind: &[u8; 16],
+    label: Option<&str>,
+) -> Result<Partition, DiskError> {
+    if disk.sector_bytes() != 512 {
+        return Err(DiskError::SectorSize);
+    }
+    let whole = Area::whole(disk)?;
+    let table = ardoise_gpt::read(&whole).map_err(DiskError::Table)?;
+    let mut found = None;
+    for partition in table {
+        if partition.type_guid != *kind || !label.is_none_or(|label| named(&partition, label)) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(DiskError::Ambiguous);
+        }
+        found = Some(partition);
+    }
+    found.ok_or(DiskError::NoPartition)
+}
+
+/// Le nom de la partition est-il exactement `label` ?
+fn named(partition: &Partition, label: &str) -> bool {
+    let mut name = partition.name.iter().copied();
+    let same = label.encode_utf16().all(|unit| name.next() == Some(unit));
+    same && name.all(|unit| unit == 0)
+}
+
+/// La partition « système de fichiers Linux » du disque, en lecture seule.
+/// Que ce soit bien de l'ext4 lisible, le montage le dira.
+///
+/// # Errors
+/// [`DiskError`].
+pub fn linux_area<S: Sectors>(disk: S, label: Option<&str>) -> Result<Area<S>, DiskError> {
+    let partition = find(&disk, &LINUX_FILESYSTEM, label)?;
+    Area::new(disk, partition.first_byte, partition.bytes)
+}
+
+/// La partition Ardoise d'un disque, seul périphérique inscriptible de ce
+/// crate. Elle ne se construit que par [`ardoise_partition`].
+#[derive(Debug)]
+pub struct ArdoisePartition<S> {
+    area: Area<S>,
+    /// Blocs entiers de la partition.
+    blocks: u64,
+}
+
+impl<S: Sectors> ArdoisePartition<S> {
+    /// Premier octet de la partition sur le disque.
+    pub fn first_byte(&self) -> u64 {
+        self.area.first_byte()
+    }
+
+    /// Rend le disque.
+    pub fn into_disk(self) -> S {
+        self.area.into_disk()
+    }
+}
+
+impl<S: Sectors> BlockDevice for ArdoisePartition<S> {
+    fn block_count(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
+        if index >= self.blocks {
+            return Err(IoError);
+        }
+        self.area.read_block(index, buf)
+    }
+}
+
+impl<S: SectorsMut> BlockDeviceMut for ArdoisePartition<S> {
+    fn write_block(&mut self, index: u64, data: &Block) -> Result<(), IoError> {
+        // La borne d'abord : hors de la partition, le disque n'entend rien.
+        if index >= self.blocks {
+            return Err(IoError);
+        }
+        let (lba, _) = self.area.span(index).ok_or(IoError)?;
+        self.area.disk.write(lba, data)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.area.disk.flush()
+    }
+
+    fn durable(&self) -> bool {
+        self.area.disk.durable()
+    }
+}
+
+/// La partition Ardoise du disque, pour y écrire : du type
+/// [`ARDOISE_VOLUME`], seule à convenir, et déjà formatée (un superbloc
+/// Ardoise valide y est lu avant de la rendre). Rien n'est écrit ici.
+///
+/// # Errors
+/// [`DiskError::ReadOnly`] si le pilote ne laisse pas écrire,
+/// [`DiskError::NotArdoise`] si la partition ne porte pas un volume
+/// Ardoise, et les refus de [`find`].
+pub fn ardoise_partition<S: SectorsMut>(
+    disk: S,
+    label: Option<&str>,
+) -> Result<ArdoisePartition<S>, DiskError> {
+    if !disk.writable() {
+        return Err(DiskError::ReadOnly);
+    }
+    let partition = find(&disk, &ARDOISE_VOLUME, label)?;
+    let area = Area::new(disk, partition.first_byte, partition.bytes)?;
+    let blocks = area.bytes() / BLOCK;
+    let partition = ArdoisePartition { area, blocks };
+    if Filesystem::mount(&partition).is_err() {
+        return Err(DiskError::NotArdoise);
+    }
+    Ok(partition)
+}

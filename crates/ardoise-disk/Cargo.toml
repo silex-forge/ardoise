@@ -1,0 +1,19 @@
+[package]
+name = "ardoise-disk"
+description = "Du disque au volume : partition choisie dans la table GPT par son type et son étiquette, ext4 sans aucun chemin d'écriture, Ardoise en écriture dans sa seule partition formatée"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ardoise-core = { path = "../ardoise-core" }
+ardoise-format = { path = "../ardoise-format" }
+ardoise-gpt = { path = "../ardoise-gpt" }
+
+[dev-dependencies]
+ardoise-ext4 = { path = "../ardoise-ext4" }
+
+[lints]
+workspace = true

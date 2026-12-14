@@ -33,6 +33,12 @@ with open(os.path.join(root, "creux.bin"), "wb") as f:
     f.write(b"debut")
     f.seek(1 << 20)
     f.write(b"fin")
+# Fichier morcelé : six morceaux de 16 Kio séparés par autant de trous,
+# donc plus d'étendues que l'inode n'en loge (un arbre de profondeur 1).
+with open(os.path.join(root, "morcele.bin"), "wb") as f:
+    for k in range(6):
+        f.seek(k * 32768)
+        f.write(bytes((i * 13 + k) % 251 + 1 for i in range(16384)))
 os.symlink("bonjour.txt", os.path.join(root, "lien"))
 os.symlink("dossier/sous/" + "x" * 80 + "/profond.txt", os.path.join(root, "lien-long"))
 os.makedirs(os.path.join(root, "grand"))
@@ -48,19 +54,28 @@ find "$out/arbre" -depth -exec touch -h -d '2026-12-13 12:00:00 UTC' {} +
 make() {
     name="$1"
     shift
-    truncate -s 16M "$out/$name.img"
+    truncate -s "${size:-16M}" "$out/$name.img"
     E2FSPROGS_FAKE_TIME=1797163200 mke2fs -q -F -t ext4 -L "$name" \
         -U 5a5a5a5a-0000-4000-8000-00000000e4e4 -E hash_seed=5a5a5a5a-0000-4000-8000-00000000e4e5 \
         -d "$out/arbre" "$@" "$out/$name.img"
 }
-make defaut -b 4096 -I 256
+# Graine de somme rangée au superbloc, dite : le défaut varie d'une
+# version de mke2fs à l'autre.
+make defaut -b 4096 -I 256 -O metadata_csum_seed
 # Index des grands dossiers (htree) : `mke2fs -d` range linéairement,
 # `e2fsck -D` les indexe.
 E2FSPROGS_FAKE_TIME=1797163200 e2fsck -fyD "$out/defaut.img" >/dev/null 2>&1 || [[ $? -le 1 ]]
-make petit -b 1024 -I 128
+# Sans graine de somme rangée : la graine se calcule de l'identifiant.
+make petit -b 1024 -I 128 -O '^metadata_csum_seed'
 make sanssomme -b 4096 -I 256 -O '^metadata_csum,^64bit'
 make enligne -b 4096 -I 256 -O inline_data
-make sansjournal -b 2048 -I 256 -O '^has_journal'
+# Sans genre dans les entrées de dossier (`filetype`).
+make sansjournal -b 2048 -I 256 -O '^has_journal,^filetype'
+# Pour les essais qui abîment un champ précis sans somme à refaire : données
+# en ligne sans sommes ; et 40 Mio à blocs de 1 Kio, 64 bits, sans sommes
+# (plus de 32 768 blocs : la plus longue étendue y tient).
+make enligne-nue -b 4096 -I 256 -O 'inline_data,^metadata_csum'
+size=40M make vaste -b 1024 -I 256 -O '64bit,^metadata_csum'
 for image in "$out"/*.img; do
     e2fsck -fn "$image" >/dev/null 2>&1 || {
         echo "image refusée par e2fsck : $image" >&2

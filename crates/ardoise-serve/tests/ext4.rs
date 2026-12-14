@@ -105,6 +105,7 @@ fn an_ext4_volume_is_explored_through_the_protocol() {
             ("lien", Kind::Link, 11),
             ("lien-long", Kind::Link, 105),
             ("lost+found", Kind::Directory, 0),
+            ("morcele.bin", Kind::File, 180_224),
             ("moyen.txt", Kind::File, 100),
             ("vide", Kind::File, 0),
         ];

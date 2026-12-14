@@ -805,6 +805,40 @@ superbloc de la génération courante, réécrite depuis la copie saine. Il n'y
 a pas de redondance des données à ce jalon : une étendue abîmée est
 signalée, pas réparée.
 
+### 6.3 Du disque au volume (`ardoise-disk`)
+
+Un pilote de blocs sert un disque entier, par secteurs. Entre lui et un
+système de fichiers, `ardoise-disk` tient deux règles par ses types, pour
+qu'aucun service ne puisse les oublier :
+
+- **ext4 ne s'écrit pas.** `Area`, la zone lue par blocs de 4 096 octets,
+  ne demande au disque que le trait `Sectors`, qui ne sait que lire.
+  `ext4d` écrit sur ce seul trait n'a aucun chemin d'écriture, même si le
+  pilote lui en laissait le droit ; ce droit, il ne le recevra pas non
+  plus (point d'appel du relais en lecture seule du protocole de blocs).
+  Deux barrières, dont une ne dépend pas de l'assemblage.
+- **Ardoise n'écrit que chez elle.** Le seul périphérique inscriptible,
+  `ArdoisePartition`, n'a pas de constructeur public : il sort de
+  `ardoise_partition`, qui exige un pilote ouvert en écriture, une
+  partition du type `ARDOISE_VOLUME`
+  (`AD324926-5D8C-402A-98C8-372AA0E8EE4B`) seule à convenir (ou seule de
+  son étiquette), et un volume Ardoise valide déjà dedans (superbloc lu
+  et vérifié, taille annoncée dans la partition). Une écriture hors de
+  ses blocs entiers est refusée avant le disque. Rien ici ne formate :
+  une partition vide, ou qui porte autre chose, n'est jamais écrite ;
+  formater est un geste à part, voulu, qui n'existe pas encore.
+
+Dans le doute, refus : deux partitions qui conviennent (`Ambiguous`,
+jamais « la première »), table abîmée, secteurs d'une autre taille que
+512 octets (le lecteur GPT ne les connaît pas), géométrie impossible.
+
+Le trait `Sectors` est taillé sur le brouillon du protocole de blocs de
+Quartz (secteurs de 512 à 4 096 octets, lecture et écriture par plages de
+secteurs, vidage des caches, drapeau « inscriptible ») ; ce protocole
+n'est pas annoncé, et son adaptateur — une trentaine de lignes dans chaque
+service — n'est pas écrit. Les essais jouent contre un faux service de
+blocs sur l'hôte, qui compte ce qu'il entend.
+
 ## 7. Lecture : invariants vérifiés et travail borné
 
 - Chaque opération reçoit un **budget** de blocs lus (`Budget`) ; chaque

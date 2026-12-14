@@ -77,7 +77,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.10.2 — Ardoise lit aussi le disque d'un autre : `ardoise-ext4`, lecteur ext4 en lecture seule (aucune écriture possible par son type, journal jamais rejoué : un volume qui en a besoin est refusé), et `ardoise-gpt`, servis par le même protocole de fichiers ; `ext4d` les sert dans Silex sous QEMU, sur un disque d'essai embarqué dans son binaire (aucun pilote de blocs n'est branché : aucun disque réel lu). Ardoise tourne dans Silex : `ardoised`, processus isolé sur Basalte, formate un volume en mémoire et sert par messages un client isolé qui liste, lit, crée, écrit, renomme, supprime et valide dans le seul sous-arbre qu'il reçoit ; tué, le service est relancé par `init` (deux scénarios QEMU). Le volume est en mémoire : rien ne survit à l'arrêt ni à la mort du service, faute de pilote de disque. Rien n'est prouvé sur matériel réel. Les services écrivent par leur journal (`caps = [log]`) et les scénarios tournent sur un noyau livré. Jalon A.2 clos ; de la relecture n° 2 restent S1 (allocation sur un grand volume fragmenté : analysée, ni mesurée ni corrigée) et la campagne de mutations de `write.rs`, jamais lancée ; M3, M4 et S3 sont des limites, dites plus bas. Ce qui n'est pas prouvé est dit ci-dessous.**
+**0.11.0 — Un client remplace le contenu d'un fichier d'un coup (`Client::replace` : l'ancien contenu, ou le nouveau en entier, jamais un fichier vidé par une écriture refusée en route). Le chemin du disque au volume est écrit et essayé sur l'hôte (`ardoise-disk` : ext4 sans aucun chemin d'écriture, Ardoise en écriture dans sa seule partition formatée, choisie par type et étiquette dans la table GPT), mais branché sur rien : le protocole de blocs de Quartz n'est pas annoncé. Ardoise lit aussi le disque d'un autre : `ardoise-ext4`, lecteur ext4 en lecture seule (aucune écriture possible par son type, journal jamais rejoué : un volume qui en a besoin est refusé), et `ardoise-gpt`, servis par le même protocole de fichiers ; `ext4d` les sert dans Silex sous QEMU, sur un disque d'essai embarqué dans son binaire (aucun pilote de blocs n'est branché : aucun disque réel lu). Ardoise tourne dans Silex : `ardoised`, processus isolé sur Basalte, formate un volume en mémoire et sert par messages un client isolé qui liste, lit, crée, écrit, renomme, supprime et valide dans le seul sous-arbre qu'il reçoit ; tué, le service est relancé par `init` (deux scénarios QEMU). Le volume est en mémoire : rien ne survit à l'arrêt ni à la mort du service, faute de pilote de disque. Sur matériel réel : `ardoised` a été vu tourner dans Silex 0.22.0 sur un portable du commerce, seule machine essayée (un dossier et un fichier créés depuis l'explorateur, dans le volume en mémoire) ; aucun disque réel n'a été lu ni écrit, et `ext4d` n'y a pas été essayé. Les services écrivent par leur journal (`caps = [log]`) et les scénarios tournent sur un noyau livré. Jalon A.2 clos ; de la relecture n° 2 restent S1 (allocation sur un grand volume fragmenté : analysée, ni mesurée ni corrigée) et la campagne de mutations de `write.rs`, jamais lancée ; celles d'`ardoise-gpt`, d'`ardoise-ext4` et d'`ardoise-disk` sont menées à terme, sans manqué ; M3, M4 et S3 sont des limites, dites plus bas. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
@@ -92,6 +92,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 | **`ardoised` sur Basalte** (`services/`) : processus qui ne reçoit que son point de réception, volume de 8 Mio en mémoire formaté au démarrage avec des fichiers d'accueil, dossier `home` donné aux appelants que le manifeste autorise, `system` à personne ; scénarios QEMU `fichiers` et `mort`, vus rouges sous quatre défauts du service | un volume sur disque (le pilote de blocs n'existe pas encore) : rien ne survit à l'arrêt ; un droit par client (tous reçoivent `home`) ; deux clients à la fois sous QEMU ; matériel réel |
 | **ext4 en lecture seule** (`ardoise-ext4`) : superbloc, groupes 64 bits et `flex_bg`, inodes, arbres d'étendues, dossiers linéaires et `htree`, liens, fichiers creux, `inline_data`, sommes `metadata_csum` vérifiées, fonctionnalité inconnue refusée ; table **GPT** (`ardoise-gpt`) ; servi par le protocole `SFS1` (`Ext4Volume`) ; cinq images de `mke2fs` relues à l'identique, volumes abîmés parcourus sous budget, cibles de fuzzing `ext4` et `gpt` | rejeu du journal (un volume pas démonté proprement est refusé) ; écriture ext4 (aucune, par construction) ; mutations et Miri d'`ardoise-ext4` ; un disque réel |
 | **`ext4d` sur Basalte** : table GPT, partition ext4 de `mke2fs`, servie en lecture seule à un client isolé ; scénarios QEMU `ext4` et `ext4-journal` (volume à journal à rejouer refusé, service non relancé), vus rouges sous quatre défauts | un vrai disque (`ext4d` lit un disque embarqué, faute de protocole de blocs) ; choix de la partition  |
+| **du disque au volume** (`ardoise-disk`) : partition choisie dans la table GPT par type et étiquette, refus si deux conviennent ; ext4 par un type sans écriture ; Ardoise en écriture dans sa seule partition déjà formatée, bornée à ses blocs ; essais contre un faux service de blocs qui compte ce qu'il entend | le brancher : adaptateur vers le protocole de blocs de Quartz (non annoncé), `ardoised` et `ext4d` sur un vrai disque ; formater une partition (geste à part, pas écrit) ; secteurs de 4 096 octets pour la table |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
 
 ## Essayer en trois commandes
@@ -207,6 +208,7 @@ pour le cœur de l'écriture en 0.3.3), tests de mutation, fuzzing.
 ./check.sh            # fmt, clippy, tests, doc, no_std, aucun C, lecteur indépendant, fuzzing court, Miri
 ./check.sh --no-miri  # sans Miri
 scripts/mutations.sh ardoise-format                        # campagne de mutations
+scripts/mutations.sh ardoise-ext4                          # de même : ardoise-gpt, ardoise-disk
 scripts/mutations-ecriture.sh validation commit.rs scrub.rs tree.rs   # mutations de l'écriture, jugées aussi par ardoise-sim
 cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- image --seconds 60  # fuzzing d'images hostiles
 cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- write --seconds 60  # écriture contre le modèle de référence
@@ -230,6 +232,7 @@ python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendan
 | — | 0.7.0 | Silex (QEMU) | `ardoised` sur un volume en mémoire, lecture et écriture, relance (fait, en avance) |
 | — | 0.8.0 | hôte | ext4 en lecture seule et GPT, servis par le même protocole (fait, à la demande de l'explorateur) |
 | — | 0.9.0 | Silex (QEMU) | `ext4d`, ext4 en lecture seule sur un disque embarqué (fait) ; sur un vrai disque : attend le protocole de blocs |
+| — | 0.11.0 | hôte | du disque au volume (`ardoise-disk`), contre un faux service de blocs (fait) |
 | A.4 | à venir | Silex | service `fs` en lecture sur un disque (attend le protocole de blocs de Quartz) |
 | A.5 | à venir | Silex | service `fs` en écriture |
 | A.6 | à venir | hôte puis Silex | instantanés |
@@ -237,9 +240,11 @@ python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendan
 ## Documentation
 
 - [Conception](docs/design/conception.md) — frontière, menace, état de
-  l'art, **format v2 à l'octet**, décisions.
+  l'art, **format v2 à l'octet**, décisions. Son § 6.3 : du disque au
+  volume, ce qui s'écrit et ce qui ne s'écrit jamais.
 - [Protocole de fichiers](docs/design/protocole-fichiers.md) — ce que se
-  disent le service et ses clients, mot par mot.
+  disent le service et ses clients, mot par mot. Son § 5.1 : ce qu'un
+  éditeur de texte y trouve pour enregistrer.
 - [Questions ouvertes](docs/design/questions-ouvertes.md).
 - [Plans des jalons](docs/plans/00-regles-communes.md).
 - [Journal des versions](CHANGELOG.md).

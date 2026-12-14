@@ -1,7 +1,14 @@
 //! Le client : ce qu'un programme appelle.
 
 use crate::wire::{Reply, Request};
-use crate::{DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, Status, Words};
+use crate::{DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, Status, Words};
+
+/// Ce que [`Client::replace`] ajoute au chemin pour nommer le fichier d'à
+/// côté où il écrit le nouveau contenu.
+pub const REPLACE_SUFFIX: &[u8] = b".~sfs";
+/// Plus long chemin que [`Client::replace`] accepte : lui et le chemin du
+/// fichier d'à côté tiennent ensemble dans les 256 octets d'un renommage.
+pub const REPLACE_PATH_MAX: usize = 125;
 
 /// Le transport d'un client : un appel au service, et sa réponse.
 ///
@@ -285,6 +292,62 @@ impl<L: Link> Client<L> {
     /// [`Status::Exists`], [`Status::InvalidMove`]…
     pub fn rename(&mut self, from: &[u8], to: &[u8], replace: bool) -> Result<(), Error<L::Error>> {
         self.perform(&Request::Rename { from, to, replace })
+    }
+
+    /// Remplace d'un coup le contenu du fichier `path` par `data`, ou le
+    /// crée : le nom désigne l'ancien contenu jusqu'à ce que le nouveau soit
+    /// écrit en entier, puis le nouveau. Jamais un fichier vide ou à moitié
+    /// écrit, quoi qu'il arrive en route (volume plein, service tué, client
+    /// tué).
+    ///
+    /// Le nouveau contenu est écrit dans un fichier d'à côté, `path` suivi
+    /// de [`REPLACE_SUFFIX`], que le service renomme ensuite par-dessus
+    /// `path`. Après un refus, ce fichier est retiré ; si le transport
+    /// meurt, il reste, et le prochain remplacement du même fichier le
+    /// reprend. Rien n'est validé ici : [`Client::sync`] rend durable.
+    ///
+    /// Deux clients qui remplacent le **même** fichier au même moment ne
+    /// sont pas départagés (l'un peut échouer, ou installer le contenu de
+    /// l'autre).
+    ///
+    /// # Errors
+    /// [`Error::Unsendable`] si `path` est vide ou fait plus de
+    /// [`REPLACE_PATH_MAX`] octets (les deux chemins du renommage tiennent
+    /// dans un message) ; sinon l'erreur de l'étape qui a échoué, l'ancien
+    /// contenu étant intact.
+    pub fn replace(&mut self, path: &[u8], data: &[u8]) -> Result<(), Error<L::Error>> {
+        if path.is_empty() || path.len() > REPLACE_PATH_MAX {
+            return Err(Error::Unsendable);
+        }
+        let mut buffer = [0u8; PATH_MAX];
+        let len = path.len().saturating_add(REPLACE_SUFFIX.len());
+        let temp = buffer.get_mut(..len).ok_or(Error::Unsendable)?;
+        let (head, tail) = temp.split_at_mut(path.len());
+        head.copy_from_slice(path);
+        tail.copy_from_slice(REPLACE_SUFFIX);
+        let temp = &*temp;
+
+        let fresh = OpenFlags::WRITE
+            .union(OpenFlags::CREATE)
+            .union(OpenFlags::EXCLUSIVE);
+        let opened = match self.open(temp, fresh) {
+            // Reste d'un remplacement mort en route : repris.
+            Err(Error::Refused(Status::Exists)) => {
+                self.remove(temp)?;
+                self.open(temp, fresh)?
+            }
+            other => other?,
+        };
+        let written = self
+            .write(opened.handle, 0, data)
+            .and_then(|()| self.close(opened.handle))
+            .and_then(|()| self.rename(temp, path, true));
+        if written.is_err() {
+            // Au mieux : si le transport est mort, rien ne part.
+            let _ = self.close(opened.handle);
+            let _ = self.remove(temp);
+        }
+        written
     }
 
     /// Supprime le fichier ou le dossier vide `path`.

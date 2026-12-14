@@ -166,6 +166,80 @@ ne dit si la demande a eu un effet), `Refused(Status)`, `Malformed` (la
 réponse n'est pas du protocole), `Unsendable` (la demande n'est pas
 partie).
 
+### 5.1 Ce qu'un éditeur de texte y trouve
+
+Tout ce qu'il faut pour enregistrer un document est dans la version 1, et
+tenu par un essai contre un tampon tenu à côté
+(`an_editor_saves_a_document_piece_by_piece`, `ardoise-serve`) :
+
+- **écrire une partie** : `écrire` à n'importe quel décalage ne touche que
+  ces octets ; à cheval sur la fin, le fichier s'allonge ; au-delà de la
+  fin, l'intervalle se lit comme des zéros ;
+- **tailler** : raccourcir ôte la fin, qui ne revient pas si l'on
+  rallonge (des zéros) ; `TRUNCATE` à l'ouverture vide le fichier ;
+- **synchroniser** : rend la génération validée, qui croît à chaque
+  validation qui a quelque chose à valider ;
+- **remplacer d'un coup** : voir § 5.2.
+
+Ce qu'il n'y trouve pas : une écriture de plus de 256 octets en un message
+(le client coupe : 100 Kio font 400 appels, et un refus en cours de route
+laisse le début écrit) ; un verrou entre deux clients du même fichier ; une
+synchronisation d'un seul fichier (elle valide tout).
+
+### 5.2 Remplacer un contenu entier : `Client::replace`
+
+**Qui enregistre un document entier n'ouvre pas son fichier avec
+`TRUNCATE`** : le fichier serait vide dès l'ouverture, et une écriture
+refusée ou coupée ensuite (volume plein, service tué) le laisserait vide
+ou à moitié écrit. C'est une perte de données, et le protocole ne peut
+pas la rattraper après coup.
+
+```rust
+client.replace(b"notes/a.txt", contenu)?;   // l'ancien, ou le nouveau en entier
+client.sync()?;                              // durable
+```
+
+`replace` n'ajoute aucune demande au protocole ; il enchaîne des demandes
+de la version 1, qu'un service d'avant sert donc déjà :
+
+1. ouvrir `chemin.~sfs` avec `CREATE`, `EXCLUSIVE` et `WRITE` (s'il
+   existe — reste d'un remplacement mort en route — le supprimer, puis
+   rouvrir) ;
+2. y écrire tout le contenu, puis fermer ;
+3. `renommer` `chemin.~sfs` en `chemin`, avec « remplacer ».
+
+Le renommage remplaçant est **une** modification du volume à copie sur
+écriture : avant lui le nom désigne l'ancien contenu, après lui le
+nouveau, et une coupure de courant rend l'un ou l'autre (campagne de
+coupures d'`ardoise-sim`). Tant que l'étape 3 n'a pas réussi, l'ancien
+contenu n'a pas été touché.
+
+Tenu par trois essais d'`ardoise-serve` : contenu installé en entier et
+rien qui traîne ; **volume plein au milieu** (ancien contenu intact,
+validé ou non, fichier d'à côté retiré, volume encore utilisable) ;
+**transport coupé à chacun des appels**, comme un service tué (ancien
+contenu intact jusqu'au dernier, reste repris au remplacement suivant).
+
+Limites, dites :
+
+- le chemin fait 125 octets au plus (`REPLACE_PATH_MAX`) : les deux
+  chemins du renommage tiennent dans un message ; au-delà, `Unsendable`,
+  et rien n'est fait ;
+- il faut la place de l'ancien et du nouveau contenu à la fois ;
+- après la mort du client ou du service en route, `chemin.~sfs` reste et
+  se voit dans le dossier jusqu'au prochain remplacement de `chemin` ;
+  l'explorateur peut taire les noms qui finissent par `.~sfs` ;
+- deux clients qui remplacent le même fichier au même moment ne sont pas
+  départagés : l'un peut échouer, ou installer le contenu de l'autre
+  (jamais un mélange dans `chemin` tant que chacun finit d'écrire avant
+  de renommer, mais rien ne l'impose). Un remplacement tenu par le
+  service (objet temporaire sans nom) lèverait cette limite ; il
+  demanderait une demande nouvelle, et n'est pas écrit ;
+- `ardoised` sert aujourd'hui un volume en mémoire : si le service est
+  tué, tout le volume est perdu avec lui, ancien contenu compris. La
+  promesse ci-dessus vaut pour le volume ; elle ne vaudra pour l'utilisateur
+  que sur un disque.
+
 ## 6. Limites dites
 
 - 256 octets par message : une lecture de 1 Mio coûte 4 096 appels. Une

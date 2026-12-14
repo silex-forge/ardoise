@@ -35,11 +35,9 @@ fn entries(
         let record = usize::from(le16(head, 4)?);
         let name_len = usize::from(head.get(6).copied().unwrap_or(0));
         let end = at.checked_add(record).ok_or(bad)?;
-        if record < 8
-            || record % 4 != 0
-            || end > region.len()
-            || name_len.saturating_add(8) > record
-        {
+        // Un enregistrement loge au moins son en-tête de 8 octets : la
+        // dernière condition le dit aussi quand le nom est vide.
+        if record % 4 != 0 || end > region.len() || name_len.saturating_add(8) > record {
             return Err(bad);
         }
         let name_at = at.saturating_add(8);

@@ -33,7 +33,7 @@ pub(crate) struct Extent {
 /// de la zone `area` (ce qui suit le corps fixe de l'inode). Absente ou
 /// vide : rien.
 pub(crate) fn inline_extra(area: &[u8]) -> Result<Vec<u8>, Error> {
-    if area.len() < 4 || le32(area, 0)? != XATTR_MAGIC {
+    if area.get(..4) != Some(XATTR_MAGIC.to_le_bytes().as_slice()) {
         return Ok(Vec::new());
     }
     let entries = area.get(4..).unwrap_or(&[]);
@@ -207,7 +207,12 @@ impl<D: BlockDevice> Ext4<D> {
                 .checked_add(take)
                 .and_then(|end| buf.get_mut(done..end))
                 .ok_or(Error::Io)?;
-            if !current.is_some_and(|e| block.saturating_sub(e.first) < e.len && block >= e.first) {
+            let cached = current.is_some_and(|e| {
+                block
+                    .checked_sub(e.first)
+                    .is_some_and(|ahead| ahead < e.len)
+            });
+            if !cached {
                 current = self.extent(inode, block, budget)?;
             }
             match current {

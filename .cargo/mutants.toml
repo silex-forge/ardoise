@@ -7,3 +7,15 @@
 # tree.rs) : scripts/mutations-ecriture.sh y ajoute les tests d'ardoise-sim,
 # où vivent le modèle de référence et la campagne de coupures.
 additional_cargo_args = ["--all-features"]
+
+# Mutants équivalents d'`ardoise-ext4`, écartés un à un : `|` entre des
+# bits disjoints vaut `^`, aucun essai ne peut les distinguer.
+#  - constantes de tête de `lib.rs` (`INCOMPAT_SUPPORTED`, somme de
+#    drapeaux distincts ; sa valeur est tenue par un essai) ;
+#  - `wide` (deux moitiés de 32 bits) ; `inode` (somme de 16 bits et sa
+#    moitié haute décalée) ; `read_link` (deux drapeaux distincts).
+exclude_re = [
+    'ardoise-ext4/src/lib\.rs:\d+:5: replace \| with \^$',
+    'ardoise-ext4/src/lib\.rs:.* replace \| with \^ in (wide|Ext4<D>::inode)$',
+    'ardoise-ext4/src/data\.rs:.* replace \| with \^ in Ext4<D>::read_link$',
+]

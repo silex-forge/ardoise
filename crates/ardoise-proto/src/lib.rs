@@ -30,7 +30,7 @@ mod client;
 mod path;
 mod wire;
 
-pub use client::{Client, Entry, Error, Link, Opened};
+pub use client::{Client, Entry, Error, Link, Opened, REPLACE_PATH_MAX, REPLACE_SUFFIX};
 pub use path::{components, split_last, valid_name, valid_path};
 pub use wire::{Expect, Reply, Request};
 

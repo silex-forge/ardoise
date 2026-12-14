@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 
 use ardoise_proto::{
     Client, DATA_MAX, Entry, Error, Handle, Kind, Link, Metadata, NAME_MAX, OpenFlags, Opened,
-    Status, Words,
+    REPLACE_PATH_MAX, REPLACE_SUFFIX, Status, Words,
 };
 
 /// Transport scénarisé : réponses dans l'ordre, demandes consignées.
@@ -350,4 +350,96 @@ fn a_link_is_read_in_one_message_and_never_followed() {
     let sent = sent(&mut c);
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[0], ([12, 0, 0, 0], b"lien".to_vec()));
+}
+
+#[test]
+fn a_replacement_writes_beside_then_renames_over() {
+    let done: (Words, &[u8]) = ([0; 4], b"");
+    let opened: (Words, &[u8]) = ([0, 7, 1, 0], b"");
+    let refused: (Words, &[u8]) = ([3, 0, 0, 0], b"");
+    assert_eq!(REPLACE_SUFFIX, b".~sfs");
+    // Ouvrir à côté (créer, exclusif, écrire), écrire, fermer, renommer
+    // par-dessus.
+    let open = |path: &[u8]| ([1, 19, 0, 0], path.to_vec());
+    let close = ([2, 7, 0, 0], vec![]);
+    let remove = |path: &[u8]| ([10, 0, 0, 0], path.to_vec());
+    let mut c = client(&[opened, ([0, 2, 0, 0], b""), done, done]);
+    assert_eq!(c.replace(b"a/n", b"xy"), Ok(()));
+    assert_eq!(
+        sent(&mut c),
+        [
+            open(b"a/n.~sfs"),
+            ([4, 7, 0, 0], b"xy".to_vec()),
+            close.clone(),
+            ([9, 8, 1, 0], b"a/n.~sfsa/n".to_vec()),
+        ]
+    );
+    // Un reste d'avant (`Exists`, 4) : supprimé, puis rouvert. Un contenu
+    // vide n'envoie aucune écriture.
+    let mut c = client(&[([4, 0, 0, 0], b""), done, opened, done, done]);
+    assert_eq!(c.replace(b"n", b""), Ok(()));
+    assert_eq!(
+        sent(&mut c),
+        [
+            open(b"n.~sfs"),
+            remove(b"n.~sfs"),
+            open(b"n.~sfs"),
+            close.clone(),
+            ([9, 6, 1, 0], b"n.~sfsn".to_vec()),
+        ]
+    );
+    // Écriture refusée (`NoSpace`, 9) : fermer, retirer le fichier d'à
+    // côté, ne jamais renommer ; l'erreur rendue est celle de l'écriture.
+    let mut c = client(&[opened, ([9, 0, 0, 0], b""), done, done]);
+    assert_eq!(c.replace(b"n", b"xy"), Err(Error::Refused(Status::NoSpace)));
+    assert_eq!(
+        sent(&mut c),
+        [
+            open(b"n.~sfs"),
+            ([4, 7, 0, 0], b"xy".to_vec()),
+            close.clone(),
+            remove(b"n.~sfs"),
+        ]
+    );
+    // Renommage refusé : de même (la seconde fermeture, refusée, est tue).
+    let mut c = client(&[opened, done, refused, refused, done]);
+    assert_eq!(c.replace(b"n", b""), Err(Error::Refused(Status::NotFound)));
+    assert_eq!(
+        sent(&mut c),
+        [
+            open(b"n.~sfs"),
+            close.clone(),
+            ([9, 6, 1, 0], b"n.~sfsn".to_vec()),
+            close.clone(),
+            remove(b"n.~sfs"),
+        ]
+    );
+    // Ouverture refusée, ou reste qu'on ne peut pas retirer : rien d'autre.
+    let mut c = client(&[refused]);
+    assert_eq!(
+        c.replace(b"n", b"xy"),
+        Err(Error::Refused(Status::NotFound))
+    );
+    assert_eq!(sent(&mut c).len(), 1);
+    let mut c = client(&[([4, 0, 0, 0], b""), refused]);
+    assert_eq!(
+        c.replace(b"n", b"xy"),
+        Err(Error::Refused(Status::NotFound))
+    );
+    assert_eq!(sent(&mut c).len(), 2);
+    // Transport mort à l'écriture : l'erreur du transport, pas celle du
+    // ménage.
+    let mut c = client(&[opened]);
+    c.link_mut().replies.extend([Err(42), Err(43), Err(44)]);
+    assert_eq!(c.replace(b"n", b"xy"), Err(Error::Link(42)));
+    assert_eq!(sent(&mut c).len(), 4);
+    // Le plus long chemin permis part ; un octet de plus, ou aucun, non.
+    assert_eq!(REPLACE_PATH_MAX, 125);
+    let mut c = client(&[opened, done, done]);
+    assert_eq!(c.replace(&[b'n'; 125], b""), Ok(()));
+    assert_eq!(sent(&mut c)[2].1.len(), 255);
+    let mut c = client(&[]);
+    assert_eq!(c.replace(&[b'n'; 126], b"x"), Err(Error::Unsendable));
+    assert_eq!(c.replace(b"", b"x"), Err(Error::Unsendable));
+    assert!(sent(&mut c).is_empty());
 }

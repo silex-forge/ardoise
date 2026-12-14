@@ -613,3 +613,236 @@ fn the_protocol_and_the_format_agree_on_names() {
         assert_eq!(valid_name(name), valid, "{name:?}");
     }
 }
+
+/// Ce qu'un éditeur de texte demande à un fichier : écrire au milieu,
+/// allonger, raccourcir, valider, remplacer par renommage. Le service est
+/// jugé contre un tampon tenu à côté.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "9 000 octets par messages de 256 et six validations : hors de portée de Miri"
+)]
+fn an_editor_saves_a_document_piece_by_piece() {
+    let server = world();
+    let mut c = client(&server, 1);
+    let file = c
+        .open(b"notes.txt", NEW.union(OpenFlags::EXCLUSIVE))
+        .unwrap();
+    assert_eq!((file.kind, file.size), (Kind::File, 0));
+    let file = file.handle;
+    let mut model: Vec<u8> = Vec::new();
+    let check = |c: &mut Client<Loop>, model: &[u8], what: &str| {
+        assert_eq!(c.stat(file).unwrap().size, model.len() as u64, "{what}");
+        assert_eq!(content(c, b"notes.txt"), model, "{what}");
+    };
+
+    // Première frappe, puis une validation : la génération avance.
+    model.extend_from_slice(b"Bonjour, Silex.\n");
+    c.write(file, 0, &model).unwrap();
+    let first = c.sync().unwrap();
+    check(&mut c, &model, "premier jet");
+
+    // Récrire quelques octets au milieu sans toucher au reste.
+    c.write(file, 9, b"SILEX").unwrap();
+    model[9..14].copy_from_slice(b"SILEX");
+    check(&mut c, &model, "milieu");
+
+    // Allonger à cheval sur la fin, sur un message (256) et sur un bloc
+    // (4 096).
+    let long: Vec<u8> = (0..9000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    c.write(file, 10, &long).unwrap();
+    model.truncate(10);
+    model.extend_from_slice(&long);
+    check(&mut c, &model, "allongé");
+    c.write(file, 4090, b"0123456789AB").unwrap();
+    model[4090..4102].copy_from_slice(b"0123456789AB");
+    check(&mut c, &model, "à cheval sur un bloc");
+
+    // Écrire au-delà de la fin : l'intervalle se lit comme des zéros.
+    let end = model.len();
+    c.write(file, end as u64 + 500, b"fin").unwrap();
+    model.resize(end + 500, 0);
+    model.extend_from_slice(b"fin");
+    check(&mut c, &model, "trou");
+    let second = c.sync().unwrap();
+    assert!(second > first, "générations {first} puis {second}");
+
+    // Raccourcir : la fin disparaît, et ne revient pas en rallongeant.
+    c.truncate(file, 4095).unwrap();
+    model.truncate(4095);
+    check(&mut c, &model, "raccourci");
+    c.truncate(file, 4200).unwrap();
+    model.resize(4200, 0);
+    check(&mut c, &model, "rallongé par des zéros");
+    c.truncate(file, 0).unwrap();
+    model.clear();
+    check(&mut c, &model, "vidé");
+    c.write(file, 0, b"court").unwrap();
+    model.extend_from_slice(b"court");
+    c.close(file).unwrap();
+    assert!(c.sync().unwrap() > second);
+    assert_eq!(content(&mut c, b"notes.txt"), model);
+
+    // Enregistrer à côté puis remplacer : le nom ne désigne jamais un
+    // fichier à moitié écrit.
+    let draft = c.open(b"notes.txt.neuf", NEW).unwrap().handle;
+    c.write(draft, 0, b"version suivante\n").unwrap();
+    c.close(draft).unwrap();
+    refused(
+        c.rename(b"notes.txt.neuf", b"notes.txt", false),
+        Status::Exists,
+    );
+    assert_eq!(content(&mut c, b"notes.txt"), b"court");
+    c.rename(b"notes.txt.neuf", b"notes.txt", true).unwrap();
+    c.sync().unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), b"version suivante\n");
+    refused(c.stat_path(b"notes.txt.neuf"), Status::NotFound);
+
+    // Ouvrir en vidant : ce que fait « enregistrer » sans fichier d'à côté.
+    let again = c.open(b"notes.txt", RW.union(OpenFlags::TRUNCATE)).unwrap();
+    assert_eq!(again.size, 0);
+    c.write(again.handle, 0, b"x").unwrap();
+    c.close(again.handle).unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), b"x");
+    // Une poignée ouverte en lecture n'écrit ni ne taille.
+    let reader = c.open(b"notes.txt", OpenFlags::READ).unwrap().handle;
+    refused(c.write(reader, 0, b"y"), Status::Denied);
+    refused(c.truncate(reader, 0), Status::Denied);
+    assert_eq!(content(&mut c, b"notes.txt"), b"x");
+}
+
+/// Transport qui meurt après `left` appels : le service tué en route.
+struct Cut {
+    link: Loop,
+    left: u32,
+}
+
+impl Link for Cut {
+    type Error = ();
+
+    fn call(
+        &mut self,
+        words: Words,
+        data: &[u8],
+        reply: &mut [u8; DATA_MAX],
+    ) -> Result<(Words, usize), ()> {
+        if self.left == 0 {
+            return Err(());
+        }
+        self.left -= 1;
+        self.link.call(words, data, reply)
+    }
+}
+
+const HOME: [&str; 3] = ["docs", "lisezmoi.txt", "notes.txt"];
+
+#[test]
+fn a_replacement_installs_the_whole_content_and_leaves_nothing_behind() {
+    let server = world();
+    let mut c = client(&server, 1);
+    // Le fichier n'existe pas encore : il est créé.
+    c.replace(b"notes.txt", b"un").unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), b"un");
+    let long: Vec<u8> = (0..3000u32).map(|i| (i % 249) as u8).collect();
+    c.replace(b"notes.txt", &long).unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), long);
+    c.replace(b"notes.txt", b"").unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), b"");
+    c.replace(b"docs/a.txt", b"dans un dossier").unwrap();
+    assert_eq!(content(&mut c, b"docs/a.txt"), b"dans un dossier");
+    assert_eq!(names(&mut c, b""), HOME);
+    assert_eq!(names(&mut c, b"docs"), ["a.txt"]);
+
+    // Le fichier d'à côté laissé par un client mort en route est repris.
+    let stale = c.open(b"notes.txt.~sfs", NEW).unwrap().handle;
+    c.write(stale, 0, &[9; 600]).unwrap();
+    c.close(stale).unwrap();
+    c.replace(b"notes.txt", b"deux").unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), b"deux");
+    assert_eq!(names(&mut c, b""), HOME);
+
+    // Refusé : rien ne change, rien ne reste.
+    let mut reader = client(&server, 3);
+    refused(reader.replace(b"notes.txt", b"x"), Status::Denied);
+    assert!(c.replace(b"docs", b"x").is_err());
+    assert_eq!(names(&mut c, b"docs"), ["a.txt"]);
+    refused(c.replace(b"absent/notes.txt", b"x"), Status::NotFound);
+    assert_eq!(content(&mut c, b"notes.txt"), b"deux");
+    assert_eq!(names(&mut c, b""), HOME);
+    // Les deux chemins du renommage tiennent ensemble dans un message :
+    // 125 octets au plus pour le chemin.
+    let longest = [b'n'; 125];
+    c.replace(&longest, b"x").unwrap();
+    assert_eq!(content(&mut c, &longest), b"x");
+    assert_eq!(c.replace(&[b'n'; 126], b"x").err(), Some(Error::Unsendable));
+    assert_eq!(c.replace(b"", b"x").err(), Some(Error::Unsendable));
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "un volume rempli par messages de 256 octets : hors de portée de Miri"
+)]
+fn a_replacement_refused_by_a_full_volume_leaves_the_old_content() {
+    let old = b"ancien contenu, a garder";
+    let server = volume(&[("home/notes.txt", old)], 64, WriteOptions::default());
+    server.borrow_mut().grant(1, b"home", true).unwrap();
+    let mut c = client(&server, 1);
+    c.sync().unwrap();
+    // Plus que le volume n'en contient : refusé en route.
+    let huge = vec![0x5Au8; 64 * 4096];
+    let status = match c.replace(b"notes.txt", &huge) {
+        Err(Error::Refused(status)) => status,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        matches!(status, Status::NoSpace | Status::QuotaExceeded),
+        "{status:?}"
+    );
+    assert_eq!(content(&mut c, b"notes.txt"), old);
+    assert_eq!(names(&mut c, b""), ["notes.txt"]);
+    // Validé ou non, c'est l'ancien ; et le volume sert encore.
+    c.sync().unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), old);
+    c.replace(b"notes.txt", b"nouveau").unwrap();
+    c.sync().unwrap();
+    assert_eq!(content(&mut c, b"notes.txt"), b"nouveau");
+    assert_eq!(names(&mut c, b""), ["notes.txt"]);
+}
+
+#[test]
+fn a_replacement_cut_at_any_call_leaves_the_old_content_whole() {
+    let new = vec![7u8; 1000];
+    let mut verdicts = Vec::new();
+    // Ouvrir, quatre écritures, fermer, renommer : sept appels.
+    for left in 0..9 {
+        let server = world();
+        client(&server, 1).replace(b"notes.txt", b"ancien").unwrap();
+        let mut cut = Client::new(Cut {
+            link: Loop {
+                server: Rc::clone(&server),
+                caller: 1,
+            },
+            left,
+        });
+        let result = cut.replace(b"notes.txt", &new);
+        // Un autre client, après la mort du premier.
+        let mut c = client(&server, 1);
+        match result {
+            Ok(()) => assert_eq!(content(&mut c, b"notes.txt"), new),
+            Err(Error::Link(())) => {
+                assert_eq!(content(&mut c, b"notes.txt"), b"ancien", "{left} appels");
+            }
+            other => panic!("{other:?}"),
+        }
+        verdicts.push(result.is_ok());
+        // Ce qui traîne est repris au remplacement suivant.
+        c.replace(b"notes.txt", b"ensuite").unwrap();
+        assert_eq!(content(&mut c, b"notes.txt"), b"ensuite");
+        assert_eq!(names(&mut c, b""), HOME);
+    }
+    assert_eq!(
+        verdicts,
+        [false, false, false, false, false, false, false, true, true]
+    );
+}
