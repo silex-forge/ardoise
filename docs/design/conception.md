@@ -699,6 +699,21 @@ opération du jalon suivie d'une validation, l'énumération est **complète**
 (aucune coupure échantillonnée) ; pour les suites tirées au hasard, elle est
 échantillonnée, et le test le dit.
 
+« Complète » s'entend **dans ce modèle de disque**, qui a deux limites
+dites (relecture n° 2, M3 et M4). Une écriture déchirée y est un
+**préfixe** : les `t` premiers secteurs de 512 octets du bloc sont neufs
+(`t` de 1 à 7), les suivants anciens ; un disque qui écrirait les secteurs
+d'un bloc dans un autre ordre (les secteurs 0 et 5 neufs, les autres
+anciens) n'est pas énuméré. Et une seule écriture en attente arrive
+déchirée par état, les autres étant perdues ou entières. La défense, elle,
+ne dépend pas de la forme de la déchirure — tout bloc est jugé par la
+somme rangée dans son pointeur parent, un bloc à moitié neuf est un bloc
+faux quel que soit l'ordre de ses secteurs — mais cela est un argument,
+pas un essai. Enfin, si le **dernier vidage** d'une validation échoue
+(celui qui suit le superbloc), rien n'est promis sur celle des deux
+générations que le disque porte : l'appelant reçoit l'erreur, le volume
+passe en lecture seule, et le prochain montage dira G ou G + 1 (S3).
+
 Depuis 0.4.1, l'énumération complète couvre aussi un volume de trois
 feuilles de carte d'espace dont les blocs de carte sont croisés d'une
 feuille à l'autre : sa première validation vide une feuille pendant

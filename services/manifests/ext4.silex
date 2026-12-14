@@ -1,6 +1,8 @@
 # Le service ext4 en lecture seule et son témoin, pour les scénarios.
 #
 # L'ordre de `caps` fixe les poignées de chaque service (à partir de 2).
+# `log` : le journal du service, seule voie vers le journal du noyau quand
+# celui-ci est livré sans appels de développement.
 [system]
 reserve = 32M
 
@@ -9,7 +11,7 @@ reserve = 32M
 # disque et le tas (2 Mio).
 [ext4]
 source = boot:ext4d
-caps = [receive]
+caps = [receive, log]
 quota = 8M
 priority = service
 restart = 5/30s
@@ -19,7 +21,7 @@ restart = 5/30s
 [witness]
 source = boot:ext4-witness
 after = [ext4]
-caps = [endpoint:ext4]
+caps = [endpoint:ext4, log]
 quota = 2M
 priority = session
 restart = never

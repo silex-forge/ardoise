@@ -63,6 +63,17 @@ case "$MODE" in
 esac
 
 if [[ "$MODE" != "--miri-only" ]]; then
+    # Taille du moteur d'écriture (dette de la relecture n° 2) : il ne
+    # grossit pas sans qu'on le décide. Lignes brutes de `write.rs` et de
+    # `commit.rs`, plafond WRITE_LINES_MAX.
+    step "taille du moteur d'écriture"
+    write_lines="$(cat crates/ardoise-core/src/write.rs crates/ardoise-core/src/commit.rs | wc -l)"
+    if ((write_lines > ${WRITE_LINES_MAX:-2600})); then
+        echo "moteur d'écriture : $write_lines lignes, plafond ${WRITE_LINES_MAX:-2600}" >&2
+        exit 1
+    fi
+    echo "moteur d'écriture : $write_lines lignes (plafond ${WRITE_LINES_MAX:-2600})"
+
     step "cargo fmt --check"
     cargo fmt --all -- --check
 

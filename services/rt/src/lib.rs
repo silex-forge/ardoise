@@ -6,21 +6,61 @@
 //! - [`FsLink`] : l'appel au noyau d'un client du protocole de fichiers.
 //!   Un programme d'un autre dépôt (l'explorateur) recopie cette
 //!   réalisation au-dessus de son propre `basalte-sys`.
-//! - [`Line`] : une ligne du journal, sans allocation.
+//! - [`Line`] et [`say`] : une ligne du journal, sans allocation, par le
+//!   journal du service (`caps = [log]`, tout noyau) ou, sans lui, par
+//!   l'appel de développement.
 #![no_std]
 
 use ardoise_proto::{DATA_MAX, LABEL, Link, Words};
 use basalte_abi::BUFFER_DATA;
 use basalte_manifest::StartWord;
-use basalte_sys::{Error, call, debug_write, message_info};
+use basalte_sys::start::{Cap, start_block};
+use basalte_sys::{Error, call, debug_write, log_write, message_info};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Taille d'une page.
 const PAGE: u64 = 4096;
 
-/// Écrit dans le journal du noyau. Sans journal, le service continue : il
-/// ne dépend pas d'être lu.
+/// Poignée du journal du service (`caps = [log]`), 0 tant qu'aucune n'a
+/// été trouvée : posée par [`Buffer::new`].
+static LOG: AtomicU64 = AtomicU64::new(0);
+
+/// Octets d'une ligne du journal de service, au plus (`LOG_LINE_MAX` de
+/// Basalte).
+const LOG_LINE: usize = 120;
+
+/// Écrit la ligne `text` (`<programme>: <texte>`, finie par un saut) dans
+/// le journal du noyau. Sans journal, le service continue : il ne dépend
+/// pas d'être lu.
+///
+/// Avec la capacité `log` du manifeste, la ligne passe par le journal du
+/// service, présent dans tout noyau : le noyau écrit lui-même le nom du
+/// service et le saut, donc le nom du programme et le saut sont retirés
+/// (`fs: serving home`). Sans elle, la ligne part telle quelle par
+/// l'appel de développement, qu'un noyau livré refuse.
 pub fn say(text: &[u8]) {
-    let _ = debug_write(text);
+    let log = LOG.load(Ordering::Relaxed);
+    if log == 0 {
+        let _ = debug_write(text);
+        return;
+    }
+    let line = text.strip_suffix(b"\n").unwrap_or(text);
+    let line = line.get(..line.len().min(LOG_LINE)).unwrap_or(line);
+    // Débit épuisé : la ligne est perdue, le noyau le dira à la suivante.
+    let _ = log_write(log, own_text(line));
+}
+
+/// `line` sans son préfixe `<programme>: ` : un mot sans espace, de 24
+/// octets au plus, suivi de deux-points et d'une espace. Une ligne sans
+/// ce préfixe est rendue entière.
+fn own_text(line: &[u8]) -> &[u8] {
+    let head = line.get(..line.len().min(26)).unwrap_or(line);
+    match head.windows(2).position(|pair| pair == b": ") {
+        Some(at) if !head.get(..at).unwrap_or(&[]).contains(&b' ') => {
+            line.get(at.saturating_add(2)..).unwrap_or(line)
+        }
+        _ => line,
+    }
 }
 
 /// Octets de données annoncés par le mot `info` d'un message (bits 0 à
@@ -57,10 +97,22 @@ impl Buffer {
     ///
     /// `word` est le mot de départ reçu d'`init` par le fil initial, qui
     /// ne construit qu'un `Buffer` : `init` a projeté à cette adresse une
-    /// page en lecture et écriture pour la vie du processus.
+    /// page en lecture et écriture pour la vie du processus, et le bloc de
+    /// départ du service à l'adresse que ce mot désigne.
+    ///
+    /// Retient au passage le journal du service, si le manifeste en donne
+    /// un (`caps = [log]`) : [`say`] écrit alors par lui.
     #[allow(unsafe_code)]
     #[must_use]
     pub unsafe fn new(word: u64) -> Option<Self> {
+        // SAFETY: par le contrat de cette fonction, `word` est le mot de
+        // départ d'un service lancé par `init` : c'est celui de
+        // `start_block`.
+        if let Ok(block) = unsafe { start_block(word) }
+            && let Some(log) = block.handle(Cap::Log)
+        {
+            LOG.store(u64::from(log), Ordering::Relaxed);
+        }
         let messages = StartWord::decode(word).messages;
         if messages == 0 {
             None

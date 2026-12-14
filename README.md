@@ -43,9 +43,17 @@ superbloc et son miroir, vide : avant, le disque porte l'ancienne
 génération ; après, la nouvelle. Un lot (`apply`) passe en entier ou pas du
 tout. Chaque opération compte ses blocs, métadonnées comprises, dans le
 **domaine** de son dossier et refuse sans effet au-delà du quota. Au
-premier échec d'écriture ou de vidage, le volume passe en lecture seule.
+premier échec d'écriture ou de vidage, le volume passe en lecture seule ;
+si c'est le dernier vidage d'une validation qui échoue, rien n'est promis
+sur celle des deux générations que le disque porte : l'appelant reçoit
+l'erreur, le prochain montage dira l'ancienne ou la nouvelle, jamais un
+mélange.
 Ce n'est pas affirmé, c'est essayé : `ardoise-sim` coupe le courant après
-chaque écriture et chaque vidage et énumère ce qu'un disque peut laisser
+chaque écriture et chaque vidage et énumère ce que son modèle de disque
+peut laisser — pertes, réordonnancements entre deux vidages, et
+déchirures en **préfixe** (les premiers secteurs de 512 octets d'un bloc
+neufs, les suivants anciens ; un disque qui déchirerait autrement n'est
+pas énuméré)
 ([conception, 6](docs/design/conception.md#6-cohérence-après-coupure)).
 
 ## Une image est une entrée hostile
@@ -69,7 +77,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.9.0 — Ardoise lit aussi le disque d'un autre : `ardoise-ext4`, lecteur ext4 en lecture seule (aucune écriture possible par son type, journal jamais rejoué : un volume qui en a besoin est refusé), et `ardoise-gpt`, servis par le même protocole de fichiers ; `ext4d` les sert dans Silex sous QEMU, sur un disque d'essai embarqué dans son binaire (aucun pilote de blocs n'est branché : aucun disque réel lu). Ardoise tourne dans Silex : `ardoised`, processus isolé sur Basalte, formate un volume en mémoire et sert par messages un client isolé qui liste, lit, crée, écrit, renomme, supprime et valide dans le seul sous-arbre qu'il reçoit ; tué, le service est relancé par `init` (deux scénarios QEMU). Le volume est en mémoire : rien ne survit à l'arrêt ni à la mort du service, faute de pilote de disque. Rien n'est prouvé sur matériel réel. Jalon A.2 clos, relecture n° 2 fermée sauf quatre mineurs notés en dette (M3, M4, S1, S3) ; Miri, fuzzing et mutations du cœur restent à repasser depuis 0.4.2. Ce qui n'est pas prouvé est dit ci-dessous.**
+**0.10.0 — Ardoise lit aussi le disque d'un autre : `ardoise-ext4`, lecteur ext4 en lecture seule (aucune écriture possible par son type, journal jamais rejoué : un volume qui en a besoin est refusé), et `ardoise-gpt`, servis par le même protocole de fichiers ; `ext4d` les sert dans Silex sous QEMU, sur un disque d'essai embarqué dans son binaire (aucun pilote de blocs n'est branché : aucun disque réel lu). Ardoise tourne dans Silex : `ardoised`, processus isolé sur Basalte, formate un volume en mémoire et sert par messages un client isolé qui liste, lit, crée, écrit, renomme, supprime et valide dans le seul sous-arbre qu'il reçoit ; tué, le service est relancé par `init` (deux scénarios QEMU). Le volume est en mémoire : rien ne survit à l'arrêt ni à la mort du service, faute de pilote de disque. Rien n'est prouvé sur matériel réel. Les services écrivent par leur journal (`caps = [log]`) et les scénarios tournent sur un noyau livré. Jalon A.2 clos ; de la relecture n° 2 restent S1 (allocation sur un grand volume fragmenté : analysée, ni mesurée ni corrigée) et la campagne de mutations de `write.rs`, jamais lancée ; M3, M4 et S3 sont des limites, dites plus bas. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
@@ -78,12 +86,12 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 | construction d'image hors ligne en flux (`mkfs`), vérification complète en flux (`check`) | service `fs` sur Silex (A.4, A.5) |
 | **écriture** (`FsWriter`) : création, écriture, troncature, suppression, renommage remplaçant, lots atomiques (`apply`), validation d'une génération, lecture seule au premier échec | instantanés (A.6) |
 | **domaines et quotas** appliqués à l'écriture, métadonnées comprises ; réserve fermée aux autres domaines ; **plancher des libérations** : sur un volume rempli jusqu'au refus, par quelque domaine que ce soit, la suppression d'un fichier ou sa troncature à zéro, validée seule, passe toujours | redondance des données : `scrub` signale une étendue abîmée, il ne la répare pas |
-| **coupures de courant** : pour chaque opération suivie d'une validation, tous les états qu'un disque peut laisser (pertes, réordonnancements, déchirures à 512 octets) sont énumérés ; chacun se monte, passe `check`, et vaut l'état d'avant ou celui d'après | modification en place d'un grand fichier sans recharger sa liste d'étendues ; allocateur qui évite la fragmentation |
+| **coupures de courant** : pour chaque opération suivie d'une validation, tous les états que le modèle de disque peut laisser (pertes, réordonnancements, déchirures en préfixe de secteurs de 512 octets) sont énumérés ; chacun se monte, passe `check`, et vaut l'état d'avant ou celui d'après | modification en place d'un grand fichier sans recharger sa liste d'étendues ; allocateur qui évite la fragmentation |
 | fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, qui juge aussi les refus de place, de quota et de mémoire, et sur images mutées), mutations du format, de la lecture et de la validation (`commit.rs`, `scrub.rs`, `tree.rs`), Miri | CRC32C matériel |
 | **protocole de fichiers `SFS1`** ([description mot par mot](docs/design/protocole-fichiers.md)) : messages encodés et décodés strictement, client sans allocation qui tient le service pour hostile (`ardoise-proto`) ; serveur générique sur un trait `Volume`, clients confinés à leur sous-arbre, poignées bornées, refus typés et sans effet (`ardoise-serve`) ; essayés sur l'hôte par un transport en mémoire, mutations : 257 détectées, 1 équivalente | la mémoire partagée pour les grandes lectures, les poignées de dossier transmissibles |
 | **`ardoised` sur Basalte** (`services/`) : processus qui ne reçoit que son point de réception, volume de 8 Mio en mémoire formaté au démarrage avec des fichiers d'accueil, dossier `home` donné aux appelants que le manifeste autorise, `system` à personne ; scénarios QEMU `fichiers` et `mort`, vus rouges sous quatre défauts du service | un volume sur disque (le pilote de blocs n'existe pas encore) : rien ne survit à l'arrêt ; un droit par client (tous reçoivent `home`) ; deux clients à la fois sous QEMU ; matériel réel |
 | **ext4 en lecture seule** (`ardoise-ext4`) : superbloc, groupes 64 bits et `flex_bg`, inodes, arbres d'étendues, dossiers linéaires et `htree`, liens, fichiers creux, `inline_data`, sommes `metadata_csum` vérifiées, fonctionnalité inconnue refusée ; table **GPT** (`ardoise-gpt`) ; servi par le protocole `SFS1` (`Ext4Volume`) ; cinq images de `mke2fs` relues à l'identique, volumes abîmés parcourus sous budget, cibles de fuzzing `ext4` et `gpt` | rejeu du journal (un volume pas démonté proprement est refusé) ; écriture ext4 (aucune, par construction) ; mutations et Miri d'`ardoise-ext4` ; un disque réel |
-| **`ext4d` sur Basalte** : table GPT, partition ext4 de `mke2fs`, servie en lecture seule à un client isolé ; scénarios QEMU `ext4` et `ext4-journal` (volume à journal à rejouer refusé, service non relancé), vus rouges sous quatre défauts | un vrai disque (`ext4d` lit un disque embarqué, faute de protocole de blocs) ; choix de la partition ; journal des services sous un noyau livré (ils y sont muets) |
+| **`ext4d` sur Basalte** : table GPT, partition ext4 de `mke2fs`, servie en lecture seule à un client isolé ; scénarios QEMU `ext4` et `ext4-journal` (volume à journal à rejouer refusé, service non relancé), vus rouges sous quatre défauts | un vrai disque (`ext4d` lit un disque embarqué, faute de protocole de blocs) ; choix de la partition  |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
 
 ## Essayer en trois commandes
@@ -150,7 +158,7 @@ scripts/essai-fichiers.py target/essai/ext4/esp target/essai/ext4/travail ext4-j
 | `ardoise-rt` | tampon de messages du fil et `FsLink`, le transport du client sur Basalte : le modèle à recopier par un autre dépôt |
 
 Brancher le service dans un assemblage : `[fs] source = boot:ardoised`,
-`caps = [receive]`, `quota = 24M`, `restart = 5/30s` ; chez le client,
+`caps = [receive, log]`, `quota = 24M`, `restart = 5/30s` ; chez le client,
 `after = [fs]` et `caps = [endpoint:fs, …]`, puis
 `ardoise_proto::Client::new(FsLink { endpoint, buffer })`
 ([protocole](docs/design/protocole-fichiers.md)).
@@ -172,7 +180,7 @@ machine partagée (deux cœurs, `nice`) : ordres de grandeur, pas un banc.
 | blocs écrits par opération validée (volume de 81 Mio, dossier de 2 000 entrées) | créer un fichier vide : 11 à 12 ; renommer : 11 ; supprimer : 10 ; ajouter 4 Kio : 10 ; récrire un octet d'un fichier de 1 Mio : 25 (l'étendue de 64 Kio entière) ; d'un fichier de 64 Mio : 34 (plus tout son arbre d'étendues — la limite dite plus haut) |
 | taille du code hors tests (format et cœur) | 7 400 lignes (5 900 sans commentaires ni lignes vides), dont 2 570 pour l'écriture : la cible de 5 500 est dépassée, et c'est dit |
 | coupures de courant explorées (suite de 15 validations, 128 blocs) | 160 coupures, 8 597 états de disque, tous montés, vérifiés et comparés au modèle |
-| coupures sur un volume de trois feuilles de carte aux blocs croisés (256 Mio, 2 validations dont celle qui vide une feuille en réécrivant la carte) | 24 coupures, 2 657 états, énumération complète |
+| coupures sur un volume de trois feuilles de carte aux blocs croisés (256 Mio, 2 validations dont celle qui vide une feuille en réécrivant la carte) | 24 coupures, 2 657 états, énumération complète dans le modèle (aucune coupure échantillonnée) |
 | mutations de la validation (`commit.rs`, `scrub.rs`, `tree.rs`) | 182 mutants : 139 détectés d'emblée (dont 9 par boucle sans fin), 24 non viables, 3 retirés avec le code mort qu'ils visaient, 10 tués ensuite par un test (dont les 5 de la branche qui rend aussitôt un bloc de carte, atteinte en 0.4.1), 6 restants, équivalents ou de pur placement |
 | tests | 190 (dont 44 sur disque simulé, hors Miri : aucune ligne `unsafe` ni arithmétique de pointeur à y vérifier), les autres aussi passés sous Miri (sauf les plus lourds, ignorés sous Miri et qui le disent) |
 

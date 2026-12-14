@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0 — 2026-12-14 · « Des services qui parlent sous un noyau livré, et la dette dite »
+
+- **Journal des services par la capacité `log`** : `ardoise-rt::say` écrit par le journal du service (`log_write`, présent dans tout noyau de Basalte depuis 0.7.13) quand le manifeste le donne (`caps = [receive, log]`), et seulement sinon par l'appel de développement. Le noyau écrit lui-même le nom du service : les lignes deviennent `fs: serving home`, `ext4: FAILED journal needs recovery, volume refused`, `witness: …` (le nom du programme, redondant, est retiré). Sans cela, `ardoised` et `ext4d` servaient mais restaient muets dans une clé de Silex (noyau sans `debug-syscalls`).
+- **Basalte épinglé à 0.7.15** (`basalte.rev` : 8577566). Les quatre scénarios QEMU (`fichiers`, `mort`, `ext4`, `ext4-journal`) tournent désormais sur un **noyau livré** (`cargo xtask esp` sans `--debug-syscalls`), verts.
+- **Dette de la relecture n° 2, dite** ([conception, 6](docs/design/conception.md#6-cohérence-après-coupure), README) : M3 — une écriture déchirée du disque simulé est un **préfixe** de secteurs, une seule par état ; un disque qui déchire autrement n'est pas énuméré (la défense par la somme du pointeur parent n'en dépend pas, mais c'est un argument, pas un essai) ; M4 — l'énumération « complète » l'est dans ce modèle ; S3 — si le dernier vidage d'une validation échoue, rien n'est promis sur celle des deux générations que le disque porte.
+- **Plafond de taille dans la porte** : `check.sh` refuse un moteur d'écriture (`write.rs` + `commit.rs`) de plus de 2 600 lignes (2 560 aujourd'hui).
+- **Non fait, dit** : S1 — l'allocation sur un grand volume fragmenté n'est ni mesurée ni corrigée ; analyse : chaque étendue neuve de 64 Kio peut coûter quatre tours complets de la carte d'espace, feuilles relues du disque et comptées au budget de la validation (remède prévu : retenir la plus petite taille refusée pendant la validation, garder les feuilles lues). Campagne des 268 mutants de `write.rs` : toujours pas lancée.
+
 ## 0.9.0 — 2026-12-14 · « ext4d : le disque d'un autre, servi dans Silex »
 
 - **`ext4d`** (`services/ext4d`) : service de fichiers ext4 **en lecture seule**, processus isolé sur Basalte qui ne reçoit que son point de réception (`caps = [receive]`). Il lit la table GPT de son disque (`ardoise-gpt`), monte la première partition « système de fichiers Linux » (`ardoise-ext4`) et la sert par le même protocole `SFS1` qu'`ardoised` (`ardoise-boucle`, `Ext4Volume`) : l'explorateur parle aux deux par le même `Client`. Lecture seule par construction : le service ne tient qu'un périphérique sans écriture, donne son volume en lecture, et répond `Denied` ou `ReadOnly` à toute modification.

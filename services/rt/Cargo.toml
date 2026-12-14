@@ -16,7 +16,7 @@ bench = false
 ardoise-proto = { path = "../../crates/ardoise-proto" }
 basalte-abi = { path = "../../target/basalte/lib/abi" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
-basalte-sys = { path = "../../target/basalte/user/sys" }
+basalte-sys = { path = "../../target/basalte/user/sys", features = ["start"] }
 
 [lints]
 workspace = true

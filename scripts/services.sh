@@ -68,9 +68,9 @@ mkdir -p "$work/esp"
     cd target/basalte
     cargo xtask image --manifest "$manifest" "${image_programs[@]}" \
         --out "$work/boot.img"
-    # Noyau aux appels de développement : les services écrivent au journal
-    # par `debug_write`.
+    # Noyau livré, sans appels de développement : les services écrivent
+    # par leur journal (`caps = [log]`), comme dans une clé de Silex.
     cargo xtask esp --loader target/run/esp/EFI/BOOT/BOOTX64.EFI \
-        --image "$work/boot.img" --out "$work/esp" --debug-syscalls
+        --image "$work/boot.img" --out "$work/esp"
 )
 echo "partition de démarrage : $work/esp"

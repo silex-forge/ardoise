@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ardoise-boucle"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -14,14 +14,14 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-format",
 ]
 
 [[package]]
 name = "ardoise-ext4"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -29,22 +29,22 @@ dependencies = [
 
 [[package]]
 name = "ardoise-format"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "ardoise-gpt"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-core",
 ]
 
 [[package]]
 name = "ardoise-proto"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "ardoise-rt"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-proto",
  "basalte-abi",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-serve"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-witness"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "ardoised"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-boucle",
  "ardoise-core",
@@ -87,34 +87,35 @@ dependencies = [
 
 [[package]]
 name = "basalte-abi"
-version = "0.7.12"
+version = "0.7.15"
 
 [[package]]
 name = "basalte-arch"
-version = "0.7.12"
+version = "0.7.15"
 
 [[package]]
 name = "basalte-heap"
-version = "0.7.12"
+version = "0.7.15"
 dependencies = [
  "basalte-arch",
 ]
 
 [[package]]
 name = "basalte-manifest"
-version = "0.7.12"
+version = "0.7.15"
 
 [[package]]
 name = "basalte-sys"
-version = "0.7.12"
+version = "0.7.15"
 dependencies = [
  "basalte-abi",
  "basalte-heap",
+ "basalte-manifest",
 ]
 
 [[package]]
 name = "ext4-witness"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -123,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "ext4d"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ardoise-boucle",
  "ardoise-core",

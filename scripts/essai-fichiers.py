@@ -116,20 +116,20 @@ class Machine:
 
 
 HOME = [
-    r"^fs-witness: entry Bienvenue\.txt file \d+$",
-    r"^fs-witness: entry Documents directory 1$",
-    r"^fs-witness: entry Images directory 0$",
-    r"^fs-witness: listed 3 entries$",
+    r"^witness: entry Bienvenue\.txt file \d+$",
+    r"^witness: entry Documents directory 1$",
+    r"^witness: entry Images directory 0$",
+    r"^witness: listed 3 entries$",
 ]
 
 
 ROOT = [
-    r"^ext4-witness: entry bonjour\.txt file 13$",
-    r"^ext4-witness: entry creux\.bin file 65539$",
-    r"^ext4-witness: entry dossier directory 0$",
-    r"^ext4-witness: entry lien link 11$",
-    r"^ext4-witness: entry lost\+found directory 0$",
-    r"^ext4-witness: listed 5 entries$",
+    r"^witness: entry bonjour\.txt file 13$",
+    r"^witness: entry creux\.bin file 65539$",
+    r"^witness: entry dossier directory 0$",
+    r"^witness: entry lien link 11$",
+    r"^witness: entry lost\+found directory 0$",
+    r"^witness: listed 5 entries$",
 ]
 
 
@@ -138,34 +138,34 @@ def ext4(machine: Machine, variant: str) -> int:
     `mke2fs`) au témoin ; variante `ext4-journal` : le volume a un journal à
     rejouer, le service le refuse et ne sert rien."""
     if variant == "ext4-journal":
-        machine.refused = ["panic", "ext4-witness: entry", "ext4d: serving"]
-        machine.expect(r"^ext4d: FAILED journal needs recovery, volume refused$")
+        machine.refused = ["panic", "witness: entry", "ext4: serving"]
+        machine.expect(r"^ext4: FAILED journal needs recovery, volume refused$")
         # Refus définitif : relancé, le service refuserait le même disque.
         machine.expect(r"^init: ext4 exited \(3\), not restarted$")
         log = machine.log()
-        if log.count("ext4d: FAILED") != 1:
+        if log.count("ext4: FAILED") != 1:
             raise SystemExit(f"le service a été relancé\n{log[-3000:]}")
-        for line in ("ext4d: serving", "ext4-witness: entry", "ext4-witness: read", "panic",
+        for line in ("ext4: serving", "witness: entry", "witness: read", "panic",
                      "restarting"):
             if line in log:
                 raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
         print("essai-fichiers (ext4-journal) : volume à journal à rejouer refusé, rien de servi")
     else:
         machine.expect(
-            r"^ext4d: partition 1, ext4 volume of 3008 KiB, blocks of 1024, checksums verified$")
-        at = machine.expect(r"^ext4d: serving, read-only$").end()
+            r"^ext4: partition 1, ext4 volume of 3008 KiB, blocks of 1024, checksums verified$")
+        at = machine.expect(r"^ext4: serving, read-only$").end()
         for line in ROOT:
             at = machine.expect(line, at).end()
-        at = machine.expect(r"^ext4-witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
+        at = machine.expect(r"^witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
         at = machine.expect(
-            r"^ext4-witness: read dossier/sous/profond\.txt, 8 bytes: au fond$", at).end()
-        at = machine.expect(r"^ext4-witness: link lien -> bonjour\.txt, not followed$", at).end()
+            r"^witness: read dossier/sous/profond\.txt, 8 bytes: au fond$", at).end()
+        at = machine.expect(r"^witness: link lien -> bonjour\.txt, not followed$", at).end()
         at = machine.expect(
-            r"^ext4-witness: sparse file of 65539 bytes, hole read as zeros$", at).end()
-        at = machine.expect(r"^ext4-witness: nothing can be written$", at).end()
+            r"^witness: sparse file of 65539 bytes, hole read as zeros$", at).end()
+        at = machine.expect(r"^witness: nothing can be written$", at).end()
         # Après les refus, le fichier se lit comme avant.
-        at = machine.expect(r"^ext4-witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
-        machine.expect(r"^ext4-witness: done$", at)
+        at = machine.expect(r"^witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
+        machine.expect(r"^witness: done$", at)
         log = machine.log()
         for line in ("FAILED", "panic", "crashed", "restarting"):
             if line in log:
@@ -173,7 +173,7 @@ def ext4(machine: Machine, variant: str) -> int:
         print("essai-fichiers (ext4) : table GPT lue, partition ext4 montée, racine listée, "
               "fichier, fichier profond, lien et fichier creux lus, aucune écriture acceptée")
     for line in machine.log().splitlines():
-        if line.startswith(("ext4d: ", "ext4-witness: ", "init: ")):
+        if line.startswith(("ext4: ", "witness: ", "init: ")):
             print("  " + line)
     return 0
 
@@ -187,38 +187,38 @@ def main() -> int:
     try:
         if variant.startswith("ext4"):
             return ext4(machine, variant)
-        machine.expect(r"^ardoised: memory volume of 8192 KiB formatted, nothing survives a restart$")
-        machine.expect(r"^ardoised: serving home$")
+        machine.expect(r"^fs: memory volume of 8192 KiB formatted, nothing survives a restart$")
+        machine.expect(r"^fs: serving home$")
         at = 0
         for line in HOME:
             at = machine.expect(line, at).end()
-        at = machine.expect(r"^fs-witness: read \d+ bytes: Bienvenue dans Silex\.$", at).end()
-        at = machine.expect(r"^fs-witness: created, wrote and read back 1000 bytes$", at).end()
+        at = machine.expect(r"^witness: read \d+ bytes: Bienvenue dans Silex\.$", at).end()
+        at = machine.expect(r"^witness: created, wrote and read back 1000 bytes$", at).end()
         at = machine.expect(
-            r"^fs-witness: renamed essai/neuf\.bin to Documents/vieux\.bin$", at).end()
-        found = machine.expect(r"^fs-witness: removed, synced generation (\d+)$", at)
+            r"^witness: renamed essai/neuf\.bin to Documents/vieux\.bin$", at).end()
+        found = machine.expect(r"^witness: removed, synced generation (\d+)$", at)
         # Le volume construit est en génération 1 ; deux validations ont
         # trouvé quelque chose à écrire.
         if int(found[1]) != 3:
             raise SystemExit(f"génération {found[1]} après deux validations, 3 attendue")
-        at = machine.expect(r"^fs-witness: confined to its subtree$", found.end()).end()
+        at = machine.expect(r"^witness: confined to its subtree$", found.end()).end()
         if variant == "mort":
-            machine.refused = ["fs-witness: FAILED", "panic", "not restarted"]
-            at = machine.expect(r"^ardoised: FAILED killed by the scenario$", at).end()
+            machine.refused = ["witness: FAILED", "panic", "not restarted"]
+            at = machine.expect(r"^fs: FAILED killed by the scenario$", at).end()
             at = machine.expect(r"^init: fs exited \(7\), restarting$", at).end()
-            at = machine.expect(r"^ardoised: serving home$", at).end()
+            at = machine.expect(r"^fs: serving home$", at).end()
             at = machine.expect(
-                r"^fs-witness: service restarted, old handle refused, volume fresh, "
+                r"^witness: service restarted, old handle refused, volume fresh, "
                 r"\d+ failed calls$", at).end()
         else:
-            at = machine.expect(r"^fs-witness: service stayed alive$", at).end()
+            at = machine.expect(r"^witness: service stayed alive$", at).end()
         # Après tout cela, le sous-arbre est celui du départ.
         for line in HOME:
             at = machine.expect(line, at).end()
-        machine.expect(r"^fs-witness: done$", at)
+        machine.expect(r"^witness: done$", at)
 
         log = machine.log()
-        refused = ["fs-witness: FAILED", "panic", "crashed"]
+        refused = ["witness: FAILED", "panic", "crashed"]
         if variant != "mort":
             refused += ["FAILED", "restarting"]
         for line in refused:
@@ -229,7 +229,7 @@ def main() -> int:
               + (" ; service tué, relancé par init, poignée d'avant refusée, volume neuf"
                  if variant == "mort" else ""))
         for line in log.splitlines():
-            if line.startswith(("ardoised: ", "fs-witness: ", "init: ")):
+            if line.startswith(("fs: ", "witness: ", "init: ")):
                 print("  " + line)
         return 0
     finally:
