@@ -10,7 +10,7 @@ resolver = "3"
 members = ["rt", "boucle", "ardoised", "witness", "ext4d", "ext4-witness"]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.10.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/ardoise"

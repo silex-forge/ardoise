@@ -482,6 +482,10 @@ fn refusals_of_the_volume_are_typed_and_without_effect() {
 
 #[test]
 fn a_full_volume_refuses_and_still_removes() {
+    // Sous Miri, une validation tous les seize blocs au lieu de chacun : même
+    // sens (rempli jusqu'au refus, puis vidé), bien moins de validations à
+    // interpréter. Le volume est déjà le plus petit que le format permet.
+    let stride = if cfg!(miri) { 16 } else { 1 };
     let server = volume(&[("home/x", b"x")], 64, WriteOptions::default());
     server.borrow_mut().grant(1, b"home", true).unwrap();
     let mut c = client(&server, 1);
@@ -494,10 +498,12 @@ fn a_full_volume_refuses_and_still_removes() {
             Err(Error::Refused(status)) => break status,
             Err(other) => panic!("{other:?}"),
         }
-        match c.sync() {
-            Ok(_) => {}
-            Err(Error::Refused(status)) => break status,
-            Err(other) => panic!("{other:?}"),
+        if (written / 4096).is_multiple_of(stride) {
+            match c.sync() {
+                Ok(_) => {}
+                Err(Error::Refused(status)) => break status,
+                Err(other) => panic!("{other:?}"),
+            }
         }
         assert!(written < 64 * 4096, "le volume n'est jamais plein");
     };

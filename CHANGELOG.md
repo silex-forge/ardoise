@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.2 — 2026-12-14 · « Une marge de moitié sur le plafond de la CI »
+
+- `a_full_volume_refuses_and_still_removes` (`ardoise-serve`) prenait 504 s sous Miri sur la machine de travail, pour un plafond de 300 s par test dans la CI (`MIRI_TEST_SECONDS`), dont les machines sont plus lentes. Sous Miri seulement, il valide tous les seize blocs au lieu de chacun : même sens (volume rempli jusqu'au refus, puis vidé), 91 s compilation comprise, mesuré seul. Le volume ne peut pas rétrécir : 64 blocs est le minimum du format. Sur l'hôte, l'essai est inchangé.
+- Règle tenue désormais : aucun essai au-delà de la moitié du plafond de la CI (150 s ici). Les plus longs restants, mesurés dans la porte complète de la 0.10.1 à trois essais de front : 133 s, 122 s, 115 s — sous la règle, sans grande marge.
+- Les quatre scénarios QEMU (`fichiers`, `mort`, `ext4`, `ext4-journal`) rejoués **sans KVM** (`ARDOISE_NO_KVM=1`, émulation pure) : verts. Ils ne sont pas dans la CI.
+- Aucun changement de code livré.
+
 ## 0.10.1 — 2026-12-14 · « Deux essais à la mesure de Miri »
 
 - La porte complète de la 0.10.0 était rouge : deux essais écrits en 0.6.0, jamais passés sous Miri, y dépassaient le plafond de 600 s (aucune erreur signalée, seulement le délai). `any_message_decodes_without_panic_and_re_encodes_to_itself` (`ardoise-proto`) joue 2 000 cas sous Miri au lieu de 200 000 ; `pending_changes_are_committed_when_memory_runs_out` (`ardoise-serve`, 1,2 Mo écrits par messages de 256 octets) y est ignoré et le dit. Sur l'hôte, les deux restent entiers.
