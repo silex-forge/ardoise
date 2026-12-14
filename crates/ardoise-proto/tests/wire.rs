@@ -608,7 +608,9 @@ impl Rng {
 fn any_message_decodes_without_panic_and_re_encodes_to_itself() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut accepted = 0;
-    for _ in 0..200_000 {
+    // Sous Miri, cent fois moins de cas : l'interprète y passerait des heures.
+    let cases = if cfg!(miri) { 2_000 } else { 200_000 };
+    for _ in 0..cases {
         let small = |r: &mut Rng| match r.next() % 4 {
             0 => r.next(),
             1 => r.next() % 20,
@@ -650,7 +652,10 @@ fn any_message_decodes_without_panic_and_re_encodes_to_itself() {
             }
         }
     }
-    assert!(accepted > 1000, "{accepted} demandes acceptées seulement");
+    assert!(
+        accepted > cases / 200,
+        "{accepted} demandes acceptées seulement"
+    );
 }
 
 #[test]

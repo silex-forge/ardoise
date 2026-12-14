@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 — 2026-12-14 · « Deux essais à la mesure de Miri »
+
+- La porte complète de la 0.10.0 était rouge : deux essais écrits en 0.6.0, jamais passés sous Miri, y dépassaient le plafond de 600 s (aucune erreur signalée, seulement le délai). `any_message_decodes_without_panic_and_re_encodes_to_itself` (`ardoise-proto`) joue 2 000 cas sous Miri au lieu de 200 000 ; `pending_changes_are_committed_when_memory_runs_out` (`ardoise-serve`, 1,2 Mo écrits par messages de 256 octets) y est ignoré et le dit. Sur l'hôte, les deux restent entiers.
+- Aucun changement de code livré.
+
 ## 0.10.0 — 2026-12-14 · « Des services qui parlent sous un noyau livré, et la dette dite »
 
 - **Journal des services par la capacité `log`** : `ardoise-rt::say` écrit par le journal du service (`log_write`, présent dans tout noyau de Basalte depuis 0.7.13) quand le manifeste le donne (`caps = [receive, log]`), et seulement sinon par l'appel de développement. Le noyau écrit lui-même le nom du service : les lignes deviennent `fs: serving home`, `ext4: FAILED journal needs recovery, volume refused`, `witness: …` (le nom du programme, redondant, est retiré). Sans cela, `ardoised` et `ext4d` servaient mais restaient muets dans une clé de Silex (noyau sans `debug-syscalls`).

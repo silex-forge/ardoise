@@ -510,6 +510,10 @@ fn a_full_volume_refuses_and_still_removes() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "1,2 Mo écrits par messages de 256 octets : hors de portée de Miri"
+)]
 fn pending_changes_are_committed_when_memory_runs_out() {
     let options = WriteOptions {
         max_pending: 512 << 10,
