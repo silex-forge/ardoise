@@ -20,6 +20,7 @@
 extern crate alloc;
 
 mod ardoise;
+mod ext4;
 
 use alloc::vec::Vec;
 
@@ -29,6 +30,7 @@ use ardoise_proto::{
 };
 
 pub use ardoise::{ArdoiseVolume, REQUEST_BUDGET};
+pub use ext4::Ext4Volume;
 
 /// Clients qui tiennent des poignées en même temps, au plus.
 pub const CLIENTS_MAX: usize = 8;
@@ -109,6 +111,16 @@ pub trait Volume {
         replace: bool,
         now: u64,
     ) -> Result<(), Status>;
+
+    /// Écrit dans `buf` la cible du lien symbolique `id` ; rend sa
+    /// longueur. Un volume sans liens n'a rien à redéfinir.
+    ///
+    /// # Errors
+    /// [`Status::NotALink`], [`Status::TooLarge`]…
+    fn read_link(&mut self, id: u64, buf: &mut [u8]) -> Result<usize, Status> {
+        let _ = (id, buf);
+        Err(Status::NotALink)
+    }
 
     /// Rend durable tout ce qui précède ; rend la génération du volume.
     ///
@@ -359,6 +371,14 @@ impl<V: Volume> Server<V> {
             Request::Sync => Ok(Reply::Synced {
                 generation: self.volume.sync()?,
             }),
+            Request::ReadLink { path } => {
+                let (id, kind) = walk(&mut self.volume, grant.root, path)?;
+                if kind != Kind::Link {
+                    return Err(Status::NotALink);
+                }
+                let count = self.volume.read_link(id, scratch)?;
+                Ok(Reply::Data(scratch.get(..count).ok_or(Status::Io)?))
+            }
         }
     }
 
@@ -388,6 +408,14 @@ impl<V: Volume> Server<V> {
                 return Err(Status::NotADirectory);
             }
             Ok((_, Kind::Directory)) if wanted == Kind::File => return Err(Status::NotAFile),
+            // Ni suivi ni ouvert : un lien se lit par `ReadLink`.
+            Ok((_, Kind::Link | Kind::Other)) => {
+                return Err(if wanted == Kind::Directory {
+                    Status::NotADirectory
+                } else {
+                    Status::NotAFile
+                });
+            }
             Ok((id, _)) => {
                 if flags.contains(OpenFlags::TRUNCATE) {
                     self.volume.truncate(id, 0, now)?;

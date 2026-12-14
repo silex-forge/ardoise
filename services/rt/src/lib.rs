@@ -199,3 +199,13 @@ impl Line {
         say(self.bytes.get(..self.len).unwrap_or(b"?\n"));
     }
 }
+
+/// Écrit `<name>: FAILED <why>` et termine le processus avec `code`.
+pub fn fail(name: &[u8], why: &[u8], code: u64) -> ! {
+    Line::new().text(name).text(b": FAILED ").text(why).say();
+    basalte_sys::process_exit(code)
+}
+
+/// Code de sortie : appel au noyau refusé. Ce n'est pas le code définitif
+/// de Basalte (3) : le superviseur relance.
+pub const EXIT_KERNEL: u64 = 4;

@@ -98,6 +98,8 @@ fn list(fs: &mut Fs<'_>) {
             .text(match entry.meta.kind {
                 Kind::File => b" file ",
                 Kind::Directory => b" directory ",
+                Kind::Link => b" link ",
+                Kind::Other => b" other ",
             })
             .decimal(entry.meta.size)
             .say();

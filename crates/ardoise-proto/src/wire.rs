@@ -20,6 +20,7 @@ const MAKE_DIR: u64 = 8;
 const RENAME: u64 = 9;
 const REMOVE: u64 = 10;
 const SYNC: u64 = 11;
+const READ_LINK: u64 = 12;
 
 /// Une demande d'un client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +101,11 @@ pub enum Request<'a> {
     },
     /// Valide tout ce qui précède : au retour, c'est durable.
     Sync,
+    /// Rend la cible d'un lien symbolique, sans la suivre.
+    ReadLink {
+        /// Chemin du lien, non vide.
+        path: &'a [u8],
+    },
 }
 
 /// Forme de la réponse qu'une demande attend.
@@ -184,7 +190,7 @@ impl<'a> Request<'a> {
     pub const fn expect(&self) -> Expect {
         match self {
             Self::Open { .. } => Expect::Opened,
-            Self::Read { .. } => Expect::Data,
+            Self::Read { .. } | Self::ReadLink { .. } => Expect::Data,
             Self::Write { .. } => Expect::Written,
             Self::List { .. } => Expect::Entry,
             Self::Stat { .. } | Self::StatPath { .. } => Expect::Meta,
@@ -241,6 +247,7 @@ impl<'a> Request<'a> {
             ),
             Self::Remove { path } => ([REMOVE, 0, 0, 0], fill(out, &[path])?),
             Self::Sync => ([SYNC, 0, 0, 0], 0),
+            Self::ReadLink { path } => ([READ_LINK, 0, 0, 0], fill(out, &[path])?),
         })
     }
 
@@ -351,6 +358,10 @@ impl<'a> Request<'a> {
                 zero(&[a, b, c])?;
                 empty(data)?;
                 Ok(Self::Sync)
+            }
+            READ_LINK => {
+                zero(&[a, b, c])?;
+                Ok(Self::ReadLink { path: named(data)? })
             }
             _ => Err(Status::BadRequest),
         }

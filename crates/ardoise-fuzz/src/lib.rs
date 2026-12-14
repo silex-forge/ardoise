@@ -10,6 +10,7 @@
     clippy::cast_possible_truncation
 )]
 
+pub mod foreign;
 pub mod layout;
 pub mod mutate;
 pub mod rng;

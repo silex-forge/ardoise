@@ -79,7 +79,7 @@ if [[ "$MODE" != "--miri-only" ]]; then
     # seule une construction pour une cible sans `std` prouve que les
     # bibliothèques restent `no_std` + `alloc`.
     step "construction no_std (x86_64-unknown-none)"
-    for lib in ardoise-format ardoise-core ardoise-sim ardoise-proto ardoise-serve; do
+    for lib in ardoise-format ardoise-core ardoise-sim ardoise-proto ardoise-serve ardoise-gpt ardoise-ext4; do
         cargo build --quiet -p "$lib" --target x86_64-unknown-none
     done
 
@@ -89,7 +89,7 @@ if [[ "$MODE" != "--miri-only" ]]; then
     # pas dans la porte : `scripts/services.sh`, `scripts/essai-fichiers.py`.
     step "services (fmt, clippy pour x86_64-unknown-none)"
     if [[ -f target/basalte/Cargo.toml ]]; then
-        cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoised -p ardoise-witness -- --check
+        cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle -p ardoised -p ardoise-witness -- --check
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked --release --target x86_64-unknown-none --all-features -- -D warnings
     elif [[ "${REQUIRE_SERVICES:-0}" == 1 ]]; then

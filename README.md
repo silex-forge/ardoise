@@ -69,7 +69,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 
 ## État, honnêtement
 
-**0.7.0 — Ardoise tourne dans Silex : `ardoised`, processus isolé sur Basalte, formate un volume en mémoire et sert par messages un client isolé qui liste, lit, crée, écrit, renomme, supprime et valide dans le seul sous-arbre qu'il reçoit ; tué, le service est relancé par `init` (deux scénarios QEMU). Le volume est en mémoire : rien ne survit à l'arrêt ni à la mort du service, faute de pilote de disque. Rien n'est prouvé sur matériel réel. Jalon A.2 clos, relecture n° 2 fermée sauf quatre mineurs notés en dette (M3, M4, S1, S3) ; Miri, fuzzing et mutations du cœur restent à repasser depuis 0.4.2. Ce qui n'est pas prouvé est dit ci-dessous.**
+**0.8.0 — Ardoise lit aussi le disque d'un autre : `ardoise-ext4`, lecteur ext4 en lecture seule (aucune écriture possible par son type, journal jamais rejoué : un volume qui en a besoin est refusé), et `ardoise-gpt`, servis par le même protocole de fichiers ; essayés sur l'hôte contre des images de `mke2fs`, pas encore en service dans Silex, aucun disque réel lu. Ardoise tourne dans Silex : `ardoised`, processus isolé sur Basalte, formate un volume en mémoire et sert par messages un client isolé qui liste, lit, crée, écrit, renomme, supprime et valide dans le seul sous-arbre qu'il reçoit ; tué, le service est relancé par `init` (deux scénarios QEMU). Le volume est en mémoire : rien ne survit à l'arrêt ni à la mort du service, faute de pilote de disque. Rien n'est prouvé sur matériel réel. Jalon A.2 clos, relecture n° 2 fermée sauf quatre mineurs notés en dette (M3, M4, S1, S3) ; Miri, fuzzing et mutations du cœur restent à repasser depuis 0.4.2. Ce qui n'est pas prouvé est dit ci-dessous.**
 
 | Fait | Pas encore |
 |---|---|
@@ -82,6 +82,7 @@ détecte les erreurs, elle n'authentifie rien : c'est écrit
 | fuzzing d'images hostiles et de l'écriture (contre le modèle de référence, qui juge aussi les refus de place, de quota et de mémoire, et sur images mutées), mutations du format, de la lecture et de la validation (`commit.rs`, `scrub.rs`, `tree.rs`), Miri | CRC32C matériel |
 | **protocole de fichiers `SFS1`** ([description mot par mot](docs/design/protocole-fichiers.md)) : messages encodés et décodés strictement, client sans allocation qui tient le service pour hostile (`ardoise-proto`) ; serveur générique sur un trait `Volume`, clients confinés à leur sous-arbre, poignées bornées, refus typés et sans effet (`ardoise-serve`) ; essayés sur l'hôte par un transport en mémoire, mutations : 257 détectées, 1 équivalente | la mémoire partagée pour les grandes lectures, les poignées de dossier transmissibles |
 | **`ardoised` sur Basalte** (`services/`) : processus qui ne reçoit que son point de réception, volume de 8 Mio en mémoire formaté au démarrage avec des fichiers d'accueil, dossier `home` donné aux appelants que le manifeste autorise, `system` à personne ; scénarios QEMU `fichiers` et `mort`, vus rouges sous quatre défauts du service | un volume sur disque (le pilote de blocs n'existe pas encore) : rien ne survit à l'arrêt ; un droit par client (tous reçoivent `home`) ; deux clients à la fois sous QEMU ; matériel réel |
+| **ext4 en lecture seule** (`ardoise-ext4`) : superbloc, groupes 64 bits et `flex_bg`, inodes, arbres d'étendues, dossiers linéaires et `htree`, liens, fichiers creux, `inline_data`, sommes `metadata_csum` vérifiées, fonctionnalité inconnue refusée ; table **GPT** (`ardoise-gpt`) ; servi par le protocole `SFS1` (`Ext4Volume`) ; cinq images de `mke2fs` relues à l'identique, volumes abîmés parcourus sous budget, cibles de fuzzing `ext4` et `gpt` | service `ext4d` dans Silex ; rejeu du journal (un volume pas démonté proprement est refusé) ; écriture ext4 (aucune, par construction) ; mutations et Miri d'`ardoise-ext4` ; un disque réel |
 | image de référence figée, relue à l'identique par un lecteur Python indépendant | chiffrement authentifié (jalon 3.9 de Silex) : seule sa place est réservée dans le format |
 
 ## Essayer en trois commandes
@@ -138,6 +139,7 @@ scripts/essai-fichiers.py target/essai/fichiers/esp target/essai/fichiers/travai
 |---|---|
 | `ardoised` | le service : fabrique le volume, reçoit, fait servir par `ardoise-serve`, répond ; deux `unsafe` (point d'entrée, tampon de messages) |
 | `ardoise-witness` | programme d'essai à la place de l'explorateur ; jamais livré |
+| `ardoise-boucle` | la boucle d'un service : recevoir une demande, la faire servir, répondre |
 | `ardoise-rt` | tampon de messages du fil et `FsLink`, le transport du client sur Basalte : le modèle à recopier par un autre dépôt |
 
 Brancher le service dans un assemblage : `[fs] source = boot:ardoised`,
@@ -174,8 +176,8 @@ Silex (l'assemblage), Basalte (le noyau), Galet (le chargeur), Jaspe (la
 boîte à outils graphique), Pyrite (le compilateur et la bibliothèque
 standard), Géode (les applications) et **Ardoise** (les fichiers).
 
-Ardoise tient le format, le cœur, l'outil hôte, le protocole de fichiers
-et le service `ardoised`. Elle ne décide pas **qui** reçoit quel dossier
+Ardoise tient le format, le cœur, l'outil hôte, le protocole de fichiers,
+le service `ardoised` et les lecteurs des formats des autres (ext4, GPT). Elle ne décide pas **qui** reçoit quel dossier
 (c'est `permd`, dans Silex) : elle fournit le mécanisme (poignées de
 dossier, domaines de quota).
 
@@ -195,6 +197,8 @@ cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- image --seconds 60  # 
 cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- write --seconds 60  # écriture contre le modèle de référence
 cargo test --release -p ardoise-sim --test coupures -- --nocapture            # campagne de coupures de courant
 cargo run --release -p ardoise-fuzz --bin ardoise-mesure   # débits
+scripts/images-ext4.sh                                      # images ext4 d'essai (mke2fs, sans droits), sous target/ext4-images
+cargo run --release -p ardoise-fuzz --bin ardoise-fuzz -- ext4 --seconds 60   # volumes ext4 abîmés
 python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendant
 ```
 
@@ -209,6 +213,7 @@ python3 outils/lire.py tests/vecteurs/reference.img        # lecteur indépendan
 | A.3 | 0.6.0 pour le protocole | hôte | protocole de fichiers (fait, en avance, à la demande du premier bureau) ; cache partagé, lectures parallèles (à faire) |
 | — | 0.5.0 | hôte | relecture n° 2 : le banc juge les refus (fait) |
 | — | 0.7.0 | Silex (QEMU) | `ardoised` sur un volume en mémoire, lecture et écriture, relance (fait, en avance) |
+| — | 0.8.0 | hôte | ext4 en lecture seule et GPT, servis par le même protocole (fait, à la demande de l'explorateur) |
 | A.4 | à venir | Silex | service `fs` en lecture sur un disque (attend le protocole de blocs de Quartz) |
 | A.5 | à venir | Silex | service `fs` en écriture |
 | A.6 | à venir | hôte puis Silex | instantanés |

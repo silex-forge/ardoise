@@ -79,6 +79,20 @@ impl Crc32c {
         Self { state: u32::MAX }
     }
 
+    /// Reprend un calcul à l'état brut `state` (sans l'inversion finale) :
+    /// pour les formats qui enchaînent des sommes en passant l'état de
+    /// l'une comme graine de la suivante (ext4).
+    #[must_use]
+    pub const fn resume(state: u32) -> Self {
+        Self { state }
+    }
+
+    /// État brut du calcul : [`Self::finish`] sans l'inversion finale.
+    #[must_use]
+    pub const fn state(&self) -> u32 {
+        self.state
+    }
+
     /// Ajoute des octets.
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;

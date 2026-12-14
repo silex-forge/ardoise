@@ -11,15 +11,17 @@ exclude = ["services", "target"]
 members = [
     "crates/ardoise",
     "crates/ardoise-core",
+    "crates/ardoise-ext4",
     "crates/ardoise-format",
     "crates/ardoise-fuzz",
+    "crates/ardoise-gpt",
     "crates/ardoise-proto",
     "crates/ardoise-serve",
     "crates/ardoise-sim",
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/ardoise"

@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use ardoise_format::{BLOCK_SIZE, Block};
+use ardoise_format::{BLOCK_SIZE, BLOCK_SIZE_U64, Block};
 
 /// Échec d'entrée-sortie du périphérique.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,35 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &D {
     fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
         (**self).read_block(index, buf)
     }
+}
+
+/// Lit `buf.len()` octets à l'octet `offset` du périphérique, à cheval sur
+/// autant de blocs qu'il faut (structures qui ne sont pas alignées sur
+/// 4 096 octets : table de partitions, autres systèmes de fichiers).
+///
+/// # Errors
+/// [`IoError`] : lecture refusée, ou plage hors du périphérique.
+pub fn read_bytes<D: BlockDevice + ?Sized>(
+    dev: &D,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(), IoError> {
+    let mut block = [0u8; BLOCK_SIZE];
+    let mut at = offset;
+    let mut done = 0usize;
+    while done < buf.len() {
+        dev.read_block(at / BLOCK_SIZE_U64, &mut block)?;
+        let skip = usize::try_from(at % BLOCK_SIZE_U64).map_err(|_| IoError)?;
+        let part = block.get(skip..).ok_or(IoError)?;
+        let rest = buf.get_mut(done..).ok_or(IoError)?;
+        let len = part.len().min(rest.len());
+        rest.get_mut(..len)
+            .ok_or(IoError)?
+            .copy_from_slice(part.get(..len).ok_or(IoError)?);
+        done = done.checked_add(len).ok_or(IoError)?;
+        at = at.checked_add(len as u64).ok_or(IoError)?;
+    }
+    Ok(())
 }
 
 /// Volume en mémoire, bloc par bloc.

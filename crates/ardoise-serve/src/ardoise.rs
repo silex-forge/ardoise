@@ -88,10 +88,12 @@ const fn kind(kind: ObjectKind) -> Result<Kind, Status> {
     }
 }
 
-const fn object(kind: Kind) -> ObjectKind {
+/// Ardoise ne range que des fichiers et des dossiers.
+const fn object(kind: Kind) -> Result<ObjectKind, Status> {
     match kind {
-        Kind::File => ObjectKind::File,
-        Kind::Directory => ObjectKind::Directory,
+        Kind::File => Ok(ObjectKind::File),
+        Kind::Directory => Ok(ObjectKind::Directory),
+        Kind::Link | Kind::Other => Err(Status::BadRequest),
     }
 }
 
@@ -138,7 +140,8 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
     }
 
     fn create(&mut self, dir: u64, name: &[u8], kind: Kind, now: u64) -> Result<u64, Status> {
-        self.mutate(now, |fs, budget| fs.create(dir, name, object(kind), budget))
+        let kind = object(kind)?;
+        self.mutate(now, |fs, budget| fs.create(dir, name, kind, budget))
     }
 
     fn write(&mut self, id: u64, offset: u64, data: &[u8], now: u64) -> Result<(), Status> {

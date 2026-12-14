@@ -10,7 +10,9 @@ default-run = "ardoise-fuzz"
 
 [dependencies]
 ardoise-core = { path = "../ardoise-core" }
+ardoise-ext4 = { path = "../ardoise-ext4" }
 ardoise-format = { path = "../ardoise-format" }
+ardoise-gpt = { path = "../ardoise-gpt" }
 ardoise-sim = { path = "../ardoise-sim" }
 
 [lints]

@@ -32,8 +32,12 @@ séparés par un seul `/`, sans `/` en tête ni en queue. Le chemin vide
 désigne le dossier lui-même. Un **nom** suit la règle du format : 1 à 255
 octets, UTF-8 valide, sans `/` ni NUL, différent de `.` et de `..`.
 
-Aucun chemin ne remonte et le volume n'a ni lien ni point de montage : un
-client ne nomme rien hors de son sous-arbre. Le client d'`ardoise-proto`
+Aucun chemin ne remonte et le service ne suit ni lien ni point de
+montage : un client ne nomme rien hors de son sous-arbre. Un volume
+Ardoise n'a pas de lien ; un volume étranger (ext4) en a : le lien y est
+une **donnée**, listée avec son genre, dont la cible se lit (demande 12)
+sans que le service la suive jamais, et que nul chemin ne traverse
+(`NotADirectory`). Le client d'`ardoise-proto`
 n'envoie pas un chemin invalide (`Unsendable`) ; envoyé quand même, il est
 refusé (`InvalidName`).
 
@@ -63,6 +67,7 @@ absente, sinon `BadRequest`.
 | 9 | renommer | longueur du départ | 1 : remplacer | | départ puis arrivée, accolés | fait |
 | 10 | supprimer | | | | chemin non vide | fait |
 | 11 | synchroniser | | | | | génération |
+| 12 | lire un lien | | | | chemin non vide | octets : la cible |
 
 Drapeaux d'ouverture : `CREATE` 1, `EXCLUSIVE` 2, `TRUNCATE` 4,
 `DIRECTORY` 8, `WRITE` 16. `DIRECTORY` s'emploie seul (ouvrir un dossier
@@ -82,6 +87,13 @@ le précédent).
 
 Renommer déplace dans le sous-arbre du client ; les deux chemins tiennent
 ensemble dans 256 octets. Supprimer retire un fichier, ou un dossier vide.
+
+Lire un lien rend sa cible telle qu'elle est rangée, sans l'interpréter ni
+la suivre : ce qu'elle désigne se rouvre par un chemin, que le service
+confine comme tout autre. Une cible de plus de 256 octets est refusée
+(`TooLarge`) ; ce qui n'est pas un lien, `NotALink`. Un lien ou un objet
+d'un autre genre (périphérique, tube) ne s'ouvre pas : `NotAFile`, ou
+`NotADirectory` si un dossier était demandé.
 
 Synchroniser valide tout ce que le service a accepté, de tous les clients :
 au retour c'est durable (autant que le périphérique le promet). Sans cela,
@@ -105,7 +117,9 @@ aucune donnée ; **un refus est sans effet**.
 | métadonnées | genre | taille | date | |
 | synchronisé | génération | | | |
 
-Genre : 1 fichier, 2 dossier. Taille : octets d'un fichier, entrées d'un
+Genre : 1 fichier, 2 dossier, 3 lien symbolique, 4 autre (périphérique,
+tube, prise : listé, jamais ouvert). Les genres 3 et 4 ne viennent que
+d'un volume étranger. Taille : octets d'un fichier, entrées d'un
 dossier. Date : dernière modification, à l'horloge du service (ns).
 
 | Code | Refus | Sens |
@@ -128,6 +142,8 @@ dossier. Date : dernière modification, à l'horloge du service (ns).
 | 16 | `Io` | le périphérique a échoué |
 | 17 | `Limit` | la demande coûterait trop de travail ou de mémoire |
 | 18 | `InvalidMove` | dossier déplacé dans son sous-arbre, ou vers un autre domaine |
+| 19 | `NotALink` | un lien symbolique était attendu |
+| 20 | `Unsupported` | le volume (étranger) porte ce que le service ne sait pas lire |
 
 ## 5. Le client
 
@@ -157,7 +173,18 @@ partie).
   s'ajoutera sans changer ces messages.
 - Le service n'apprend pas la mort d'un client : ses poignées restent
   prises jusqu'à la relance du service.
-- Pas de liens, pas de droits par fichier, pas d'heure de création, pas
+- Un volume ext4 est servi en **lecture seule** : toute modification et
+  la synchronisation rendent `ReadOnly` ; la taille d'un dossier y vaut 0 ;
+  un nom qui n'est pas un nom du protocole (UTF-8 invalide) n'y est ni
+  listé ni trouvé ; lister un dossier le parcourt en entier à chaque
+  entrée (un dossier ext4 n'est pas trié), sous le budget d'une demande :
+  un très grand dossier rend `Limit`.
+- Pas de création de liens, pas de droits par fichier, pas d'heure de création, pas
   d'espace libre : rien de cela n'est dans la version 1.
+- Ajouts de la 0.8.0, sans changer ce qui précédait : demande 12, genres
+  3 et 4, refus 19 et 20. Un client d'avant ne les rencontre pas chez
+  `ardoised` (un volume Ardoise n'a ni lien ni objet d'un autre genre) ;
+  chez un service ext4, il refuse un genre qu'il ne connaît pas
+  (`Malformed`) : il faut le client de la 0.8.0.
 - Le droit d'un appelant est une table du service, pas encore une poignée
   de dossier transmissible (plan A.4).

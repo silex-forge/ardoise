@@ -55,6 +55,12 @@ pub enum Kind {
     File,
     /// Dossier.
     Directory,
+    /// Lien symbolique d'un volume étranger : une donnée, que le service
+    /// ne suit jamais ; sa cible se lit par `ReadLink`.
+    Link,
+    /// Ni fichier, ni dossier, ni lien (périphérique, tube…) : listé,
+    /// jamais ouvert.
+    Other,
 }
 
 impl Kind {
@@ -64,6 +70,8 @@ impl Kind {
         match self {
             Self::File => 1,
             Self::Directory => 2,
+            Self::Link => 3,
+            Self::Other => 4,
         }
     }
 
@@ -73,6 +81,8 @@ impl Kind {
         match code {
             1 => Some(Self::File),
             2 => Some(Self::Directory),
+            3 => Some(Self::Link),
+            4 => Some(Self::Other),
             _ => None,
         }
     }
@@ -219,6 +229,11 @@ pub enum Status {
     /// Déplacement refusé : un dossier dans son propre sous-arbre, ou vers
     /// un autre domaine de quota.
     InvalidMove,
+    /// Un lien symbolique était attendu.
+    NotALink,
+    /// Le volume (étranger) porte ce que le service ne sait pas lire :
+    /// fonctionnalité inconnue, chiffrement, journal à rejouer.
+    Unsupported,
 }
 
 impl Status {
@@ -244,6 +259,8 @@ impl Status {
             Self::Io => 16,
             Self::Limit => 17,
             Self::InvalidMove => 18,
+            Self::NotALink => 19,
+            Self::Unsupported => 20,
         }
     }
 
@@ -269,6 +286,8 @@ impl Status {
             16 => Self::Io,
             17 => Self::Limit,
             18 => Self::InvalidMove,
+            19 => Self::NotALink,
+            20 => Self::Unsupported,
             _ => return None,
         })
     }

@@ -530,3 +530,26 @@ fn check_accepts_a_fresh_image_and_finds_damage() {
         }]
     );
 }
+
+#[test]
+fn bytes_are_read_across_blocks_and_never_past_the_end() {
+    let mut dev = MemDevice::new(3);
+    for (i, byte) in dev.block_mut(0).unwrap().iter_mut().enumerate() {
+        *byte = i as u8;
+    }
+    dev.block_mut(1).unwrap().fill(0xAA);
+    dev.block_mut(2).unwrap().fill(0xBB);
+    let mut buf = [0u8; 8];
+    read_bytes(&dev, 4092, &mut buf).unwrap();
+    assert_eq!(buf, [252, 253, 254, 255, 0xAA, 0xAA, 0xAA, 0xAA]);
+    let mut long = vec![0u8; 4096 + 10];
+    read_bytes(&dev, 4090, &mut long).unwrap();
+    assert_eq!(long[5], 255);
+    assert_eq!(long[6], 0xAA);
+    assert_eq!(long[4096 + 9], 0xBB);
+    read_bytes(&dev, 3 * 4096 - 8, &mut buf).unwrap();
+    assert_eq!(buf, [0xBB; 8]);
+    assert_eq!(read_bytes(&dev, 3 * 4096 - 7, &mut buf), Err(IoError));
+    assert_eq!(read_bytes(&dev, u64::MAX - 3, &mut buf), Err(IoError));
+    assert_eq!(read_bytes(&dev, 3 * 4096, &mut []), Ok(()));
+}

@@ -64,8 +64,13 @@ class Machine:
         shutil.copyfile(variables, own_variables)
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK) and not os.environ.get("ARDOISE_NO_KVM")
         cpu = ["-cpu", "host,la57=off", "-accel", "kvm"] if kvm else ["-cpu", "max,la57=off"]
+        # Sous KVM, l'APIC local émulé par QEMU (`kernel-irqchip=split`) :
+        # avec celui du noyau de l'hôte, un processeur virtuel endormi par
+        # `hlt` n'est parfois plus réveillé à l'échéance de sa minuterie, et
+        # la machine reste dans le menu du chargeur (constat de l'assemblage).
+        machine = "q35,kernel-irqchip=split" if kvm else "q35"
         self.qemu = subprocess.Popen([
-            "qemu-system-x86_64", "-machine", "q35", *cpu, "-m", "256M",
+            "qemu-system-x86_64", "-machine", machine, *cpu, "-m", "256M",
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={own_variables}",
             "-drive", f"format=raw,file=fat:rw:{esp}",

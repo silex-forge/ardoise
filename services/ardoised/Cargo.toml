@@ -22,6 +22,7 @@ essai-mort = []
 ardoise-core = { path = "../../crates/ardoise-core" }
 ardoise-format = { path = "../../crates/ardoise-format" }
 ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-boucle = { path = "../boucle" }
 ardoise-rt = { path = "../rt" }
 ardoise-serve = { path = "../../crates/ardoise-serve" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

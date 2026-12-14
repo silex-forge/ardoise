@@ -329,3 +329,25 @@ fn a_reply_of_another_shape_is_refused_by_each_operation() {
     assert_eq!(c.read(h(1), 0, &mut buf), Err(Error::Malformed));
     assert_eq!(c.next_entry(h(1), b"", &mut name), Err(Error::Malformed));
 }
+
+#[test]
+fn a_link_is_read_in_one_message_and_never_followed() {
+    let mut c = client(&[
+        ([0, 11, 0, 0], b"bonjour.txt"),
+        ([19, 0, 0, 0], b""),
+        ([0, 5, 0, 0], b""),
+    ]);
+    let mut target = [0u8; DATA_MAX];
+    assert_eq!(c.read_link(b"lien", &mut target), Ok(11));
+    assert_eq!(&target[..11], b"bonjour.txt");
+    assert_eq!(
+        c.read_link(b"fichier", &mut target),
+        Err(Error::Refused(Status::NotALink))
+    );
+    // Une longueur annoncée qui n'est pas celle reçue.
+    assert_eq!(c.read_link(b"lien", &mut target), Err(Error::Malformed));
+    assert_eq!(c.read_link(b"", &mut target), Err(Error::Unsendable));
+    let sent = sent(&mut c);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0], ([12, 0, 0, 0], b"lien".to_vec()));
+}

@@ -25,16 +25,16 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use ardoise_boucle::serve;
 use ardoise_core::{
     BlockDevice, BlockDeviceMut, BuildOptions, Dir, Entry, FsWriter, IoError, MemDevice,
     WriteOptions, build,
 };
 use ardoise_format::Block;
-use ardoise_proto::{DATA_MAX, LABEL, Status};
-use ardoise_rt::{Buffer, Line, data_len, handles, protocol, say};
+use ardoise_rt::{Buffer, EXIT_KERNEL, Line, say};
 use ardoise_serve::{ArdoiseVolume, Server};
 use basalte_sys::heap::{ProcessHeap, heap_words};
-use basalte_sys::{INFO_NOTIFICATION, clock_now, message_info, process_exit, receive, reply};
+use basalte_sys::{clock_now, process_exit};
 
 /// Borne du tas : le volume, ses modifications en attente, les tables.
 const HEAP_BYTES: usize = 20 << 20;
@@ -52,9 +52,6 @@ const PENDING_BYTES: u64 = 4 << 20;
 
 /// Code de sortie : volume impossible à fabriquer.
 const EXIT_VOLUME: u64 = 2;
-/// Code de sortie : appel au noyau refusé. Ce n'est pas le code définitif
-/// de Basalte (3) : le superviseur relance.
-const EXIT_KERNEL: u64 = 4;
 
 /// Le volume en mémoire. Il dit la vérité sur lui-même : rien de ce qu'il
 /// reçoit n'est durable.
@@ -198,33 +195,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         .say();
     say(b"ardoised: serving home\n");
 
-    let mut data = [0u8; DATA_MAX];
-    let mut out = [0u8; DATA_MAX];
-    loop {
-        let message = match receive(ENDPOINT, u64::MAX) {
-            Ok(message) if message.info & INFO_NOTIFICATION != 0 => continue,
-            Ok(message) => message,
-            Err(_) => fail(b"receive", EXIT_KERNEL),
-        };
-        let len = data_len(message.info);
-        let Some(bytes) = data.get_mut(..len) else {
-            continue;
-        };
-        buffer.take(bytes);
-        #[cfg(feature = "essai-mort")]
-        death::check(message.words, bytes, restarts);
-        // Un autre protocole, ou une poignée jointe : ce n'est pas une
-        // demande de fichiers.
-        let (words, len) = if protocol(message.info) != LABEL || handles(message.info) != 0 {
-            ([Status::BadRequest.code(), 0, 0, 0], 0)
-        } else {
-            // L'heure d'une modification : l'horloge monotone du noyau.
-            let now = clock_now(0).unwrap_or(now);
-            server.serve(message.label, message.words, bytes, now, &mut out)
-        };
-        buffer.put(out.get(..len).unwrap_or(&[]));
-        let len = u64::try_from(len).unwrap_or(0);
-        // Un appelant mort entre-temps n'attend plus de réponse.
-        let _ = reply(message_info(len, 0, LABEL, false), words);
-    }
+    #[cfg(feature = "essai-mort")]
+    let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);
+    #[cfg(not(feature = "essai-mort"))]
+    let spy = |_: [u64; 4], _: &[u8]| {};
+    serve(b"ardoised", ENDPOINT, &mut buffer, &mut server, spy)
 }

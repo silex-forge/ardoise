@@ -3,23 +3,41 @@
 version = 4
 
 [[package]]
+name = "ardoise-boucle"
+version = "0.8.0"
+dependencies = [
+ "ardoise-proto",
+ "ardoise-rt",
+ "ardoise-serve",
+ "basalte-sys",
+]
+
+[[package]]
 name = "ardoise-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ardoise-format",
 ]
 
 [[package]]
+name = "ardoise-ext4"
+version = "0.8.0"
+dependencies = [
+ "ardoise-core",
+ "ardoise-format",
+]
+
+[[package]]
 name = "ardoise-format"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "ardoise-proto"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "ardoise-rt"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ardoise-proto",
  "basalte-abi",
@@ -29,16 +47,17 @@ dependencies = [
 
 [[package]]
 name = "ardoise-serve"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ardoise-core",
+ "ardoise-ext4",
  "ardoise-format",
  "ardoise-proto",
 ]
 
 [[package]]
 name = "ardoise-witness"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -47,8 +66,9 @@ dependencies = [
 
 [[package]]
 name = "ardoised"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
+ "ardoise-boucle",
  "ardoise-core",
  "ardoise-format",
  "ardoise-proto",

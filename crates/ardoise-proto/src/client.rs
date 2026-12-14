@@ -295,6 +295,26 @@ impl<L: Link> Client<L> {
         self.perform(&Request::Remove { path })
     }
 
+    /// Écrit dans `buf` la cible du lien symbolique `path` ; rend sa
+    /// longueur. La cible est une donnée : rien ne la suit.
+    ///
+    /// # Errors
+    /// [`Status::NotALink`], [`Status::TooLarge`] au-delà de 256 octets…
+    pub fn read_link(
+        &mut self,
+        path: &[u8],
+        buf: &mut [u8; DATA_MAX],
+    ) -> Result<usize, Error<L::Error>> {
+        let Reply::Data(target) = self.exchange(&Request::ReadLink { path })? else {
+            return Err(Error::Malformed);
+        };
+        let len = target.len();
+        buf.get_mut(..len)
+            .ok_or(Error::Malformed)?
+            .copy_from_slice(target);
+        Ok(len)
+    }
+
     /// Valide tout ce qui précède ; rend la génération du volume.
     ///
     /// # Errors

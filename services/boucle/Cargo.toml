@@ -1,0 +1,22 @@
+[package]
+name = "ardoise-boucle"
+description = "Boucle des services de fichiers d'Ardoise sur Basalte : recevoir une demande SFS1, la faire servir, répondre"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-rt = { path = "../rt" }
+ardoise-serve = { path = "../../crates/ardoise-serve" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+
+[lints]
+workspace = true

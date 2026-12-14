@@ -82,6 +82,7 @@ fn requests() -> Vec<Request<'static>> {
         },
         Request::Remove { path: b"a/b" },
         Request::Sync,
+        Request::ReadLink { path: b"a/lien" },
     ]
 }
 
@@ -118,6 +119,7 @@ fn every_request_expects_its_reply() {
         Expect::Done,
         Expect::Done,
         Expect::Synced,
+        Expect::Data,
     ];
     let got: Vec<Expect> = requests().iter().map(Request::expect).collect();
     assert_eq!(got, expected);
@@ -226,6 +228,7 @@ fn unsendable_requests_are_not_encoded() {
         Request::StatPath { path: b"a//b" },
         Request::MakeDir { path: b"" },
         Request::Remove { path: b"" },
+        Request::ReadLink { path: b"" },
         Request::Rename {
             from: b"",
             to: b"a",
@@ -277,7 +280,7 @@ fn every_field_of_a_request_is_checked() {
         let (words, len) = request.encode(&mut data).unwrap();
         // Opération inconnue, ou bits hauts.
         refused(&request, 0, 0, Status::BadRequest);
-        refused(&request, 0, 12, Status::BadRequest);
+        refused(&request, 0, 13, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 8, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 63, Status::BadRequest);
         // Un mot inutilisé doit être nul.
@@ -418,7 +421,10 @@ fn uses(request: &Request<'_>, word: usize) -> bool {
         | Request::StatPath { .. } => word == 1,
         Request::Read { .. } => true,
         Request::Write { .. } | Request::Truncate { .. } | Request::Rename { .. } => word <= 2,
-        Request::MakeDir { .. } | Request::Remove { .. } | Request::Sync => false,
+        Request::MakeDir { .. }
+        | Request::Remove { .. }
+        | Request::Sync
+        | Request::ReadLink { .. } => false,
     }
 }
 
@@ -480,7 +486,7 @@ fn every_reply_round_trips() {
         Expect::Meta,
         Expect::Synced,
     ] {
-        for code in 1..=18 {
+        for code in 1..=20 {
             let status = Status::from_code(code).unwrap();
             assert_eq!(status.code(), code);
             let mut data = [0; DATA_MAX];
@@ -491,7 +497,7 @@ fn every_reply_round_trips() {
         }
     }
     assert_eq!(Status::from_code(0), None);
-    assert_eq!(Status::from_code(19), None);
+    assert_eq!(Status::from_code(21), None);
 }
 
 #[test]
@@ -529,7 +535,7 @@ fn every_field_of_a_reply_is_checked() {
         let mut data = [0; DATA_MAX];
         let (words, len): (Words, usize) = reply.encode(&mut data).unwrap();
         // État inconnu.
-        malformed(expect, &reply, 0, 19);
+        malformed(expect, &reply, 0, 21);
         malformed(expect, &reply, 0, u64::MAX);
         // Un refus ne porte rien d'autre.
         let mut refusal = words;
@@ -546,7 +552,7 @@ fn every_field_of_a_reply_is_checked() {
     malformed(Expect::Opened, &opened, 1, 0);
     malformed(Expect::Opened, &opened, 1, 1 << 32);
     malformed(Expect::Opened, &opened, 2, 0);
-    malformed(Expect::Opened, &opened, 2, 3);
+    malformed(Expect::Opened, &opened, 2, 5);
     assert_eq!(Reply::decode(Expect::Opened, [0, 1, 1, 0], b"x"), None);
 
     // Données : la longueur annoncée est celle reçue.
@@ -564,7 +570,7 @@ fn every_field_of_a_reply_is_checked() {
     assert_eq!(Reply::decode(Expect::Written, [0, 5, 0, 0], b"x"), None);
 
     // Entrée : genre connu, nom valide ; la fin ne porte rien.
-    assert_eq!(Reply::decode(Expect::Entry, [0, 3, 0, 0], b"n"), None);
+    assert_eq!(Reply::decode(Expect::Entry, [0, 5, 0, 0], b"n"), None);
     assert_eq!(Reply::decode(Expect::Entry, [0, 1, 0, 0], b"a/b"), None);
     assert_eq!(Reply::decode(Expect::Entry, [0, 1, 0, 0], b""), None);
     assert_eq!(Reply::decode(Expect::Entry, [0, 0, 1, 0], b""), None);
@@ -573,7 +579,7 @@ fn every_field_of_a_reply_is_checked() {
 
     let metadata = Reply::Meta(meta(Kind::File));
     malformed(Expect::Meta, &metadata, 1, 0);
-    malformed(Expect::Meta, &metadata, 1, 3);
+    malformed(Expect::Meta, &metadata, 1, 5);
     assert_eq!(Reply::decode(Expect::Meta, [0, 1, 0, 0], b"x"), None);
 
     assert_eq!(Reply::decode(Expect::Synced, [0, 1, 1, 0], b""), None);
@@ -657,4 +663,33 @@ fn flags_combine_as_a_set() {
     assert!(!both.contains(OpenFlags::TRUNCATE));
     assert!(!OpenFlags::WRITE.contains(both));
     assert!(both.coherent() && !OpenFlags::CREATE.coherent());
+}
+
+#[test]
+fn the_four_kinds_have_their_codes() {
+    let kinds = [Kind::File, Kind::Directory, Kind::Link, Kind::Other];
+    for (kind, code) in kinds.into_iter().zip(1u64..) {
+        assert_eq!(kind.code(), code);
+        assert_eq!(Kind::from_code(code), Some(kind));
+        let reply = Reply::Meta(meta(kind));
+        let mut data = [0; DATA_MAX];
+        let (words, len) = reply.encode(&mut data).unwrap();
+        assert_eq!(
+            Reply::decode(Expect::Meta, words, &data[..len]),
+            Some(reply)
+        );
+    }
+    assert_eq!(Kind::from_code(0), None);
+    assert_eq!(Kind::from_code(5), None);
+}
+
+#[test]
+fn reading_a_link_is_operation_twelve_and_expects_data() {
+    let request = Request::ReadLink { path: b"lien" };
+    let mut data = [0; DATA_MAX];
+    let (words, len) = request.encode(&mut data).unwrap();
+    assert_eq!((words, &data[..len]), ([12, 0, 0, 0], b"lien".as_slice()));
+    assert_eq!(request.expect(), Expect::Data);
+    assert_eq!(Status::NotALink.code(), 19);
+    assert_eq!(Status::Unsupported.code(), 20);
 }

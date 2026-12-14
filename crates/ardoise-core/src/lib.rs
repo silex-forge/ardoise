@@ -31,7 +31,7 @@ pub use build::{
     build_with, default_reserve,
 };
 pub use check::{CheckLimits, CheckReport, check, memory_bound};
-pub use device::{BlockDevice, BlockDeviceMut, IoError, MemDevice};
+pub use device::{BlockDevice, BlockDeviceMut, IoError, MemDevice, read_bytes};
 pub use error::Error;
 pub use fs::{CopyState, Filesystem, MAX_LIST, MAX_PATH_LEN, MountReport, Stat};
 pub use scrub::{SCRUB_STEP_BLOCKS, ScrubCursor, ScrubStep};

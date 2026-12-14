@@ -100,3 +100,22 @@ fn single_bit_flip_changes_the_sum() {
         }
     }
 }
+
+#[test]
+fn a_sum_resumes_from_its_raw_state() {
+    use ardoise_format::crc32c::Crc32c;
+    let mut whole = Crc32c::new();
+    whole.update(b"ardoise et ext4");
+    assert_eq!(whole.state(), !whole.finish());
+    // L'état d'une première somme, graine de la suivante.
+    let mut first = Crc32c::new();
+    first.update(b"ardoise ");
+    let mut second = Crc32c::resume(first.state());
+    second.update(b"et ext4");
+    assert_eq!(second.finish(), whole.finish());
+    assert_eq!(Crc32c::resume(u32::MAX).finish(), Crc32c::new().finish());
+    // Valeur connue : la somme brute de « 123456789 » depuis 0xFFFFFFFF.
+    let mut known = Crc32c::resume(u32::MAX);
+    known.update(b"123456789");
+    assert_eq!(known.state(), !0xE306_9283);
+}
