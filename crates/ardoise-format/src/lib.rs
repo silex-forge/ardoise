@@ -43,7 +43,7 @@ pub use radix::{
     encode_radix, radix_capacity, radix_digit, radix_entry, radix_height_for, seal_bitmap,
 };
 pub use superblock::{
-    CHECKSUM_CRC32C, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MAGIC, Superblock, VERSION, position,
-    positions,
+    CHECKSUM_CRC32C, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MAGIC, Superblock, VERSION,
+    claimed_generation, position, positions,
 };
 pub use volume::Volume;

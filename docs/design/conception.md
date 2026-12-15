@@ -824,9 +824,30 @@ qu'aucun service ne puisse les oublier :
   (`AD324926-5D8C-402A-98C8-372AA0E8EE4B`) seule à convenir (ou seule de
   son étiquette), et un volume Ardoise valide déjà dedans (superbloc lu
   et vérifié, taille annoncée dans la partition). Une écriture hors de
-  ses blocs entiers est refusée avant le disque. Rien ici ne formate :
-  une partition vide, ou qui porte autre chose, n'est jamais écrite ;
-  formater est un geste à part, voulu, qui n'existe pas encore.
+  ses blocs entiers est refusée avant le disque. Ce chemin ne formate
+  pas : une partition vide, ou qui porte autre chose, n'y est jamais
+  écrite.
+- **On ne formate que le vierge** (non publié, hôte seulement). Quand le
+  relais du pilote ne confie qu'**une** partition, en blocs relatifs
+  (c'est lui qui en a vérifié le type, et qui borne), `granted` en fait
+  le même `ArdoisePartition`, et `claim` décide avant la première
+  écriture : un volume Ardoise qui se monte est monté ; une partition
+  vierge est formatée ; tout le reste est refusé. `examine`, qui regarde,
+  n'a que le trait de lecture. Vierge veut dire **sans signature
+  reconnue**, pas nulle — une partition neuve garde les octets de sa vie
+  d'avant : ni la marque d'Ardoise à l'une des quatre places de ses
+  superblocs, ni l'une des signatures d'une liste finie (`FOREIGN` :
+  ext2/3/4, GPT, secteur d'amorçage, LUKS, LVM, XFS, Btrfs, F2FS, swap,
+  NTFS, exFAT, ISO 9660, SquashFS, EROFS, bcachefs), lues dans les blocs
+  0, 1, 8 et 16. La marque d'Ardoise sans volume qui se monte est un
+  refus : un volume abîmé n'est jamais reformaté. Un bloc illisible est
+  un refus, pas un bloc vide. Une seule exception, pour qu'une coupure de
+  courant pendant le formatage ne condamne pas la partition : la marque
+  au seul bloc 1, à la génération de construction, somme fausse, sans
+  miroir — ce que laisse un premier superbloc à demi écrit, quand rien
+  n'a encore été validé — fait reprendre le formatage. La construction
+  écrit le superbloc primaire puis son miroir : coupée après le premier,
+  le volume se monte.
 
 Dans le doute, refus : deux partitions qui conviennent (`Ambiguous`,
 jamais « la première »), table abîmée, secteurs d'une autre taille que

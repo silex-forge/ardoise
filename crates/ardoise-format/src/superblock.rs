@@ -22,6 +22,8 @@ pub const KNOWN_RO_COMPAT: u32 = 0;
 pub const CHECKSUM_CRC32C: u8 = 1;
 /// Début de la somme du superbloc.
 const SUM_OFFSET: usize = BLOCK_SIZE - 8;
+/// Octet où commence la génération.
+const GENERATION_OFFSET: usize = 40;
 
 /// Superbloc décodé et validé.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +254,19 @@ pub fn positions(total_blocks: u64) -> [u64; 4] {
         total_blocks.saturating_sub(2),
         total_blocks.saturating_sub(1),
     ]
+}
+
+/// Ce qu'un bloc **dit** être, sans rien vérifier : s'il commence par la
+/// marque d'Ardoise, la génération qu'il annonce. Ni somme ni règle : un
+/// superbloc à demi écrit, ou abîmé, répond encore. Sert à reconnaître
+/// qu'une partition a porté un volume Ardoise avant de la dire vierge.
+#[must_use]
+pub fn claimed_generation(block: &Block) -> Option<u64> {
+    if block.get(..MAGIC.len()) != Some(MAGIC.as_slice()) {
+        return None;
+    }
+    let bytes = block.get(GENERATION_OFFSET..GENERATION_OFFSET.checked_add(8)?)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
 }
 
 /// Case et copie attendues à une position ; `None` si ce n'en est pas une.

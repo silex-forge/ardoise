@@ -1,5 +1,20 @@
 # Changelog
 
+## Non publié · « La partition confiée »
+
+**Hôte seulement, et sans version : rien de ceci n'est branché à `ardoised`, qui garde son volume en mémoire. Le relais d'écriture de Quartz (0.20.0) n'existe pas encore ; aucun scénario QEMU, rien sur un disque réel.**
+
+- **La décision** (`ardoise-disk`, `claim`) pour la partition que le relais du pilote confiera en entier, en blocs relatifs : volume Ardoise qui se monte → monté, sans une écriture ; vierge → formatée puis montée ; tout le reste → refus, sans une écriture. `examine`, qui dit ce que porte la partition, ne demande au périphérique que de lire.
+- **Vierge** veut dire sans signature reconnue, pas nulle (une partition neuve garde les octets de sa vie d'avant) : ni la marque d'Ardoise à l'une des quatre places de ses superblocs, ni l'une des vingt signatures de `FOREIGN` (LUKS, XFS, SquashFS, NTFS, exFAT, LVM, GPT, secteur d'amorçage, F2FS, EROFS, ext2/3/4, swap, bcachefs, ISO 9660, Btrfs), lues dans les blocs 0, 1, 8 et 16. La liste est finie : ZFS et un swap à pages de plus de 4 096 octets n'y sont pas. Deux de ces marques n'ont que deux octets : des restes quelconques peuvent, rarement, faire refuser une partition vierge ; jamais l'inverse.
+- **Un volume Ardoise abîmé n'est jamais reformaté** : la marque d'Ardoise sans volume qui se monte donne un refus (`Broken`), comme une version inconnue ; un arbre abîmé sous des superblocs sains est refusé au montage (`Mount`).
+- **Un bloc qui ne se lit pas n'est jamais pris pour un bloc vide** : refus (`Io`).
+- **Coupure de courant pendant le formatage** : la partition n'est pas perdue. Coupée avant le premier superbloc, elle est encore vierge ; pendant son écriture, elle est reconnue (cette seule marque, à la génération de construction, somme fausse, pas de miroir) et le formatage est repris ; après, le volume se monte. Essayé à chaque secteur du formatage, sur une partition nulle et sur des restes. Tout autre état qui porte la marque est refusé.
+- **Un disque qui ne promet pas de garder ses écritures** n'est pas formaté (`Volatile`), sauf décision explicite (`allow_volatile`) ; un volume déjà là s'y monte en lecture seule.
+- `granted` : la partition confiée en entier devient le périphérique inscriptible `ArdoisePartition`, en blocs entiers (les secteurs de queue ne sont jamais écrits), refusé si le relais ne laisse pas écrire.
+- `ardoise-format` : `claimed_generation`, ce qu'un bloc dit être sous la marque d'Ardoise, sans rien vérifier.
+- **Essais** contre un faux relais qui sert une partition en secteurs relatifs et fait échouer l'essai à toute demande hors de `[0, taille[` (vu échouer exprès, en lecture et en écriture) : onze essais ; chaque refus vérifié sans écriture, sans vidage, image inchangée à l'octet. Mutations d'`ardoise-disk` : 84, 62 détectées, 22 non viables, aucune manquée ; de `claimed_generation` : 4 sur 4. Miri : 18 essais d'`ardoise-disk` sur 18, lancé à la main (`./check.sh --miri-only ardoise-disk`) ; la crate n'est pas dans la porte, deux essais plus anciens de `disque.rs` y prenant près de 200 s.
+- **Reste à faire** : l'adaptateur d'écriture sur le protocole de blocs de Quartz, `ardoised` sur cette partition, les scénarios QEMU (extinction, coupure), le disque réel.
+
 ## 0.13.0 — 2026-12-15 · « Le disque d'un autre, lu pour de bon »
 
 **Sous QEMU seulement : rien n'a tourné sur un disque réel. Dépend de Quartz 0.19.0 (`aa07c5c`, épinglé dans `quartz.rev`), qui n'est pas publié : cette version ne se construit, services compris, qu'avec le dépôt de Quartz à côté.**

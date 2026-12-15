@@ -13,11 +13,17 @@
 //!   écrit sur `Sectors` seul ne peut pas écrire, quel que soit le droit
 //!   que le pilote lui laisse.
 //! - **Ardoise n'écrit que chez elle.** Le seul périphérique inscriptible,
-//!   [`ArdoisePartition`], ne se construit que par [`ardoise_partition`] :
-//!   partition du type [`ARDOISE_VOLUME`], seule de son espèce (ou de son
-//!   étiquette), et déjà formatée Ardoise (un superbloc valide y est lu).
-//!   Une écriture hors de ses blocs est refusée avant le disque. Rien ici
-//!   ne formate : une partition vide n'est jamais écrite.
+//!   [`ArdoisePartition`], ne se construit que de deux façons. Par
+//!   [`ardoise_partition`], sur un disque entier : partition du type
+//!   [`ARDOISE_VOLUME`], seule de son espèce (ou de son étiquette), et
+//!   déjà formatée Ardoise (un superbloc valide y est lu). Par
+//!   [`granted`], quand le relais du pilote ne confie qu'une partition,
+//!   en secteurs relatifs : la borne est alors aussi la sienne. Dans les
+//!   deux cas, une écriture hors de ses blocs est refusée avant le disque.
+//! - **On ne formate que le vierge.** Une partition confiée n'est écrite
+//!   qu'après [`claim`] : montée si elle porte un volume Ardoise, formatée
+//!   si elle ne porte aucune signature reconnue, refusée sinon, sans une
+//!   écriture. [`ardoise_partition`] ne formate jamais.
 //!
 //! Dans le doute, refus : deux partitions qui conviennent
 //! ([`DiskError::Ambiguous`]), une table abîmée, des secteurs d'une taille
@@ -27,6 +33,10 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod claim;
+
+pub use claim::{ClaimError, Content, FOREIGN, Fresh, Origin, Signature, claim, examine};
 
 use ardoise_core::{BlockDevice, BlockDeviceMut, Filesystem, IoError};
 use ardoise_format::Block;
@@ -262,8 +272,10 @@ pub fn linux_area<S: Sectors>(disk: S, label: Option<&str>) -> Result<Area<S>, D
     Area::new(disk, partition.first_byte, partition.bytes)
 }
 
-/// La partition Ardoise d'un disque, seul périphérique inscriptible de ce
-/// crate. Elle ne se construit que par [`ardoise_partition`].
+/// La partition où Ardoise écrit, seul périphérique inscriptible de ce
+/// crate. Elle ne se construit que par [`ardoise_partition`] (choisie dans
+/// la table d'un disque entier, déjà formatée) ou par [`granted`] (confiée
+/// en entier par le relais du pilote).
 #[derive(Debug)]
 pub struct ArdoisePartition<S> {
     area: Area<S>,
@@ -338,4 +350,22 @@ pub fn ardoise_partition<S: SectorsMut>(
         return Err(DiskError::NotArdoise);
     }
     Ok(partition)
+}
+
+/// La partition que le relais du pilote confie **en entier**, pour y
+/// écrire : le relais n'en sert pas d'autre, en secteurs relatifs, et
+/// c'est lui qui a vérifié son type. Rien n'est lu ni écrit ici, et rien
+/// ne dit ce qu'elle porte : c'est l'affaire de [`claim`], avant la
+/// première écriture.
+///
+/// # Errors
+/// [`DiskError::ReadOnly`] si le relais ne laisse pas écrire,
+/// [`DiskError::Geometry`] pour une géométrie impossible.
+pub fn granted<S: SectorsMut>(disk: S) -> Result<ArdoisePartition<S>, DiskError> {
+    if !disk.writable() {
+        return Err(DiskError::ReadOnly);
+    }
+    let area = Area::whole(disk)?;
+    let blocks = area.bytes() / BLOCK;
+    Ok(ArdoisePartition { area, blocks })
 }

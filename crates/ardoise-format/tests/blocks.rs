@@ -126,6 +126,25 @@ fn feature_flags() {
 }
 
 #[test]
+fn a_block_says_its_generation_only_under_the_ardoise_mark() {
+    let mut b = sb().encode().unwrap();
+    assert_eq!(claimed_generation(&b), Some(4));
+    // Ni la somme ni les règles ne comptent : un superbloc à demi écrit
+    // répond encore.
+    b[512..].fill(0xA5);
+    assert_eq!(claimed_generation(&b), Some(4));
+    b[40..48].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(claimed_generation(&b), Some(0x0102_0304_0506_0708));
+    // Sans la marque entière, rien.
+    for i in 0..8 {
+        let mut other = b;
+        other[i] ^= 1;
+        assert_eq!(claimed_generation(&other), None, "octet {i}");
+    }
+    assert_eq!(claimed_generation(&[0u8; 4096]), None);
+}
+
+#[test]
 fn superblock_refuses_each_rule() {
     let good = sb().encode().unwrap();
     let resum = |mut b: Block| {
