@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.1 — 2026-12-15 · « La marge de Miri, tenue »
+
+- La porte complète de la 0.11.0 est verte (174 essais sur 174 sous Miri, neuf cibles de fuzzing), mais `a_replacement_cut_at_any_call_leaves_the_old_content_whole` (`ardoise-serve`) y prenait 159 s sous Miri, au-delà de la moitié du plafond de la CI (150 s). Sous Miri seulement, il coupe le transport à quatre appels au lieu de neuf — à l'ouverture, au milieu des écritures, au renommage, et jamais : même sens, 70 s mesuré seul. Hors Miri, les neuf.
+- Aucun changement de code livré.
+
 ## 0.11.0 — 2026-12-15 · « Remplacer sans jamais vider, et du disque au volume »
 
 - **Remplacement atomique d'un contenu : `Client::replace(path, data)`** (`ardoise-proto`), à la demande de l'assembleur (A-14). Un client qui enregistrait un document en rouvrant son fichier avec `TRUNCATE` le laissait **vide** si une écriture était refusée ou coupée en route : perte de données. `replace` écrit le nouveau contenu dans `chemin.~sfs`, puis le fait renommer par-dessus `chemin` — une seule modification du volume à copie sur écriture. Tant que ce renommage n'a pas réussi, l'ancien contenu n'est pas touché. Aucune demande nouvelle : un service d'avant le sert déjà. Essais écrits d'abord : volume plein au milieu (ancien contenu intact, validé ou non, rien qui traîne, volume encore utilisable), transport coupé à chacun des sept appels comme un service tué (ancien contenu intact, reste repris ensuite), refus sans effet. Limites dites au § 5.2 du protocole : chemin de 125 octets au plus, place de l'ancien et du nouveau à la fois, reste visible après une mort en route, deux clients sur le même fichier non départagés ; et, sur le volume en mémoire d'aujourd'hui, un service tué perd tout le volume. La suite des demandes est tenue une à une contre un transport scénarisé ; mutations d'`ardoise-proto` rejouées en entier : 234 mutants, 198 attrapés, 36 non viables, aucun manqué.

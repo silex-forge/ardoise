@@ -814,8 +814,15 @@ fn a_replacement_refused_by_a_full_volume_leaves_the_old_content() {
 fn a_replacement_cut_at_any_call_leaves_the_old_content_whole() {
     let new = vec![7u8; 1000];
     let mut verdicts = Vec::new();
-    // Ouvrir, quatre écritures, fermer, renommer : sept appels.
-    for left in 0..9 {
+    // Ouvrir, quatre écritures, fermer, renommer : sept appels. Sous Miri,
+    // quatre coupures au lieu de neuf : à l'ouverture, au milieu des
+    // écritures, au renommage, et aucune.
+    let cuts: &[u32] = if cfg!(miri) {
+        &[0, 3, 6, 7]
+    } else {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8]
+    };
+    for &left in cuts {
         let server = world();
         client(&server, 1).replace(b"notes.txt", b"ancien").unwrap();
         let mut cut = Client::new(Cut {
@@ -841,8 +848,6 @@ fn a_replacement_cut_at_any_call_leaves_the_old_content_whole() {
         assert_eq!(content(&mut c, b"notes.txt"), b"ensuite");
         assert_eq!(names(&mut c, b""), HOME);
     }
-    assert_eq!(
-        verdicts,
-        [false, false, false, false, false, false, false, true, true]
-    );
+    let expected: Vec<bool> = cuts.iter().map(|&left| left >= 7).collect();
+    assert_eq!(verdicts, expected);
 }
