@@ -12,10 +12,10 @@
 #![no_std]
 
 use ardoise_proto::{DATA_MAX, LABEL, Link, Words};
-use basalte_abi::BUFFER_DATA;
+use basalte_abi::{BUFFER_DATA, BUFFER_HANDLES, BUFFER_RIGHTS};
 use basalte_manifest::StartWord;
 use basalte_sys::start::{Cap, start_block};
-use basalte_sys::{Error, call, debug_write, log_write, message_info};
+use basalte_sys::{Error, Rights, call, debug_write, log_write, message_info};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Taille d'une page.
@@ -140,6 +140,25 @@ impl Buffer {
                 // écriture pour la vie du processus (contrat de `new`) ;
                 // le noyau n'y touche que pendant un appel de ce fil.
                 unsafe { address.write_volatile(*byte) };
+            }
+        }
+    }
+
+    /// Joint `handle` au prochain message envoyé, réduit à `rights` :
+    /// l'appel doit annoncer une poignée.
+    #[allow(unsafe_code)]
+    pub fn attach(&mut self, handle: u64, rights: Rights) {
+        // Une poignée qui ne tient pas dans 32 bits n'existe pas : 0 est
+        // refusé par le noyau.
+        let handle = u32::try_from(handle).unwrap_or(0).to_le_bytes();
+        let rights = rights.bits().to_le_bytes();
+        let fields = (BUFFER_HANDLES..)
+            .zip(handle)
+            .chain((BUFFER_RIGHTS..).zip(rights));
+        for (offset, byte) in fields {
+            if let Some(address) = self.address(offset) {
+                // SAFETY: comme `put`.
+                unsafe { address.write_volatile(byte) };
             }
         }
     }

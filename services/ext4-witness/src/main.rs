@@ -12,6 +12,7 @@
 //! constate que rien ne s'écrit, et écrit au journal ce qu'il voit.
 #![no_std]
 #![no_main]
+#![cfg_attr(feature = "essai-hostile", allow(dead_code))]
 
 use ardoise_proto::{Client, DATA_MAX, Error, Kind, NAME_MAX, OpenFlags, Status};
 use ardoise_rt::{Buffer, FsLink, Line, say};
@@ -117,6 +118,124 @@ fn first_line(fs: &mut Fs<'_>, path: &[u8]) {
     need(fs.close(file.handle), b"close file");
 }
 
+/// Compte des réponses d'un volume hostile.
+#[cfg(feature = "essai-hostile")]
+#[derive(Default)]
+struct Survey {
+    served: u64,
+    refused: u64,
+}
+
+#[cfg(feature = "essai-hostile")]
+impl Survey {
+    /// Range une réponse. Un refus typé est une réponse ; un transport
+    /// coupé ou une réponse hors protocole, non : le service est tombé ou
+    /// ment.
+    fn note<T>(&mut self, result: Result<T, Failure>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.served = self.served.saturating_add(1);
+                Some(value)
+            }
+            Err(Error::Refused(_)) => {
+                self.refused = self.refused.saturating_add(1);
+                None
+            }
+            Err(Error::Link(_)) => fail(b"service gone"),
+            Err(_) => fail(b"answer outside the protocol"),
+        }
+    }
+
+    /// Ouvre, liste ou lit tout ce que la racine nomme, quoi que le volume
+    /// réponde : au plus 64 entrées, 256 Kio par fichier.
+    fn walk(&mut self, fs: &mut Fs<'_>) {
+        let Some(root) = self.note(fs.open(b"", OpenFlags::DIRECTORY)) else {
+            return;
+        };
+        let mut name = [0u8; NAME_MAX];
+        let mut after = [0u8; NAME_MAX];
+        let mut len = 0usize;
+        for _ in 0..64 {
+            let previous = after.get(..len).unwrap_or(&[]);
+            let Some(Some(entry)) = self.note(fs.next_entry(root.handle, previous, &mut name))
+            else {
+                break;
+            };
+            after = name;
+            len = entry.len;
+            let path = name.get(..entry.len).unwrap_or(b"?");
+            match entry.meta.kind {
+                Kind::File => self.file(fs, path),
+                Kind::Directory => self.directory(fs, path),
+                Kind::Link => {
+                    let _ = self.note(fs.read_link(path, &mut [0u8; DATA_MAX]));
+                }
+                Kind::Other => {}
+            }
+        }
+        let _ = self.note(fs.close(root.handle));
+    }
+
+    fn file(&mut self, fs: &mut Fs<'_>, path: &[u8]) {
+        let Some(file) = self.note(fs.open(path, OpenFlags::READ)) else {
+            return;
+        };
+        let mut data = [0u8; 200];
+        let mut at = 0u64;
+        while at < 256 * 1024 {
+            match self.note(fs.read(file.handle, at, &mut data)) {
+                Some(count) if count > 0 => {
+                    at = at.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+                }
+                _ => break,
+            }
+        }
+        let _ = self.note(fs.close(file.handle));
+    }
+
+    fn directory(&mut self, fs: &mut Fs<'_>, path: &[u8]) {
+        let Some(dir) = self.note(fs.open(path, OpenFlags::DIRECTORY)) else {
+            return;
+        };
+        let mut name = [0u8; NAME_MAX];
+        let mut after = [0u8; NAME_MAX];
+        let mut len = 0usize;
+        for _ in 0..64 {
+            let previous = after.get(..len).unwrap_or(&[]);
+            let Some(Some(entry)) = self.note(fs.next_entry(dir.handle, previous, &mut name))
+            else {
+                break;
+            };
+            after = name;
+            len = entry.len;
+        }
+        let _ = self.note(fs.close(dir.handle));
+    }
+}
+
+/// Volume aux inodes absurdes : tout est demandé, tout refus typé est
+/// admis, et le service doit répondre encore après.
+#[cfg(feature = "essai-hostile")]
+fn hostile(fs: &mut Fs<'_>) -> ! {
+    let mut survey = Survey::default();
+    survey.walk(fs);
+    // Une seconde passe : le service a survécu à la première.
+    let first = (survey.served, survey.refused);
+    survey.walk(fs);
+    if (survey.served, survey.refused) != (first.0.saturating_mul(2), first.1.saturating_mul(2)) {
+        fail(b"second pass differs");
+    }
+    Line::new()
+        .text(b"ext4-witness: hostile volume surveyed twice, ")
+        .decimal(first.0)
+        .text(b" answers, ")
+        .decimal(first.1)
+        .text(b" refusals each time")
+        .say();
+    say(b"ext4-witness: done\n");
+    process_exit(0)
+}
+
 /// Un lien est une donnée : sa cible se lit, il ne s'ouvre pas.
 fn link(fs: &mut Fs<'_>) {
     let mut target = [0u8; DATA_MAX];
@@ -186,13 +305,18 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         endpoint: FS,
         buffer: &mut buffer,
     });
-    list(&mut fs);
-    first_line(&mut fs, b"bonjour.txt");
-    first_line(&mut fs, b"dossier/sous/profond.txt");
-    link(&mut fs);
-    sparse(&mut fs);
-    read_only(&mut fs);
-    first_line(&mut fs, b"bonjour.txt");
-    say(b"ext4-witness: done\n");
-    process_exit(0)
+    #[cfg(feature = "essai-hostile")]
+    hostile(&mut fs);
+    #[cfg(not(feature = "essai-hostile"))]
+    {
+        list(&mut fs);
+        first_line(&mut fs, b"bonjour.txt");
+        first_line(&mut fs, b"dossier/sous/profond.txt");
+        link(&mut fs);
+        sparse(&mut fs);
+        read_only(&mut fs);
+        first_line(&mut fs, b"bonjour.txt");
+        say(b"ext4-witness: done\n");
+        process_exit(0)
+    }
 }

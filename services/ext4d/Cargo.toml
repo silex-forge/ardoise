@@ -14,17 +14,19 @@ test = false
 bench = false
 
 [features]
-# Scénario : le disque embarqué a un journal à rejouer.
-essai-journal = []
+# Scénario : lire le dernier secteur du disque avant tout, là où le pilote
+# NVMe d'essai de Quartz meurt une fois.
+essai-mort = []
 
 [dependencies]
-ardoise-core = { path = "../../crates/ardoise-core" }
+ardoise-blocs = { path = "../blocs" }
+ardoise-disk = { path = "../../crates/ardoise-disk" }
 ardoise-ext4 = { path = "../../crates/ardoise-ext4" }
-ardoise-format = { path = "../../crates/ardoise-format" }
 ardoise-gpt = { path = "../../crates/ardoise-gpt" }
 ardoise-boucle = { path = "../boucle" }
 ardoise-rt = { path = "../rt" }
 ardoise-serve = { path = "../../crates/ardoise-serve" }
+quartz-wire = { path = "../../target/quartz/crates/quartz-wire" }
 basalte-sys = { path = "../../target/basalte/user/sys", features = ["alloc"] }
 
 [lints]

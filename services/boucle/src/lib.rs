@@ -8,16 +8,22 @@
 use ardoise_proto::{DATA_MAX, LABEL, Status};
 use ardoise_rt::{Buffer, EXIT_KERNEL, data_len, fail, handles, protocol};
 use ardoise_serve::{Server, Volume};
+use core::cell::RefCell;
+
 use basalte_sys::{INFO_NOTIFICATION, clock_now, message_info, receive, reply};
 
 /// Sert `server` sur le point de réception `endpoint`, sans fin : chaque
 /// demande du protocole `SFS1` reçoit sa réponse, l'appelant étant celui
 /// que le noyau nomme. `spy` voit chaque demande avant qu'elle soit servie
 /// (les scénarios s'en servent ; un service livré n'y met rien).
+///
+/// Le tampon de messages est partagé : pendant qu'une demande est servie,
+/// la boucle ne le tient pas, et le volume peut s'en servir pour ses
+/// propres appels (un service de blocs à qui confier une mémoire).
 pub fn serve<V: Volume>(
     name: &[u8],
     endpoint: u64,
-    buffer: &mut Buffer,
+    buffer: &RefCell<Buffer>,
     server: &mut Server<V>,
     mut spy: impl FnMut([u64; 4], &[u8]),
 ) -> ! {
@@ -35,7 +41,7 @@ pub fn serve<V: Volume>(
         let Some(bytes) = data.get_mut(..len) else {
             continue;
         };
-        buffer.take(bytes);
+        buffer.borrow().take(bytes);
         spy(message.words, bytes);
         let (words, len) = if protocol(message.info) != LABEL || handles(message.info) != 0 {
             ([Status::BadRequest.code(), 0, 0, 0], 0)
@@ -43,7 +49,7 @@ pub fn serve<V: Volume>(
             last = clock_now(0).unwrap_or(last);
             server.serve(message.label, message.words, bytes, last, &mut out)
         };
-        buffer.put(out.get(..len).unwrap_or(&[]));
+        buffer.borrow_mut().put(out.get(..len).unwrap_or(&[]));
         let len = u64::try_from(len).unwrap_or(0);
         // Un appelant mort entre-temps : sa réponse est perdue, pas le service.
         let _ = reply(message_info(len, 0, LABEL, false), words);

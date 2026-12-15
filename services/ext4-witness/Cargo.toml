@@ -13,6 +13,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Scénario : le volume a des inodes absurdes ; le témoin demande tout et
+# admet tout refus typé.
+essai-hostile = []
+
 [dependencies]
 ardoise-proto = { path = "../../crates/ardoise-proto" }
 ardoise-rt = { path = "../rt" }

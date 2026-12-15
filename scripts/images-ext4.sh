@@ -7,7 +7,8 @@
 # Usage : scripts/images-ext4.sh <dossier>   (par défaut target/ext4-images)
 # Résultat : <dossier>/arbre (la source, l'oracle des essais),
 # <dossier>/<variante>.img, et <dossier>/disque/ (disque à table GPT du
-# service `ext4d`, sain et à journal à rejouer) ; <dossier>/pret marque une
+# service `ext4d` : sain, à journal à rejouer, sans sommes, à superbloc
+# absurde, à inodes absurdes) ; <dossier>/pret marque une
 # fabrication finie. Outils : e2fsprogs, util-linux (sfdisk), python3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -87,7 +88,7 @@ done
 
 # Disque d'essai du service `ext4d` : 4 Mio, table GPT faite par `sfdisk`,
 # une partition « système de fichiers Linux » à 1 Mio, formatée par
-# `mke2fs` à ce décalage. Un petit arbre : le binaire du service l'embarque.
+# `mke2fs` à ce décalage. Un petit arbre.
 disk="$out/disque"
 mkdir -p "$disk/arbre/dossier/sous"
 printf 'bonjour ext4\n' >"$disk/arbre/bonjour.txt"
@@ -126,5 +127,61 @@ features="$(debugfs -R "stats -h" "$disk/disque-journal.img?offset=$offset" 2>/d
     echo "disque-journal.img : needs_recovery non posé" >&2
     exit 1
 }
+# Le même arbre sur un volume sans sommes de contrôle, puis deux disques
+# hostiles qui en dérivent : sans sommes, des valeurs absurdes atteignent
+# l'analyseur au lieu d'être écartées par une somme fausse.
+cp "$disk/disque.img" "$disk/disque-nu.img"
+E2FSPROGS_FAKE_TIME=1797163200 mke2fs -q -F -t ext4 -b 1024 -L disque \
+    -O ^metadata_csum \
+    -U 5a5a5a5a-0000-4000-8000-00000000e4e6 \
+    -E "offset=$offset,hash_seed=5a5a5a5a-0000-4000-8000-00000000e4e5" \
+    -d "$disk/arbre" "$disk/disque-nu.img" 3008k
+e2fsck -fn "$disk/disque-nu.img?offset=$offset" >/dev/null 2>&1 || {
+    echo "disque sans sommes refusé par e2fsck" >&2
+    exit 1
+}
+python3 - "$disk" "$offset" <<'PY'
+import struct, sys
+disk, part = sys.argv[1], int(sys.argv[2])
+good = open(f"{disk}/disque-nu.img", "rb").read()
+sb = part + 1024
+assert good[sb + 56:sb + 58] == b"\x53\xef", "pas de superbloc ext4"
+
+# Superbloc absurde : la signature reste, les tailles et les comptes
+# n'ont plus aucun sens.
+bad = bytearray(good)
+for at, value in ((0, 0xFFFFFFFF), (4, 0xFFFFFFFF), (20, 0xFFFFFFF0), (32, 1), (40, 0xFFFFFFFF)):
+    struct.pack_into("<I", bad, sb + at, value)
+struct.pack_into("<H", bad, sb + 88, 0xFFFF)
+open(f"{disk}/disque-superbloc.img", "wb").write(bad)
+
+# Inodes absurdes : le superbloc, les groupes et la racine sont justes ;
+# chaque objet de l'arbre ment d'une façon différente.
+bad = bytearray(good)
+block = 1024 << struct.unpack_from("<I", good, sb + 24)[0]
+first, per_group = struct.unpack_from("<I", good, sb + 20)[0], struct.unpack_from("<I", good, sb + 40)[0]
+size = struct.unpack_from("<H", good, sb + 88)[0]
+table = struct.unpack_from("<I", good, part + (first + 1) * block + 8)[0]
+spoiled = 0
+for ino in range(12, per_group + 1):
+    at = part + table * block + (ino - 1) * size
+    if struct.unpack_from("<H", good, at)[0] == 0:
+        continue
+    kind = spoiled % 5
+    if kind == 0:  # taille géante
+        struct.pack_into("<I", bad, at + 4, 0xFFFFFFFF)
+        struct.pack_into("<I", bad, at + 108, 0x7FFFFFFF)
+    elif kind == 1:  # en-tête d'étendues : trop d'entrées, trop profond
+        struct.pack_into("<HHHH", bad, at + 40, 0xF30A, 0xFFFF, 4, 7)
+    elif kind == 2:  # première étendue : longue, hors du volume
+        struct.pack_into("<IHHI", bad, at + 52, 0, 0x7FFF, 0xFFFF, 0xFFFFFFFF)
+    elif kind == 3:  # tous les drapeaux
+        struct.pack_into("<I", bad, at + 32, 0xFFFFFFFF)
+    else:  # soixante octets de uns à la place des étendues
+        bad[at + 40:at + 100] = b"\xff" * 60
+    spoiled += 1
+assert spoiled >= 5, f"{spoiled} inodes abîmés seulement"
+open(f"{disk}/disque-inodes.img", "wb").write(bad)
+PY
 touch "$out/pret"
 echo "images ext4 : $out"

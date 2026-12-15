@@ -5,8 +5,9 @@
 # Usage : scripts/services.sh <manifeste sans extension> [fonctionnalité…]
 #   scripts/services.sh fichiers
 #   scripts/services.sh fichiers ardoised/essai-mort
-#   scripts/services.sh ext4
-#   scripts/services.sh ext4 ext4d/essai-journal
+#   scripts/services.sh disque          (pilote NVMe et relais de Quartz, ext4d)
+#   scripts/services.sh disque-mort     (le pilote meurt pendant une lecture)
+#   scripts/services.sh disque-hostile  (témoin qui admet tout refus typé)
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau, image).
 #
@@ -23,18 +24,24 @@ root="$PWD"
 name="${1:?usage : scripts/services.sh <manifeste> [fonctionnalité…]}"
 shift
 features="$*"
-manifest="$root/services/manifests/$name.silex"
-[[ -f "$manifest" ]] || {
-    echo "$manifest absent" >&2
-    exit 1
-}
-
-# Les programmes de chaque manifeste.
+quartz_programs=()
+quartz_features=""
+manifest_name="$name"
 case "$name" in
     fichiers) programs=(ardoised ardoise-witness) ;;
-    ext4)
+    disque | disque-mort | disque-hostile)
+        # Le même manifeste ; `disque-mort` : pilote NVMe de Quartz qui
+        # meurt une fois en lisant le dernier secteur, qu'`ext4d` lit alors
+        # exprès ; `disque-hostile` : témoin
+        # qui demande tout et admet tout refus typé.
+        manifest_name=disque
         programs=(ext4d ext4-witness)
-        # `ext4d` embarque son disque d'essai.
+        quartz_programs=(quartz-devmgr quartz-nvmed quartz-diskd)
+        if [[ "$name" == disque-mort ]]; then
+            quartz_features="quartz-nvmed/essai-mort"
+            features="ext4d/essai-mort"
+        fi
+        [[ "$name" == disque-hostile ]] && features="ext4-witness/essai-hostile"
         [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
         ;;
     *)
@@ -42,14 +49,20 @@ case "$name" in
         exit 1
         ;;
 esac
+manifest="$root/services/manifests/$manifest_name.silex"
+[[ -f "$manifest" ]] || {
+    echo "$manifest absent" >&2
+    exit 1
+}
 packages=()
 image_programs=()
 for program in "${programs[@]}"; do
     packages+=(-p "$program")
     image_programs+=(--program "$program=$root/target/services/x86_64-unknown-none/release/$program")
 done
-
 scripts/basalte.sh
+# `quartz-wire` (protocole des blocs) vient du clone épinglé de Quartz.
+scripts/quartz.sh
 out="$root/target/services"
 
 # Les services : exécutables indépendants de la position, chaque segment
@@ -61,6 +74,28 @@ CARGO_TARGET_DIR="$out" \
     --target x86_64-unknown-none "${packages[@]}" \
     ${features:+--features "$features"}
 
+if ((${#quartz_programs[@]})); then
+    # Les services de Quartz, du même clone épinglé, contre le même noyau :
+    # leur espace de travail cherche Basalte dans `target/basalte` de leur
+    # dépôt, qui devient un lien vers le nôtre. Les deux révisions épinglées
+    # doivent être la même.
+    [[ "$(tr -d '[:space:]' <target/quartz/basalte.rev)" == "$(tr -d '[:space:]' <basalte.rev)" ]] || {
+        echo "Quartz épingle un autre Basalte que basalte.rev" >&2
+        exit 1
+    }
+    mkdir -p target/quartz/target
+    ln -sfn ../../basalte target/quartz/target/basalte
+    quartz_packages=()
+    for program in "${quartz_programs[@]}"; do
+        quartz_packages+=(-p "$program")
+        image_programs+=(--program "$program=$root/target/quartz-services/x86_64-unknown-none/release/$program")
+    done
+    CARGO_TARGET_DIR="$root/target/quartz-services" \
+        CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
+        cargo build --manifest-path target/quartz/services/Cargo.toml --locked --release \
+        --target x86_64-unknown-none "${quartz_packages[@]}" \
+        ${quartz_features:+--features "$quartz_features"}
+fi
 work="$root/target/essai/$name"
 rm -rf "$work/esp"
 mkdir -p "$work/esp"

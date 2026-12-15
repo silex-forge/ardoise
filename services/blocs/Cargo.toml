@@ -1,0 +1,23 @@
+[package]
+name = "ardoise-blocs"
+description = "Un disque servi par le protocole des blocs de Quartz, vu comme les secteurs d'ardoise-disk : un type qui ne sait que lire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+ardoise-core = { path = "../../crates/ardoise-core" }
+ardoise-disk = { path = "../../crates/ardoise-disk" }
+quartz-wire = { path = "../../target/quartz/crates/quartz-wire" }
+
+[dev-dependencies]
+ardoise-ext4 = { path = "../../crates/ardoise-ext4" }
+
+[lints]
+workspace = true

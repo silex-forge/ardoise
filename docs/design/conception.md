@@ -814,7 +814,7 @@ qu'aucun service ne puisse les oublier :
 - **ext4 ne s'écrit pas.** `Area`, la zone lue par blocs de 4 096 octets,
   ne demande au disque que le trait `Sectors`, qui ne sait que lire.
   `ext4d` écrit sur ce seul trait n'a aucun chemin d'écriture, même si le
-  pilote lui en laissait le droit ; ce droit, il ne le recevra pas non
+  pilote lui en laissait le droit ; ce droit, il ne le reçoit pas non
   plus (point d'appel du relais en lecture seule du protocole de blocs).
   Deux barrières, dont une ne dépend pas de l'assemblage.
 - **Ardoise n'écrit que chez elle.** Le seul périphérique inscriptible,
@@ -832,13 +832,25 @@ Dans le doute, refus : deux partitions qui conviennent (`Ambiguous`,
 jamais « la première »), table abîmée, secteurs d'une autre taille que
 512 octets (le lecteur GPT ne les connaît pas), géométrie impossible.
 
-Le trait `Sectors` est taillé sur le brouillon du protocole de blocs de
-Quartz (secteurs de 512 à 4 096 octets, lecture et écriture par plages de
-secteurs, vidage des caches, drapeau « inscriptible »). Quartz a depuis
-annoncé ce protocole (`quartz_wire::block`), sans l'avoir publié, et aucun
-pilote ne le sert encore : l'adaptateur n'est pas dans cette version. Les
-essais jouent contre un faux service de blocs sur l'hôte, qui compte ce
-qu'il entend.
+Le trait `Sectors` est taillé sur le protocole de blocs de Quartz
+(`quartz_wire::block` : secteurs de 512 à 4 096 octets, lecture par plages
+de secteurs dans une mémoire que le client confie une fois, la
+« fenêtre »). Depuis la 0.13.0, `ardoise-blocs` (dans `services/`, parce
+qu'il dépend de Quartz) le réalise sur ce protocole par un seul type,
+`ReadDisk`, qui n'émet que quatre demandes : décrire, confier la fenêtre,
+lire, reprendre la fenêtre. Écrire et vider n'y sont pas écrits. Un service
+de blocs relancé a oublié la fenêtre et le dit : elle lui est confiée de
+nouveau et la lecture rejouée, une fois ; tout autre refus est une erreur
+d'entrée-sortie.
+
+`ext4d` s'en sert sur Basalte : il reçoit du manifeste son point de
+réception et le droit d'appeler le relais de lecture seule de Quartz
+(`endpoint:disk`), lui confie 64 Kio, cherche la partition Linux dans la
+table GPT, la monte, la sert. Avant de finir sur un refus, il reprend sa
+fenêtre : sous QEMU, tant que le relais tient la mémoire d'un processus qui
+a fini, `init` n'apprend pas sa fin. Le volume Ardoise sur disque n'existe
+pas encore : il demande l'écriture, qui n'est pas accordée, et un
+adaptateur qui n'est pas écrit.
 
 ## 7. Lecture : invariants vérifiés et travail borné
 

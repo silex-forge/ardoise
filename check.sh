@@ -94,23 +94,30 @@ if [[ "$MODE" != "--miri-only" ]]; then
         cargo build --quiet -p "$lib" --target x86_64-unknown-none
     done
 
-    # Les services (`services/`, espace de travail à part) dépendent du
-    # clone épinglé de Basalte, posé par `scripts/basalte.sh`. Sans lui, le
-    # pas est sauté (REQUIRE_SERVICES=1 : échec). Les scénarios QEMU ne sont
-    # pas dans la porte : `scripts/services.sh`, `scripts/essai-fichiers.py`.
-    step "services (fmt, clippy pour x86_64-unknown-none)"
-    if [[ -f target/basalte/Cargo.toml ]]; then
-        # `ext4d` embarque son disque d'essai : il faut l'avoir fabriqué.
+    # Les services (`services/`, espace de travail à part) dépendent des
+    # clones épinglés de Basalte et de Quartz, posés par `scripts/basalte.sh`
+    # et `scripts/quartz.sh`. Sans eux, le pas est sauté (REQUIRE_SERVICES=1 :
+    # échec). Les scénarios QEMU ne sont pas dans la porte :
+    # `scripts/services.sh`, `scripts/essai-fichiers.py`.
+    step "services (fmt, clippy pour x86_64-unknown-none, essais d'ardoise-blocs sur l'hôte)"
+    if [[ -f target/basalte/Cargo.toml && -f target/quartz/Cargo.toml ]]; then
+        # Les essais d'`ardoise-blocs` lisent les images ext4 d'essai.
         [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
-        cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle -p ardoised \
-            -p ardoise-witness -p ext4d -p ext4-witness -- --check
+        cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle \
+            -p ardoise-blocs -p ardoised -p ardoise-witness -p ext4d -p ext4-witness -- --check
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked --release --target x86_64-unknown-none --all-features -- -D warnings
+        CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
+            --locked --release --target x86_64-unknown-none -- -D warnings
+        CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
+            --locked --release -p ardoise-blocs --all-targets -- -D warnings
+        CARGO_TARGET_DIR="$PWD/target/services" cargo test --manifest-path services/Cargo.toml \
+            --locked --release -p ardoise-blocs
     elif [[ "${REQUIRE_SERVICES:-0}" == 1 ]]; then
-        echo "clone de Basalte absent (scripts/basalte.sh)" >&2
+        echo "clone de Basalte ou de Quartz absent (scripts/basalte.sh, scripts/quartz.sh)" >&2
         exit 1
     else
-        echo "sauté : clone de Basalte absent (scripts/basalte.sh)"
+        echo "sauté : clone de Basalte ou de Quartz absent (scripts/basalte.sh, scripts/quartz.sh)"
     fi
 
     # Aucun code C (décision du 2026-12-11) : ni crate `*-sys`, ni liaison

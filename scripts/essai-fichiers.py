@@ -2,7 +2,8 @@
 """Scénario QEMU du service de fichiers : sur Basalte, `ardoised` sert un
 client isolé, le témoin, qui tient la place de l'explorateur.
 
-Usage : essai-fichiers.py <partition de démarrage> <dossier de travail> [fichiers|mort|ext4|ext4-journal]
+Usage : essai-fichiers.py <partition de démarrage> <dossier de travail>
+        [fichiers|mort|disque|disque-mort|disque-sale|disque-superbloc|disque-inodes]
 
 La partition vient de `scripts/services.sh fichiers` (avec
 `ardoised/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -18,17 +19,25 @@ meurt sur une demande convenue, son superviseur le relance, et le témoin
 constate que sa poignée d'avant est refusée et que le volume, en mémoire,
 est neuf.
 
-Variantes `ext4` et `ext4-journal` (partition de `scripts/services.sh ext4`,
-avec `ext4d/essai-journal` pour la seconde) : `ext4d`, qui ne reçoit que
-son point de réception, lit la table GPT d'un disque d'essai embarqué dans
-son binaire, monte sa partition ext4 faite par `mke2fs` et la sert en
-lecture seule au témoin, par le même protocole ; un volume dont le journal
-est à rejouer est refusé et rien n'est servi. Cela ne prouve pas la lecture
-d'un disque réel : aucun pilote de blocs n'est branché.
+Variantes du disque (partition de `scripts/services.sh disque`, de
+`disque-mort` pour `disque-mort`, de `disque-hostile` pour `disque-inodes`) :
+la machine reçoit un disque NVMe (`-device nvme`), une image à table GPT et
+partition ext4 de `mke2fs`. Le pilote NVMe de Quartz le lit, son relais le
+sert en lecture seule, et `ext4d`, qui ne reçoit que son point de réception
+et le droit d'appeler ce relais, y trouve la partition, la monte et la sert
+au témoin par le protocole de fichiers. `disque-sale` : journal à rejouer,
+volume refusé pour de bon, rien de servi. `disque-mort` : le pilote meurt
+pendant une lecture d'`ext4d`, son superviseur le relance, la lecture
+aboutit. `disque-superbloc` : superbloc absurde, volume refusé.
+`disque-inodes` : chaque objet ment sur sa taille ou ses étendues ; le
+témoin demande tout deux fois, reçoit des réponses ou des refus typés, le
+service ne tombe pas. Après chaque variante, l'image du disque est comparée
+à l'octet à ce qu'elle était.
 
-Ce que cela ne prouve pas : un disque (aucun pilote de blocs n'existe
-encore, rien ne survit à l'arrêt ni à la mort du service), deux clients à
-la fois, ni le matériel réel.
+Ce que cela ne prouve pas : un disque réel (QEMU ne ment pas, et le pilote
+NVMe de Quartz n'a tourné sur aucune machine), un volume Ardoise sur disque
+(`ardoised` reste en mémoire : rien n'y survit à l'arrêt), deux clients à
+la fois.
 
 Commande lourde (QEMU) : sur une machine partagée, à lancer sous un plafond
 de mémoire.
@@ -63,7 +72,7 @@ def firmware() -> tuple[str, str]:
 
 
 class Machine:
-    def __init__(self, esp: pathlib.Path, work: pathlib.Path):
+    def __init__(self, esp: pathlib.Path, work: pathlib.Path, extra: tuple[str, ...] = ()):
         code, variables = firmware()
         work.mkdir(parents=True, exist_ok=True)
         self.serial = work / "serie.log"
@@ -86,6 +95,7 @@ class Machine:
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-no-reboot", "-display", "none", "-monitor", "none",
             "-netdev", "user,id=net0,restrict=on", "-device", "e1000e,netdev=net0,romfile=",
+            *extra,
         ], stdin=subprocess.DEVNULL)
         self.end = time.monotonic() + DEADLINE_S
         # Lignes qui arrêtent l'attente : rien de bon ne viendra après.
@@ -133,27 +143,89 @@ ROOT = [
 ]
 
 
-def ext4(machine: Machine, variant: str) -> int:
-    """`ext4d` sert son disque d'essai (table GPT, partition ext4 de
-    `mke2fs`) au témoin ; variante `ext4-journal` : le volume a un journal à
-    rejouer, le service le refuse et ne sert rien."""
-    if variant == "ext4-journal":
+# Variantes du disque : le disque NVMe que la machine reçoit, fabriqué par
+# `scripts/images-ext4.sh` (table GPT, une partition ext4 de `mke2fs`).
+DISKS = {
+    "disque": "disque.img",
+    "disque-mort": "disque.img",
+    "disque-sale": "disque-journal.img",
+    "disque-superbloc": "disque-superbloc.img",
+    "disque-inodes": "disque-inodes.img",
+}
+
+
+def disk_machine(esp: pathlib.Path, work: pathlib.Path, variant: str) -> tuple[Machine, pathlib.Path, bytes]:
+    """La machine avec son disque NVMe : une copie de l'image d'essai, pour
+    constater ensuite que rien n'y a écrit."""
+    source = pathlib.Path(__file__).resolve().parent.parent / "target/ext4-images/disque" / DISKS[variant]
+    work.mkdir(parents=True, exist_ok=True)
+    image = work / "disque.img"
+    shutil.copyfile(source, image)
+    machine = Machine(esp, work, (
+        "-drive", f"file={image},if=none,id=disque,format=raw",
+        "-device", "nvme,serial=ardoise,drive=disque",
+    ))
+    return machine, image, source.read_bytes()
+
+
+def disk(machine: Machine, variant: str) -> int:
+    """`ext4d` lit le disque que sert Quartz (pilote NVMe, relais de lecture
+    seule) : table GPT, partition ext4, racine listée et fichiers lus par le
+    témoin. Variantes : `disque-mort` (le pilote NVMe meurt pendant une
+    lecture), `disque-sale` (journal à rejouer : refusé), `disque-superbloc`
+    et `disque-inodes` (volume hostile)."""
+    machine.expect(r"^nvme: 8192 blocks of 512 bytes, 4 MiB, read-only$")
+    if variant in ("disque-sale", "disque-superbloc"):
         machine.refused = ["panic", "witness: entry", "ext4: serving"]
-        machine.expect(r"^ext4: FAILED journal needs recovery, volume refused$")
+        if variant == "disque-sale":
+            machine.expect(r"^ext4: FAILED journal needs recovery, volume refused$")
+        else:
+            machine.expect(r"^ext4: FAILED (volume corrupted|not an ext4 volume)$")
         # Refus définitif : relancé, le service refuserait le même disque.
         machine.expect(r"^init: ext4 exited \(3\), not restarted$")
         log = machine.log()
         if log.count("ext4: FAILED") != 1:
             raise SystemExit(f"le service a été relancé\n{log[-3000:]}")
-        for line in ("ext4: serving", "witness: entry", "witness: read", "panic",
-                     "restarting"):
+        for line in ("ext4: serving", "witness: entry", "witness: read", "panic", "crashed"):
             if line in log:
                 raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
-        print("essai-fichiers (ext4-journal) : volume à journal à rejouer refusé, rien de servi")
-    else:
-        machine.expect(
-            r"^ext4: partition 1, ext4 volume of 3008 KiB, blocks of 1024, checksums verified$")
+        print(f"essai-fichiers ({variant}) : "
+              + ("volume à journal à rejouer" if variant == "disque-sale"
+                 else "volume au superbloc absurde")
+              + " refusé pour de bon, rien de servi")
+    elif variant == "disque-inodes":
+        machine.refused = ["panic", "crashed", "ext4: FAILED", "witness: FAILED"]
+        machine.expect(r"^ext4: ext4 volume of 3008 KiB, blocks of 1024, no checksums$")
         at = machine.expect(r"^ext4: serving, read-only$").end()
+        found = machine.expect(
+            r"^witness: hostile volume surveyed twice, (\d+) answers, (\d+) refusals each time$", at)
+        machine.expect(r"^witness: done$", found.end())
+        # Le volume ment : au moins un refus, et au moins la racine servie.
+        if int(found[1]) < 3 or int(found[2]) < 1:
+            raise SystemExit(f"{found[1]} réponses, {found[2]} refus : le volume n'a pas été parcouru")
+        log = machine.log()
+        for line in ("FAILED", "panic", "crashed", "restarting"):
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print(f"essai-fichiers ({variant}) : inodes absurdes, {found[1]} réponses et "
+              f"{found[2]} refus typés à chaque passe, service toujours là")
+    else:
+        at = 0
+        if variant == "disque-mort":
+            machine.refused = ["panic", "crashed", "ext4: FAILED", "witness: FAILED",
+                               "not restarted"]
+            # Le pilote meurt pendant une lecture d'`ext4d` (celle du dernier
+            # secteur, que cette construction fait exprès) ; relancé, il est
+            # retrouvé par le relais, qui rejoue la lecture : `ext4d` n'y
+            # voit qu'une lecture plus longue, et sert ensuite comme si de
+            # rien n'était.
+            at = machine.expect(r"^nvme: FAILED killed by the scenario$").end()
+            at = machine.expect(r"^init: nvme exited \(\d+\), restarting$", at).end()
+            at = machine.expect(r"^ext4: last sector read, the scenario's driver death survived$",
+                                at).end()
+        at = machine.expect(
+            r"^ext4: ext4 volume of 3008 KiB, blocks of 1024, checksums verified$", at).end()
+        at = machine.expect(r"^ext4: serving, read-only$", at).end()
         for line in ROOT:
             at = machine.expect(line, at).end()
         at = machine.expect(r"^witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
@@ -167,13 +239,21 @@ def ext4(machine: Machine, variant: str) -> int:
         at = machine.expect(r"^witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
         machine.expect(r"^witness: done$", at)
         log = machine.log()
-        for line in ("FAILED", "panic", "crashed", "restarting"):
+        refused = ["panic", "crashed", "ext4: FAILED", "witness: FAILED", "ext4 exited"]
+        if variant != "disque-mort":
+            refused += ["FAILED", "restarting"]
+        elif log.count("nvme: FAILED") != 1:
+            raise SystemExit(f"le pilote est mort plus d'une fois\n{log[-3000:]}")
+        for line in refused:
             if line in log:
                 raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
-        print("essai-fichiers (ext4) : table GPT lue, partition ext4 montée, racine listée, "
-              "fichier, fichier profond, lien et fichier creux lus, aucune écriture acceptée")
+        print(f"essai-fichiers ({variant}) : disque NVMe servi par Quartz, table GPT lue, "
+              "partition ext4 montée, racine listée, fichier, fichier profond, lien et "
+              "fichier creux lus, aucune écriture acceptée"
+              + (" ; pilote du disque tué pendant une lecture, relancé, rien de perdu"
+                 if variant == "disque-mort" else ""))
     for line in machine.log().splitlines():
-        if line.startswith(("ext4: ", "witness: ", "init: ")):
+        if line.startswith(("nvme: ", "disk: ", "ext4: ", "witness: ", "init: ")):
             print("  " + line)
     return 0
 
@@ -181,12 +261,21 @@ def ext4(machine: Machine, variant: str) -> int:
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "fichiers"
-    if variant not in ("fichiers", "mort", "ext4", "ext4-journal"):
+    if variant not in ("fichiers", "mort", *DISKS):
         raise SystemExit(f"variante inconnue : {variant}")
+    if variant in DISKS:
+        machine, image, before = disk_machine(pathlib.Path(sys.argv[1]), work, variant)
+        try:
+            code = disk(machine, variant)
+        finally:
+            machine.close()
+        # Lecture seule, constatée sur le disque lui-même.
+        if image.read_bytes() != before:
+            raise SystemExit("l'image du disque a changé : quelque chose y a écrit")
+        print(f"essai-fichiers ({variant}) : image du disque inchangée, à l'octet")
+        return code
     machine = Machine(pathlib.Path(sys.argv[1]), work)
     try:
-        if variant.startswith("ext4"):
-            return ext4(machine, variant)
         machine.expect(r"^fs: memory volume of 8192 KiB formatted, nothing survives a restart$")
         machine.expect(r"^fs: serving home$")
         at = 0

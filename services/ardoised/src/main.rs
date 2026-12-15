@@ -178,7 +178,7 @@ mod death {
 extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     // SAFETY: `word` est le mot de départ donné par `init` à ce fil, le
     // fil initial ; aucun autre `Buffer` n'est construit.
-    let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
+    let Some(buffer) = (unsafe { Buffer::new(word) }) else {
         fail(b"no message buffer", EXIT_KERNEL)
     };
     #[cfg(feature = "essai-mort")]
@@ -199,5 +199,6 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);
     #[cfg(not(feature = "essai-mort"))]
     let spy = |_: [u64; 4], _: &[u8]| {};
-    serve(b"ardoised", ENDPOINT, &mut buffer, &mut server, spy)
+    let buffer = core::cell::RefCell::new(buffer);
+    serve(b"ardoised", ENDPOINT, &buffer, &mut server, spy)
 }
