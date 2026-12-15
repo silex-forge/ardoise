@@ -181,8 +181,8 @@ fn every_image_reads_back_as_its_source_tree() {
         let fs = mount(&bytes, &[]).unwrap_or_else(|e| panic!("{name} : {e:?}"));
         let root = fs.inode(ROOT_INODE, &mut budget()).unwrap();
         assert_eq!(root.kind, FileType::Directory);
-        // 10 objets à la racine, 3 sous `dossier`, 400 sous `grand`.
-        assert_eq!(compare(&fs, &root, &tree), 10 + 3 + 400, "{name}");
+        // 11 objets à la racine, 3 sous `dossier`, 400 sous `grand`.
+        assert_eq!(compare(&fs, &root, &tree), 11 + 3 + 400, "{name}");
         let bare = ["sanssomme", "enligne-nue", "vaste"].contains(&name);
         assert_eq!(fs.checksums(), !bare, "{name}");
     }
@@ -530,7 +530,7 @@ fn walk(fs: &Ext4<Disk<'_>>, ino: u32, depth: u32, budget: &mut Budget) -> Resul
 fn each_checksum_catches_a_flipped_byte() {
     let bytes = image("defaut");
     let clean = mount(&bytes, &[]).unwrap();
-    assert_eq!(walk(&clean, ROOT_INODE, 0, &mut budget()), Ok(415));
+    assert_eq!(walk(&clean, ROOT_INODE, 0, &mut budget()), Ok(416));
     assert_eq!(
         mount(&bytes, &[(SB + 0x10, bytes[SB + 0x10] ^ 1)]).err(),
         Some(Error::Corrupted("superblock checksum"))

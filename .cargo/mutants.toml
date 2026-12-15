@@ -14,7 +14,10 @@ additional_cargo_args = ["--all-features"]
 #    drapeaux distincts ; sa valeur est tenue par un essai) ;
 #  - `wide` (deux moitiés de 32 bits) ; `inode` (somme de 16 bits et sa
 #    moitié haute décalée) ; `read_link` (deux drapeaux distincts).
+# De même dans `ardoise-serve` : une poignée est `série << 8 | case`, la
+# case valant 16 au plus.
 exclude_re = [
+    'ardoise-serve/src/lib\.rs:.* replace \| with \^ in Server<V>::open$',
     'ardoise-ext4/src/lib\.rs:\d+:5: replace \| with \^$',
     'ardoise-ext4/src/lib\.rs:.* replace \| with \^ in (wide|Ext4<D>::inode)$',
     'ardoise-ext4/src/data\.rs:.* replace \| with \^ in Ext4<D>::read_link$',

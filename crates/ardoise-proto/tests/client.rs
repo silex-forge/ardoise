@@ -358,8 +358,8 @@ fn a_replacement_writes_beside_then_renames_over() {
     let opened: (Words, &[u8]) = ([0, 7, 1, 0], b"");
     let refused: (Words, &[u8]) = ([3, 0, 0, 0], b"");
     assert_eq!(REPLACE_SUFFIX, b".~sfs");
-    // Ouvrir à côté (créer, exclusif, écrire), écrire, fermer, renommer
-    // par-dessus.
+    // Ouvrir à côté (créer, exclusif, écrire), écrire, renommer
+    // par-dessus, fermer en dernier.
     let open = |path: &[u8]| ([1, 19, 0, 0], path.to_vec());
     let close = ([2, 7, 0, 0], vec![]);
     let remove = |path: &[u8]| ([10, 0, 0, 0], path.to_vec());
@@ -370,8 +370,8 @@ fn a_replacement_writes_beside_then_renames_over() {
         [
             open(b"a/n.~sfs"),
             ([4, 7, 0, 0], b"xy".to_vec()),
-            close.clone(),
             ([9, 8, 1, 0], b"a/n.~sfsa/n".to_vec()),
+            close.clone(),
         ]
     );
     // Un reste d'avant (`Exists`, 4) : supprimé, puis rouvert. Un contenu
@@ -384,12 +384,12 @@ fn a_replacement_writes_beside_then_renames_over() {
             open(b"n.~sfs"),
             remove(b"n.~sfs"),
             open(b"n.~sfs"),
-            close.clone(),
             ([9, 6, 1, 0], b"n.~sfsn".to_vec()),
+            close.clone(),
         ]
     );
-    // Écriture refusée (`NoSpace`, 9) : fermer, retirer le fichier d'à
-    // côté, ne jamais renommer ; l'erreur rendue est celle de l'écriture.
+    // Écriture refusée (`NoSpace`, 9) : ne jamais renommer ; fermer,
+    // retirer le fichier d'à côté ; l'erreur rendue est celle de l'écriture.
     let mut c = client(&[opened, ([9, 0, 0, 0], b""), done, done]);
     assert_eq!(c.replace(b"n", b"xy"), Err(Error::Refused(Status::NoSpace)));
     assert_eq!(
@@ -401,19 +401,27 @@ fn a_replacement_writes_beside_then_renames_over() {
             remove(b"n.~sfs"),
         ]
     );
-    // Renommage refusé : de même (la seconde fermeture, refusée, est tue).
-    let mut c = client(&[opened, done, refused, refused, done]);
-    assert_eq!(c.replace(b"n", b""), Err(Error::Refused(Status::NotFound)));
+    // Renommage refusé : de même, et c'est son erreur qui est rendue.
+    let mut c = client(&[opened, ([4, 0, 0, 0], b""), done, refused]);
+    assert_eq!(c.replace(b"n", b""), Err(Error::Refused(Status::Exists)));
     assert_eq!(
         sent(&mut c),
         [
             open(b"n.~sfs"),
-            close.clone(),
             ([9, 6, 1, 0], b"n.~sfsn".to_vec()),
             close.clone(),
             remove(b"n.~sfs"),
         ]
     );
+    // Remplacement fait, fermeture refusée ou transport mort ensuite : il
+    // est fait, et rien n'est retiré.
+    let mut c = client(&[opened, done, refused]);
+    assert_eq!(c.replace(b"n", b""), Ok(()));
+    assert_eq!(sent(&mut c).len(), 3);
+    let mut c = client(&[opened, done]);
+    c.link_mut().replies.push_back(Err(41));
+    assert_eq!(c.replace(b"n", b""), Ok(()));
+    assert_eq!(sent(&mut c).len(), 3);
     // Ouverture refusée, ou reste qu'on ne peut pas retirer : rien d'autre.
     let mut c = client(&[refused]);
     assert_eq!(
@@ -437,7 +445,7 @@ fn a_replacement_writes_beside_then_renames_over() {
     assert_eq!(REPLACE_PATH_MAX, 125);
     let mut c = client(&[opened, done, done]);
     assert_eq!(c.replace(&[b'n'; 125], b""), Ok(()));
-    assert_eq!(sent(&mut c)[2].1.len(), 255);
+    assert_eq!(sent(&mut c)[1].1.len(), 255);
     let mut c = client(&[]);
     assert_eq!(c.replace(&[b'n'; 126], b"x"), Err(Error::Unsendable));
     assert_eq!(c.replace(b"", b"x"), Err(Error::Unsendable));

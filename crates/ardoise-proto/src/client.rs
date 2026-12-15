@@ -303,8 +303,11 @@ impl<L: Link> Client<L> {
     /// Le nouveau contenu est écrit dans un fichier d'à côté, `path` suivi
     /// de [`REPLACE_SUFFIX`], que le service renomme ensuite par-dessus
     /// `path`. Après un refus, ce fichier est retiré ; si le transport
-    /// meurt, il reste, et le prochain remplacement du même fichier le
-    /// reprend. Rien n'est validé ici : [`Client::sync`] rend durable.
+    /// meurt, il reste : le service le tait dans les listes et le retire
+    /// dès que plus personne ne le tient, et le prochain remplacement du
+    /// même fichier le reprend. Les noms qui finissent par
+    /// [`REPLACE_SUFFIX`] sont réservés à cet usage. Rien n'est validé
+    /// ici : [`Client::sync`] rend durable.
     ///
     /// Deux clients qui remplacent le **même** fichier au même moment ne
     /// sont pas départagés (l'un peut échouer, ou installer le contenu de
@@ -338,16 +341,19 @@ impl<L: Link> Client<L> {
             }
             other => other?,
         };
-        let written = self
+        // Renommé avant d'être fermé : tant qu'il porte son nom d'à côté,
+        // le fichier est tenu par une poignée, et le service ne le prend
+        // pas pour un reste.
+        let installed = self
             .write(opened.handle, 0, data)
-            .and_then(|()| self.close(opened.handle))
             .and_then(|()| self.rename(temp, path, true));
-        if written.is_err() {
-            // Au mieux : si le transport est mort, rien ne part.
-            let _ = self.close(opened.handle);
+        // Au mieux : si le transport est mort, rien ne part ; et une
+        // fermeture refusée ne défait pas un remplacement fait.
+        let _ = self.close(opened.handle);
+        if installed.is_err() {
             let _ = self.remove(temp);
         }
-        written
+        installed
     }
 
     /// Supprime le fichier ou le dossier vide `path`.

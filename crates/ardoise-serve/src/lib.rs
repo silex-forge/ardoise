@@ -25,12 +25,16 @@ mod ext4;
 use alloc::vec::Vec;
 
 use ardoise_proto::{
-    DATA_MAX, HANDLES_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, Reply, Request, Status,
-    Words, components, split_last,
+    DATA_MAX, HANDLES_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, REPLACE_SUFFIX, Reply,
+    Request, Status, Words, components, split_last,
 };
 
 pub use ardoise::{ArdoiseVolume, REQUEST_BUDGET};
 pub use ext4::Ext4Volume;
+
+/// Restes de remplacement tus pendant une seule demande de liste, au
+/// plus.
+pub const SWEEP_MAX: usize = 64;
 
 /// Clients qui tiennent des poignées en même temps, au plus.
 pub const CLIENTS_MAX: usize = 8;
@@ -111,6 +115,14 @@ pub trait Volume {
         replace: bool,
         now: u64,
     ) -> Result<(), Status>;
+
+    /// Les noms finissant par [`REPLACE_SUFFIX`] sont-ils ici ceux des
+    /// remplacements en cours, que le service tait dans les listes et
+    /// retire quand plus personne ne les tient ? Non pour le disque d'un
+    /// autre (ext4), où un tel nom est un fichier comme un autre.
+    fn sweeps_replacements(&self) -> bool {
+        false
+    }
 
     /// Écrit dans `buf` la cible du lien symbolique `id` ; rend sa
     /// longueur. Un volume sans liens n'a rien à redéfinir.
@@ -332,14 +344,36 @@ impl<V: Volume> Server<V> {
                     return Err(Status::NotADirectory);
                 }
                 let mut name = [0u8; NAME_MAX];
-                let Some((len, id)) = self.volume.next(open.id, after, &mut name)? else {
-                    return Ok(Reply::End);
-                };
-                let meta = self.volume.stat(id)?;
-                let name = name.get(..len).ok_or(Status::Corrupted)?;
-                let kept = scratch.get_mut(..len).ok_or(Status::Corrupted)?;
-                kept.copy_from_slice(name);
-                Ok(Reply::Entry { name: kept, meta })
+                let mut last = [0u8; NAME_MAX];
+                let mut skipped = None;
+                // Chaque tour tait un reste de remplacement : borné, un
+                // dossier qui en serait plein rend `Limit`.
+                for _ in 0..SWEEP_MAX {
+                    let from = match skipped {
+                        Some(len) => last.get(..len).ok_or(Status::Corrupted)?,
+                        None => after,
+                    };
+                    let Some((len, id)) = self.volume.next(open.id, from, &mut name)? else {
+                        return Ok(Reply::End);
+                    };
+                    let found = name.get(..len).ok_or(Status::Corrupted)?;
+                    let meta = self.volume.stat(id)?;
+                    if !self.is_replacement(found, &meta) {
+                        let kept = scratch.get_mut(..len).ok_or(Status::Corrupted)?;
+                        kept.copy_from_slice(found);
+                        return Ok(Reply::Entry { name: kept, meta });
+                    }
+                    // Plus personne ne le tient : c'est un reste, retiré
+                    // (au mieux ; tu de toute façon).
+                    if !self.held(id) {
+                        let _ = self.volume.remove(open.id, found, now);
+                    }
+                    last.get_mut(..len)
+                        .ok_or(Status::Corrupted)?
+                        .copy_from_slice(found);
+                    skipped = Some(len);
+                }
+                Err(Status::Limit)
             }
             Request::Stat { handle } => {
                 let open = self.opened(caller, handle)?;
@@ -495,6 +529,21 @@ impl<V: Volume> Server<V> {
             Some(Some(open)) if open.serial == raw >> 8 => Ok((session, slot)),
             _ => Err(Status::BadHandle),
         }
+    }
+
+    /// `name` est-il le fichier d'à côté d'un remplacement (voir
+    /// `Client::replace`), sur un volume où ce nom est réservé ?
+    fn is_replacement(&self, name: &[u8], meta: &Metadata) -> bool {
+        self.volume.sweeps_replacements()
+            && meta.kind == Kind::File
+            && name.ends_with(REPLACE_SUFFIX)
+    }
+
+    /// Un client tient-il une poignée sur l'objet `id` ?
+    fn held(&self, id: u64) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.open.iter().flatten().any(|open| open.id == id))
     }
 
     fn opened(&self, caller: u64, handle: Handle) -> Result<Open, Status> {

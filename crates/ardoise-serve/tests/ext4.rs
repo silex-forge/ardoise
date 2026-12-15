@@ -45,13 +45,17 @@ impl Link for Loop {
 fn source() -> std::path::PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = root.join("target/ext4-images");
-    if !dir.join("pret").exists() {
-        let made = std::process::Command::new(root.join("scripts/images-ext4.sh"))
-            .arg(&dir)
-            .output()
-            .expect("scripts/images-ext4.sh (e2fsprogs, python3) est nécessaire à cet essai");
-        assert!(made.status.success());
-    }
+    // Une seule fabrication, même si plusieurs essais la demandent ensemble.
+    static MADE: std::sync::Once = std::sync::Once::new();
+    MADE.call_once(|| {
+        if !dir.join("pret").exists() {
+            let made = std::process::Command::new(root.join("scripts/images-ext4.sh"))
+                .arg(&dir)
+                .output()
+                .expect("scripts/images-ext4.sh (e2fsprogs, python3) est nécessaire à cet essai");
+            assert!(made.status.success());
+        }
+    });
     dir
 }
 
@@ -107,6 +111,8 @@ fn an_ext4_volume_is_explored_through_the_protocol() {
             ("lost+found", Kind::Directory, 0),
             ("morcele.bin", Kind::File, 180_224),
             ("moyen.txt", Kind::File, 100),
+            // Un nom réservé chez Ardoise, ici un fichier comme un autre.
+            ("reste.~sfs", Kind::File, 26),
             ("vide", Kind::File, 0),
         ];
         let expected: Vec<_> = expected

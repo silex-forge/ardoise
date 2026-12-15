@@ -205,8 +205,10 @@ de la version 1, qu'un service d'avant sert donc déjà :
 1. ouvrir `chemin.~sfs` avec `CREATE`, `EXCLUSIVE` et `WRITE` (s'il
    existe — reste d'un remplacement mort en route — le supprimer, puis
    rouvrir) ;
-2. y écrire tout le contenu, puis fermer ;
-3. `renommer` `chemin.~sfs` en `chemin`, avec « remplacer ».
+2. y écrire tout le contenu ;
+3. `renommer` `chemin.~sfs` en `chemin`, avec « remplacer » ;
+4. fermer, en dernier : tant qu'il porte son nom d'à côté, le fichier est
+   tenu par une poignée.
 
 Le renommage remplaçant est **une** modification du volume à copie sur
 écriture : avant lui le nom désigne l'ancien contenu, après lui le
@@ -214,11 +216,30 @@ nouveau, et une coupure de courant rend l'un ou l'autre (campagne de
 coupures d'`ardoise-sim`). Tant que l'étape 3 n'a pas réussi, l'ancien
 contenu n'a pas été touché.
 
+**Les noms qui finissent par `.~sfs` sont réservés** sur un volume
+Ardoise. Le service (depuis la 0.12.0) les tait dans les listes, et quand
+une liste en rencontre un que plus aucune poignée ne tient — le reste d'un
+client ou d'un service mort en route — il le retire, quel que soit le
+droit de celui qui liste. Un remplacement en cours est tenu par sa
+poignée : tu, jamais retiré. Seuls les fichiers sont concernés, et
+seulement ce suffixe en fin de nom. Sur un volume ext4, rien de cela : un
+tel nom y est un fichier comme un autre, listé.
+
+Les essais ont été vus rouges, chacun pour sa raison, sous trois défauts
+plantés à la main dans `replace` : sans le renommage (le nouveau contenu
+n'arrive jamais), en écrivant droit dans la cible vidée (fichier vide
+après une coupure : la perte de données d'origine), sans le ménage après
+un refus (le reste traîne). `replace` ne valide pas : il n'y a pas de
+`sync` à y sauter, c'est à l'appelant de le demander.
+
 Tenu par trois essais d'`ardoise-serve` : contenu installé en entier et
 rien qui traîne ; **volume plein au milieu** (ancien contenu intact,
 validé ou non, fichier d'à côté retiré, volume encore utilisable) ;
 **transport coupé à chacun des appels**, comme un service tué (ancien
-contenu intact jusqu'au dernier, reste repris au remplacement suivant).
+contenu intact tant que le renommage n'est pas arrivé, reste repris au
+remplacement suivant). Deux autres tiennent le ménage : restes tus puis
+retirés, remplacement en cours tu et laissé ; dossier plein de restes
+tenus : `Limit`, pas une boucle.
 
 Limites, dites :
 
@@ -226,9 +247,16 @@ Limites, dites :
   chemins du renommage tiennent dans un message ; au-delà, `Unsendable`,
   et rien n'est fait ;
 - il faut la place de l'ancien et du nouveau contenu à la fois ;
-- après la mort du client ou du service en route, `chemin.~sfs` reste et
-  se voit dans le dossier jusqu'au prochain remplacement de `chemin` ;
-  l'explorateur peut taire les noms qui finissent par `.~sfs` ;
+- après la mort du **client** en route, le service n'en sait rien : la
+  poignée reste prise, donc `chemin.~sfs` reste (tu dans les listes,
+  mais il occupe sa place) jusqu'au prochain remplacement de `chemin` ou
+  à la relance du service ; un dossier qui ne contient plus que cela se
+  liste vide et refuse d'être supprimé (`NotEmpty`) ;
+- une demande de liste tait 64 restes au plus (`SWEEP_MAX`) ; au-delà —
+  il faut autant de remplacements en cours dans un même dossier —
+  `Limit` ;
+- un service d'avant la 0.12.0 ne tait ni ne retire rien : les restes s'y
+  voient ;
 - deux clients qui remplacent le même fichier au même moment ne sont pas
   départagés : l'un peut échouer, ou installer le contenu de l'autre
   (jamais un mélange dans `chemin` tant que chacun finit d'écrire avant

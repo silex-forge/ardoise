@@ -102,6 +102,10 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
         OBJ_ROOT
     }
 
+    fn sweeps_replacements(&self) -> bool {
+        true
+    }
+
     fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<(u64, Kind), Status> {
         let (id, found) = self.fs.lookup(dir, name, &mut budget()).map_err(status)?;
         Ok((id, kind(found)?))

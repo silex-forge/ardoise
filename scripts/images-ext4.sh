@@ -25,6 +25,8 @@ def put(path, data):
         f.write(data)
 put("bonjour.txt", b"bonjour ext4\n")
 put("vide", b"")
+# Sur le disque d'un autre, un nom en `.~sfs` est un fichier comme un autre.
+put("reste.~sfs", b"un fichier comme un autre\n")
 put("moyen.txt", bytes((i * 7) % 251 for i in range(100)))
 put("dossier/sous/profond.txt", b"au fond\n")
 put("gros.bin", bytes((i * 31 + i // 4096) % 256 for i in range(300_000)))

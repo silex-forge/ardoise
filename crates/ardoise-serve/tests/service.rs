@@ -23,7 +23,7 @@ use ardoise_proto::{
     Client, DATA_MAX, Error, HANDLES_MAX, Handle, Kind, Link, NAME_MAX, OpenFlags, Status, Words,
     valid_name,
 };
-use ardoise_serve::{ArdoiseVolume, CLIENTS_MAX, GRANTS_MAX, GrantError, Server};
+use ardoise_serve::{ArdoiseVolume, CLIENTS_MAX, GRANTS_MAX, GrantError, Server, Volume};
 
 type Shared = Rc<RefCell<Server<ArdoiseVolume<MemDevice>>>>;
 
@@ -814,11 +814,12 @@ fn a_replacement_refused_by_a_full_volume_leaves_the_old_content() {
 fn a_replacement_cut_at_any_call_leaves_the_old_content_whole() {
     let new = vec![7u8; 1000];
     let mut verdicts = Vec::new();
-    // Ouvrir, quatre écritures, fermer, renommer : sept appels. Sous Miri,
-    // quatre coupures au lieu de neuf : à l'ouverture, au milieu des
-    // écritures, au renommage, et aucune.
+    // Ouvrir, quatre écritures, renommer, fermer : sept appels ; le
+    // remplacement est fait dès le sixième. Sous Miri, quatre coupures au
+    // lieu de neuf : à l'ouverture, au milieu des écritures, au renommage,
+    // et à la fermeture.
     let cuts: &[u32] = if cfg!(miri) {
-        &[0, 3, 6, 7]
+        &[0, 3, 5, 6]
     } else {
         &[0, 1, 2, 3, 4, 5, 6, 7, 8]
     };
@@ -848,6 +849,114 @@ fn a_replacement_cut_at_any_call_leaves_the_old_content_whole() {
         assert_eq!(content(&mut c, b"notes.txt"), b"ensuite");
         assert_eq!(names(&mut c, b""), HOME);
     }
-    let expected: Vec<bool> = cuts.iter().map(|&left| left >= 7).collect();
+    let expected: Vec<bool> = cuts.iter().map(|&left| left >= 6).collect();
     assert_eq!(verdicts, expected);
+}
+
+#[test]
+fn what_a_dead_replacement_left_is_hidden_then_swept() {
+    let server = world();
+    let mut c = client(&server, 1);
+    let mut reader = client(&server, 3);
+    // Vingt restes que plus personne ne tient, dont un dans un sous-dossier.
+    for i in 0..19 {
+        let path = format!("reste-{i:02}.txt.~sfs");
+        let file = c.open(path.as_bytes(), NEW).unwrap().handle;
+        c.write(file, 0, b"a moitie").unwrap();
+        c.close(file).unwrap();
+    }
+    let file = c.open(b"docs/a.txt.~sfs", NEW).unwrap().handle;
+    c.close(file).unwrap();
+    assert!(c.stat_path(b"reste-07.txt.~sfs").is_ok());
+    // Une liste les tait, même demandée par qui ne peut pas écrire…
+    assert_eq!(names(&mut reader, b""), ["docs", "lisezmoi.txt"]);
+    assert_eq!(names(&mut reader, b"docs"), ["a.txt"]);
+    // … et ils n'y sont plus.
+    for i in 0..19 {
+        let path = format!("reste-{i:02}.txt.~sfs");
+        refused(c.stat_path(path.as_bytes()), Status::NotFound);
+    }
+    refused(c.stat_path(b"docs/a.txt.~sfs"), Status::NotFound);
+
+    // Un remplacement en cours, lui, est tenu par une poignée : tu, mais
+    // laissé, par qui que ce soit qui liste.
+    let mut other = client(&server, 2);
+    let live = c.open(b"notes.txt.~sfs", NEW).unwrap().handle;
+    c.write(live, 0, b"en cours").unwrap();
+    assert_eq!(names(&mut reader, b""), ["docs", "lisezmoi.txt"]);
+    assert_eq!(names(&mut other, b""), ["secret.txt"]);
+    assert_eq!(c.stat(live).unwrap().size, 8);
+    c.rename(b"notes.txt.~sfs", b"notes.txt", true).unwrap();
+    c.close(live).unwrap();
+    assert_eq!(names(&mut reader, b""), HOME);
+    assert_eq!(content(&mut c, b"notes.txt"), b"en cours");
+
+    // Seuls les fichiers au nom réservé : un dossier, un nom qui contient
+    // le suffixe sans finir par lui, restent.
+    c.make_dir(b"dossier.~sfs").unwrap();
+    let kept = c.open(b"a.~sfs.txt", NEW).unwrap().handle;
+    c.close(kept).unwrap();
+    assert_eq!(
+        names(&mut reader, b""),
+        [
+            "a.~sfs.txt",
+            "docs",
+            "dossier.~sfs",
+            "lisezmoi.txt",
+            "notes.txt"
+        ]
+    );
+}
+
+#[test]
+fn a_directory_full_of_held_replacements_is_a_limit_not_a_loop() {
+    let server = world();
+    server.borrow_mut().grant_others(b"home", true).unwrap();
+    // Plus de restes tenus qu'une demande n'en tait : cinq clients, seize
+    // poignées chacun.
+    let mut clients: Vec<Client<Loop>> = (10..15).map(|caller| client(&server, caller)).collect();
+    for (i, c) in clients.iter_mut().enumerate() {
+        for j in 0..HANDLES_MAX {
+            let path = format!("x-{i}-{j:02}.~sfs");
+            c.open(path.as_bytes(), NEW).unwrap();
+        }
+    }
+    let mut c = client(&server, 1);
+    let dir = c.open(b"", OpenFlags::DIRECTORY).unwrap().handle;
+    let mut name = [0; NAME_MAX];
+    // `docs`, `lisezmoi.txt`, puis les quatre-vingts restes tenus.
+    let first = c.next_entry(dir, b"", &mut name).unwrap().unwrap();
+    assert_eq!(&name[..first.len], b"docs");
+    let second = c.next_entry(dir, b"docs", &mut name).unwrap().unwrap();
+    assert_eq!(&name[..second.len], b"lisezmoi.txt");
+    refused(c.next_entry(dir, b"lisezmoi.txt", &mut name), Status::Limit);
+    // Rien n'a été retiré : ils sont tenus.
+    assert!(c.stat_path(b"x-0-00.~sfs").is_ok());
+    assert!(c.stat_path(b"x-4-15.~sfs").is_ok());
+}
+
+#[test]
+fn a_volume_without_links_reads_none() {
+    // Par le protocole, un fichier n'est pas un lien…
+    let server = world();
+    let mut c = client(&server, 1);
+    let mut target = [0u8; DATA_MAX];
+    refused(c.read_link(b"lisezmoi.txt", &mut target), Status::NotALink);
+    // … et le volume lui-même, interrogé sans passer par le service, n'en
+    // connaît aucun.
+    let mut device = MemDevice::new(64);
+    let options = BuildOptions {
+        total_blocks: 64,
+        uuid: [7; 16],
+        time: 1,
+        reserved_blocks: None,
+    };
+    build(&mut device, &tree(&[("a", b"a")]), &options).unwrap();
+    let writer = FsWriter::mount(device, WriteOptions::default()).unwrap();
+    let mut volume = ArdoiseVolume::new(writer);
+    let root = volume.root();
+    let (id, kind) = volume.lookup(root, b"a").unwrap();
+    assert_eq!(kind, Kind::File);
+    assert_eq!(volume.read_link(id, &mut target), Err(Status::NotALink));
+    assert_eq!(target, [0u8; DATA_MAX]);
 }
