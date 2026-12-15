@@ -554,7 +554,8 @@ fn edit_dir<D: BlockDevice>(
     };
     retire(leaves.get(i));
     if new.is_none() && !entries.is_empty() && leaf_size(&entries) < NODE_SPACE / 2 {
-        for j in [i.saturating_add(1), i.wrapping_sub(1)] {
+        // Le voisin de droite, puis celui de gauche.
+        for (j, right) in [(i.saturating_add(1), true), (i.wrapping_sub(1), false)] {
             if j >= leaves.len() {
                 continue;
             }
@@ -564,7 +565,7 @@ fn edit_dir<D: BlockDevice>(
             }
             retire(leaves.get(j));
             leaves.remove(j);
-            if j > i {
+            if right {
                 entries.extend(other.iter().cloned());
             } else {
                 entries.splice(0..0, other.iter().cloned());
@@ -916,7 +917,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let d = usize::try_from(domain).map_err(|_| Error::UnknownDomain)?;
         let dom = self.domains.get_mut(d).ok_or(Error::UnknownDomain)?;
         let usage = dom.usage.saturating_sub(from).saturating_add(to);
-        if to > from && usage > dom.limit {
+        // Refusé : un usage qui monte au-delà de la limite. Un usage qui
+        // baisse ou ne bouge pas ne l'est jamais.
+        if usage > dom.limit.max(dom.usage) {
             return Err(Error::QuotaExceeded);
         }
         if let Some(u) = &mut self.undo {
@@ -981,7 +984,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         {
             return Err(Error::NoSpace);
         }
-        if !system && after.mem > before.mem && mem > self.opts.max_pending {
+        // Refusée : une mémoire qui monte au-delà de la borne. Ce qui la
+        // baisse ou la laisse où elle est passe toujours.
+        if !system && mem > self.opts.max_pending.max(self.mem) {
             return Err(Error::PendingLimit);
         }
         self.gross = gross;

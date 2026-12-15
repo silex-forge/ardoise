@@ -834,10 +834,11 @@ jamais « la première »), table abîmée, secteurs d'une autre taille que
 
 Le trait `Sectors` est taillé sur le brouillon du protocole de blocs de
 Quartz (secteurs de 512 à 4 096 octets, lecture et écriture par plages de
-secteurs, vidage des caches, drapeau « inscriptible ») ; ce protocole
-n'est pas annoncé, et son adaptateur — une trentaine de lignes dans chaque
-service — n'est pas écrit. Les essais jouent contre un faux service de
-blocs sur l'hôte, qui compte ce qu'il entend.
+secteurs, vidage des caches, drapeau « inscriptible »). Quartz a depuis
+annoncé ce protocole (`quartz_wire::block`), sans l'avoir publié, et aucun
+pilote ne le sert encore : l'adaptateur n'est pas dans cette version. Les
+essais jouent contre un faux service de blocs sur l'hôte, qui compte ce
+qu'il entend.
 
 ## 7. Lecture : invariants vérifiés et travail borné
 

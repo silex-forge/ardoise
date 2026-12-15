@@ -16,7 +16,19 @@ additional_cargo_args = ["--all-features"]
 #    moitié haute décalée) ; `read_link` (deux drapeaux distincts).
 # De même dans `ardoise-serve` : une poignée est `série << 8 | case`, la
 # case valant 16 au plus.
+# Un mutant équivalent de `write.rs` : dans `file_set`, la garde
+# `size == 0` ôtée. Vider un fichier devient « raccourcir » au lieu de
+# « libérer », deux classes qui ne se distinguent que si l'opération demande
+# plus de blocs à la validation ; or un fichier vidé n'en demande qu'un,
+# son nœud, qu'il demandait déjà.
+# Un autre dans `edit_file` (colonne 46) : `i < j` en `i <= j` devant la
+# plage étendue aux étendues du granule. Quand `i == j`, aucune étendue ne
+# touche la plage : celle de rang `i` commence après elle et celle de rang
+# `i - 1` finit avant, les bornes prises au minimum et au maximum ne
+# bougent pas.
 exclude_re = [
+    'ardoise-core/src/write\.rs:\d+:46: replace < with <= in edit_file$',
+    'ardoise-core/src/write\.rs:.* replace match guard size == 0 with false in FsWriter<D>::file_set$',
     'ardoise-serve/src/lib\.rs:.* replace \| with \^ in Server<V>::open$',
     'ardoise-ext4/src/lib\.rs:\d+:5: replace \| with \^$',
     'ardoise-ext4/src/lib\.rs:.* replace \| with \^ in (wide|Ext4<D>::inode)$',
