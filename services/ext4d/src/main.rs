@@ -14,8 +14,6 @@
 #![no_std]
 #![no_main]
 
-mod disque;
-
 use core::cell::RefCell;
 
 use ardoise_blocs::{OpenError, ReadDisk};
@@ -27,7 +25,7 @@ use ardoise_serve::{Ext4Volume, Server};
 use basalte_sys::heap::{ProcessHeap, heap_words};
 use quartz_wire::block::{self, Link};
 
-use crate::disque::{DiskLink, Memory};
+use ardoise_disque::{DiskLink, Memory};
 
 /// Tas : les tampons d'un bloc et les noms d'une demande.
 const HEAP_BYTES: usize = 2 << 20;

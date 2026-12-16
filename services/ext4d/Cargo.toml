@@ -26,6 +26,7 @@ ardoise-blocs = { path = "../blocs" }
 ardoise-disk = { path = "../../crates/ardoise-disk" }
 ardoise-ext4 = { path = "../../crates/ardoise-ext4" }
 ardoise-boucle = { path = "../boucle" }
+ardoise-disque = { path = "../disque" }
 ardoise-rt = { path = "../rt" }
 ardoise-serve = { path = "../../crates/ardoise-serve" }
 quartz-wire = { path = "../../target/quartz/crates/quartz-wire" }

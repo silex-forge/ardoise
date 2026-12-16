@@ -1,10 +1,18 @@
-//! Le disque d'`ext4d` sur Basalte : le point d'appel du service de blocs
-//! de Quartz (`endpoint:disk`, le relais de lecture seule) et la mémoire
-//! que ce service remplit.
+//! Un disque de Quartz sur Basalte : le point d'appel du service de blocs
+//! (`endpoint:disk`, le relais de lecture seule, pour `ext4d` ;
+//! `endpoint:partition`, le relais d'écriture borné à la partition d'essai,
+//! pour `ardoised`) et la mémoire que ce service remplit, ou lit.
+//!
+//! Crate à part d'`ardoise-rt` : ce qu'elle tire (`ardoise-blocs`, donc le
+//! cœur d'Ardoise) veut un allocateur, que les témoins n'ont pas. Ses
+//! copies dans la fenêtre sont, avec `ardoise-rt`, le code `unsafe` des
+//! services.
+#![no_std]
 
 use core::cell::RefCell;
 
-use ardoise_blocs::Window;
+use ardoise_blocs::{Window, WindowMut};
+
 use ardoise_rt::Buffer;
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error, INIT_SELF, Rights, call, handle_close, handle_duplicate,
@@ -18,7 +26,8 @@ const PAGE: u64 = 4096;
 
 /// Le point d'appel vers le service de blocs.
 pub struct DiskLink<'a> {
-    /// Poignée d'appel (`endpoint:disk` du manifeste).
+    /// Poignée d'appel (`endpoint:disk` ou `endpoint:partition` du
+    /// manifeste).
     pub endpoint: u64,
     /// Tampon de messages du fil, partagé avec la boucle du service : il
     /// ne sert ici qu'à joindre la fenêtre.
@@ -115,6 +124,31 @@ impl Window for Memory {
             // processus écrit rend un octet quelconque, jamais un état
             // invalide.
             *byte = unsafe { core::ptr::with_exposed_provenance::<u8>(address).read_volatile() };
+        }
+        true
+    }
+}
+
+impl WindowMut for Memory {
+    #[allow(unsafe_code)]
+    fn copy_in(&self, offset: u64, data: &[u8]) -> bool {
+        let Ok(len) = u64::try_from(data.len()) else {
+            return false;
+        };
+        let Some(start) = offset
+            .checked_add(len)
+            .filter(|end| *end <= self.bytes)
+            .and_then(|_| self.va.checked_add(offset))
+            .and_then(|start| usize::try_from(start).ok())
+        else {
+            return false;
+        };
+        for (address, byte) in (start..).zip(data.iter()) {
+            // SAFETY: l'octet est dans les pages projetées par `new` en
+            // écriture pour la vie du processus ; aucune référence Rust ne
+            // les vise. Le service de blocs ne les lit qu'à la demande
+            // d'écrire qui suit.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(*byte) };
         }
         true
     }

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ardoise-blocs"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-core",
  "ardoise-disk",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-boucle"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -24,14 +24,14 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-format",
 ]
 
 [[package]]
 name = "ardoise-disk"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -39,8 +39,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ardoise-disque"
+version = "0.15.0"
+dependencies = [
+ "ardoise-blocs",
+ "ardoise-rt",
+ "basalte-sys",
+ "quartz-wire",
+]
+
+[[package]]
 name = "ardoise-ext4"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -48,15 +58,15 @@ dependencies = [
 
 [[package]]
 name = "ardoise-format"
-version = "0.14.1"
+version = "0.15.0"
 
 [[package]]
 name = "ardoise-proto"
-version = "0.14.1"
+version = "0.15.0"
 
 [[package]]
 name = "ardoise-rt"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-proto",
  "basalte-abi",
@@ -66,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-serve"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
@@ -76,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-witness"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -85,16 +95,20 @@ dependencies = [
 
 [[package]]
 name = "ardoised"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
+ "ardoise-blocs",
  "ardoise-boucle",
  "ardoise-core",
+ "ardoise-disk",
+ "ardoise-disque",
  "ardoise-format",
  "ardoise-proto",
  "ardoise-rt",
  "ardoise-serve",
  "basalte-manifest",
  "basalte-sys",
+ "quartz-wire",
 ]
 
 [[package]]
@@ -127,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "ext4-witness"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -136,11 +150,12 @@ dependencies = [
 
 [[package]]
 name = "ext4d"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ardoise-blocs",
  "ardoise-boucle",
  "ardoise-disk",
+ "ardoise-disque",
  "ardoise-ext4",
  "ardoise-rt",
  "ardoise-serve",
@@ -169,16 +184,25 @@ version = "0.4.1"
 source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
 
 [[package]]
+name = "partition-witness"
+version = "0.15.0"
+dependencies = [
+ "ardoise-proto",
+ "ardoise-rt",
+ "basalte-sys",
+]
+
+[[package]]
 name = "quartz-fb"
-version = "0.19.1"
+version = "0.20.0"
 
 [[package]]
 name = "quartz-hid"
-version = "0.19.1"
+version = "0.20.0"
 
 [[package]]
 name = "quartz-wire"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "quartz-fb",
  "quartz-hid",

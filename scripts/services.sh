@@ -9,6 +9,8 @@
 #   scripts/services.sh disque-mort     (le pilote meurt pendant une lecture)
 #   scripts/services.sh disque-panique  (ext4d panique une fois, fenêtre tenue)
 #   scripts/services.sh disque-hostile  (témoin qui admet tout refus typé)
+#   scripts/services.sh partition       (ardoised sur la partition d'essai,
+#                                        relais d'écriture de Quartz)
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau, image).
 #
@@ -46,6 +48,18 @@ case "$name" in
         [[ "$name" == disque-panique ]] && features="ext4d/essai-panique"
         [[ "$name" == disque-hostile ]] && features="ext4-witness/essai-hostile"
         [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
+        ;;
+    partition | partition-etrangere | partition-autre-type)
+        # Le même manifeste, trois disques (scripts/essai-fichiers.py) :
+        # partition d'essai vierge, partition d'essai qui porte un volume
+        # ext4, partition au bon identifiant mais d'un autre type. Le pilote
+        # NVMe de Quartz est construit avec `ecriture` : seul son relais
+        # d'écriture, borné à la partition, l'appelle pour écrire.
+        manifest_name=partition
+        programs=(ardoised partition-witness)
+        features="ardoised/partition"
+        quartz_programs=(quartz-devmgr quartz-nvmed quartz-partd)
+        quartz_features="quartz-nvmed/ecriture"
         ;;
     *)
         echo "manifeste sans liste de programmes : $name" >&2

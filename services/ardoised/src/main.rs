@@ -11,27 +11,33 @@
 //! Ce fichier fabrique le volume et fait les appels au noyau : recevoir
 //! une demande, la faire servir, répondre aussitôt.
 //!
-//! **Le volume est en mémoire** tant qu'aucun pilote de disque n'existe :
-//! formaté à chaque démarrage du service avec quelques fichiers d'accueil,
-//! il ne survit ni à l'arrêt de la machine ni à la mort du service. Le
-//! service le dit au journal. Tout appelant que le manifeste autorise
-//! reçoit le dossier `home` du volume, en écriture ; le dossier `system`
-//! n'est donné à personne.
+//! **Par défaut, le volume est en mémoire** : formaté à chaque démarrage
+//! du service avec quelques fichiers d'accueil, il ne survit ni à l'arrêt
+//! de la machine ni à la mort du service. Le service le dit au journal.
+//!
+//! **Construit avec `partition`**, le volume est sur la partition d'essai
+//! `silex-essai`, que le relais d'écriture de Quartz lui sert, et rien
+//! d'autre (`caps = [receive, endpoint:partition, log]`) : monté s'il y est,
+//! formaté si elle est vierge, refusé sinon sans une écriture (module
+//! `partition`). Ce qu'un client valide survit à l'arrêt.
+//!
+//! Tout appelant que le manifeste autorise reçoit le dossier `home` du
+//! volume, en écriture ; le dossier `system` n'est donné à personne.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
+#[cfg(not(feature = "partition"))]
+mod memory;
+#[cfg(feature = "partition")]
+mod partition;
 
 use ardoise_boucle::serve;
-use ardoise_core::{
-    BlockDevice, BlockDeviceMut, BuildOptions, Dir, Entry, FsWriter, IoError, MemDevice,
-    WriteOptions, build,
-};
-use ardoise_format::Block;
+#[cfg(feature = "partition")]
+use ardoise_core::WriteOptions;
 use ardoise_rt::{Buffer, EXIT_KERNEL, Line, say};
+#[cfg(feature = "partition")]
 use ardoise_serve::{ArdoiseVolume, Server};
 use basalte_sys::heap::{ProcessHeap, heap_words};
 use basalte_sys::{clock_now, process_exit};
@@ -45,112 +51,15 @@ static HEAP: ProcessHeap<{ heap_words(HEAP_BYTES) }> = ProcessHeap::new();
 /// Poignée de départ : le point de réception.
 const ENDPOINT: u64 = 2;
 
-/// Taille du volume en mémoire : 2 048 blocs, 8 Mio.
-const VOLUME_BLOCKS: u64 = 2048;
 /// Mémoire des modifications en attente, au plus.
 const PENDING_BYTES: u64 = 4 << 20;
 
 /// Code de sortie : volume impossible à fabriquer.
 const EXIT_VOLUME: u64 = 2;
 
-/// Le volume en mémoire. Il dit la vérité sur lui-même : rien de ce qu'il
-/// reçoit n'est durable.
-struct RamDisk(MemDevice);
-
-impl BlockDevice for RamDisk {
-    fn block_count(&self) -> u64 {
-        self.0.block_count()
-    }
-
-    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
-        self.0.read_block(index, buf)
-    }
-}
-
-impl BlockDeviceMut for RamDisk {
-    fn write_block(&mut self, index: u64, data: &Block) -> Result<(), IoError> {
-        self.0.write_block(index, data)
-    }
-
-    fn flush(&mut self) -> Result<(), IoError> {
-        self.0.flush()
-    }
-
-    fn durable(&self) -> bool {
-        false
-    }
-}
-
 fn fail(why: &[u8], code: u64) -> ! {
     Line::new().text(b"ardoised: FAILED ").text(why).say();
     process_exit(code)
-}
-
-const WELCOME: &[u8] = b"Bienvenue dans Silex.\n\
-\n\
-Ces fichiers sont servis par Ardoise, le syst\xC3\xA8me de fichiers de Silex.\n\
-Le volume est en m\xC3\xA9moire : ce que vous \xC3\xA9crivez ici dispara\xC3\xAEt \xC3\xA0 l'arr\xC3\xAAt.\n";
-
-const ABOUT: &[u8] =
-    b"Ardoise range tout en copie sur \xC3\xA9criture : chaque bloc porte sa somme,\n\
-un volume est toujours dans une g\xC3\xA9n\xC3\xA9ration valid\xC3\xA9e.\n";
-
-fn directory(entries: Vec<(&[u8], Entry)>) -> Dir {
-    Dir {
-        entries: entries
-            .into_iter()
-            .map(|(name, entry)| (name.to_vec(), entry))
-            .collect::<BTreeMap<_, _>>(),
-    }
-}
-
-/// L'arbre d'accueil : `home` pour les clients, `system` pour personne.
-fn welcome() -> Dir {
-    let documents = directory(alloc::vec![(
-        b"Ardoise.txt".as_slice(),
-        Entry::File(ABOUT.to_vec())
-    )]);
-    let home = directory(alloc::vec![
-        (b"Bienvenue.txt".as_slice(), Entry::File(WELCOME.to_vec())),
-        (b"Documents".as_slice(), Entry::Dir(documents)),
-        (b"Images".as_slice(), Entry::Dir(Dir::new())),
-    ]);
-    let system = directory(alloc::vec![(
-        b"version".as_slice(),
-        Entry::File(env!("CARGO_PKG_VERSION").as_bytes().to_vec())
-    )]);
-    directory(alloc::vec![
-        (b"home".as_slice(), Entry::Dir(home)),
-        (b"system".as_slice(), Entry::Dir(system)),
-    ])
-}
-
-/// Formate le volume en mémoire, le monte, et y donne `home` à tous.
-fn volume(now: u64) -> Server<ArdoiseVolume<RamDisk>> {
-    let mut disk = RamDisk(MemDevice::new(VOLUME_BLOCKS));
-    let options = BuildOptions {
-        total_blocks: VOLUME_BLOCKS,
-        // Un volume d'un démarrage : identifiant fixe, daté de l'horloge.
-        uuid: *b"ardoised-memoire",
-        time: now,
-        reserved_blocks: None,
-    };
-    if build(&mut disk, &welcome(), &options).is_err() {
-        fail(b"volume not built", EXIT_VOLUME);
-    }
-    let options = WriteOptions {
-        // Décision explicite : ce volume n'est pas durable, et c'est dit.
-        allow_volatile: true,
-        max_pending: PENDING_BYTES,
-    };
-    let Ok(writer) = FsWriter::mount(disk, options) else {
-        fail(b"volume not mounted", EXIT_VOLUME)
-    };
-    let mut server = Server::new(ArdoiseVolume::new(writer));
-    if server.grant_others(b"home", true).is_err() {
-        fail(b"home not granted", EXIT_VOLUME);
-    }
-    server
 }
 
 #[cfg(feature = "essai-mort")]
@@ -187,18 +96,34 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Ok(now) = clock_now(0) else {
         fail(b"clock", EXIT_KERNEL)
     };
-    let mut server = volume(now);
-    Line::new()
-        .text(b"ardoised: memory volume of ")
-        .decimal(VOLUME_BLOCKS.saturating_mul(4))
-        .text(b" KiB formatted, nothing survives a restart")
-        .say();
+    let buffer = core::cell::RefCell::new(buffer);
+    #[cfg(not(feature = "partition"))]
+    let mut server = {
+        let server = memory::volume(now);
+        Line::new()
+            .text(b"ardoised: memory volume of ")
+            .decimal(memory::VOLUME_BLOCKS.saturating_mul(4))
+            .text(b" KiB formatted, nothing survives a restart")
+            .say();
+        server
+    };
+    #[cfg(feature = "partition")]
+    let mut server = {
+        let options = WriteOptions {
+            allow_volatile: false,
+            max_pending: PENDING_BYTES,
+        };
+        let mut server = Server::new(ArdoiseVolume::new(partition::volume(&buffer, now, options)));
+        if server.grant_others(b"home", true).is_err() {
+            fail(b"home not granted", EXIT_VOLUME);
+        }
+        server
+    };
     say(b"ardoised: serving home\n");
 
     #[cfg(feature = "essai-mort")]
     let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);
     #[cfg(not(feature = "essai-mort"))]
     let spy = |_: [u64; 4], _: &[u8]| {};
-    let buffer = core::cell::RefCell::new(buffer);
     serve(b"ardoised", ENDPOINT, &buffer, &mut server, spy)
 }

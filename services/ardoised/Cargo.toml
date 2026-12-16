@@ -1,6 +1,6 @@
 [package]
 name = "ardoised"
-description = "Service de fichiers d'Ardoise, processus isolé sur Basalte : un volume en mémoire, formaté au démarrage, servi par le protocole SFS1"
+description = "Service de fichiers d'Ardoise, processus isolé sur Basalte : un volume en mémoire, ou sur la partition d'essai que sert Quartz, servi par le protocole SFS1"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,16 +17,24 @@ bench = false
 # Pour le scénario de relance : le service meurt une fois, à la première
 # demande de métadonnées du chemin `essai-mort`.
 essai-mort = []
+# Le volume sur la partition d'essai `silex-essai`, que le relais
+# d'écriture de Quartz sert (`caps = [receive, endpoint:partition, log]`),
+# au lieu d'un volume en mémoire.
+partition = ["dep:ardoise-blocs", "dep:ardoise-disk", "dep:ardoise-disque", "dep:quartz-wire"]
 
 [dependencies]
 ardoise-core = { path = "../../crates/ardoise-core" }
 ardoise-format = { path = "../../crates/ardoise-format" }
 ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-blocs = { path = "../blocs", optional = true }
 ardoise-boucle = { path = "../boucle" }
+ardoise-disk = { path = "../../crates/ardoise-disk", optional = true }
+ardoise-disque = { path = "../disque", optional = true }
 ardoise-rt = { path = "../rt" }
 ardoise-serve = { path = "../../crates/ardoise-serve" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys", features = ["alloc"] }
+quartz-wire = { path = "../../target/quartz/crates/quartz-wire", optional = true }
 
 [lints]
 workspace = true

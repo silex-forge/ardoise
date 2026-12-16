@@ -1,0 +1,22 @@
+[package]
+name = "partition-witness"
+description = "Programme d'essai : client d'ardoised sur la partition d'essai, il écrit, valide, éteint la machine, relit après redémarrage et écrit sans fin pour qu'on coupe le courant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "partition-witness"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-rt = { path = "../rt" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+
+[lints]
+workspace = true

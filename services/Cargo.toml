@@ -7,10 +7,10 @@
 # aucune dépendance tierce.
 [workspace]
 resolver = "3"
-members = ["rt", "boucle", "blocs", "ardoised", "witness", "ext4d", "ext4-witness"]
+members = ["rt", "boucle", "blocs", "disque", "ardoised", "witness", "partition-witness", "ext4d", "ext4-witness"]
 
 [workspace.package]
-version = "0.14.1"
+version = "0.15.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/ardoise"

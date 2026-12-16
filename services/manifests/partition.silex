@@ -1,0 +1,46 @@
+# Ardoise sur la partition d'essai de Silex (`silex-essai`) : le pilote
+# NVMe de Quartz (construit avec `ecriture`), son relais d'écriture borné
+# à la partition (`quartz-partd`), `ardoised` construit avec `partition`,
+# qui ne reçoit que le point d'appel de ce relais, et le témoin, qui peut
+# éteindre la machine. Personne d'autre que les relais n'appelle le pilote.
+[system]
+reserve = 32M
+
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[nvme]
+source = boot:quartz-nvmed
+after = [devmgr]
+caps = [receive, registry:0x2, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[partition]
+source = boot:quartz-partd
+after = [nvme]
+caps = [receive, endpoint:nvme, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[fs]
+source = boot:ardoised
+after = [partition]
+caps = [receive, endpoint:partition, log]
+quota = 24M
+priority = service
+restart = 5/30s
+
+[witness]
+source = boot:partition-witness
+after = [fs]
+caps = [endpoint:fs, power, log]
+quota = 2M
+priority = session
+restart = never

@@ -832,7 +832,7 @@ qu'aucun service ne puisse les oublier :
   ses blocs entiers est refusée avant le disque. Ce chemin ne formate
   pas : une partition vide, ou qui porte autre chose, n'y est jamais
   écrite.
-- **On ne formate que le vierge** (0.13.1, hôte seulement). Quand le
+- **On ne formate que le vierge** (0.13.1 sur l'hôte, 0.15.0 sous QEMU). Quand le
   relais du pilote ne confie qu'**une** partition, en blocs relatifs
   (c'est lui qui en a vérifié le type, et qui borne), `granted` en fait
   le même `ArdoisePartition`, et `claim` décide avant la première
@@ -898,9 +898,38 @@ fin : jusqu'à Basalte 0.10.1, tant que le relais tenait la mémoire d'un
 processus fini, `init` n'apprenait pas sa fin ; depuis Basalte 0.11.0 il
 l'apprend, et une fin non choisie (panique) suffit à faire relancer
 `ext4d`, dont la nouvelle vie reprend la place de son point d'appel
-(scénario `disque-panique`, rouge sous l'ancien Basalte). Le volume Ardoise sur disque n'existe
-pas encore : il demande l'écriture, qui n'est pas accordée, et un
-adaptateur qui n'est pas écrit.
+(scénario `disque-panique`, rouge sous l'ancien Basalte).
+
+**Le volume Ardoise sur disque (0.15.0, sous QEMU).** Quartz 0.20.0 a un
+relais d'écriture, `quartz-partd`, séparé du pilote, qui lit lui-même la
+table GPT et n'accorde que la partition d'essai de Silex (`silex-essai` :
+type `8E0FB31F-03CD-42C8-B7E6-420B8F9DD880` **et** identifiant unique
+`270F876C-8DDC-4754-B653-9728C30EC9F6`, présente une fois exactement). Le
+disque qu'il décrit **est** la partition : bloc 0 du client au début de
+la partition, tout ce qui en sort refusé par lui, deux fois. `ardoised`,
+construit avec `partition`, ne reçoit que ce point d'appel
+(`endpoint:partition`) ; le pilote, il ne peut pas l'appeler. Trois
+barrières, donc, dont aucune n'est le code d'Ardoise : le relais, le
+manifeste, et le pilote qui n'écrit que pour ses relais.
+
+L'écriture passe par un second type d'`ardoise-blocs`, `WriteDisk`, que
+seul `ardoised` prend (`ext4d` garde `ReadDisk`, qui ne sait que lire) :
+les octets sont déposés dans la fenêtre, puis « écrire » demandé, par
+morceaux de ce qu'elle loge ; « vider » est transmis. Il ne dit le disque
+inscriptible, et durable, que si le relais s'est décrit inscriptible
+(pilote construit avec `ecriture`) : le relais transmet le vidage à la
+commande NVMe `Flush`, que le cache d'un vrai disque l'honore n'est pas
+prouvé. Une écriture qui sortirait du disque est refusée avant tout
+message ; un relais relancé reçoit de nouveau la fenêtre et l'écriture
+est rejouée, une fois, avec les mêmes octets.
+
+Au démarrage, `granted` fait de ce disque l'`ArdoisePartition` en entier,
+et `claim` décide (ci-dessus) : monté, formaté, ou refusé. Avant tout
+refus, la fenêtre est reprise au relais ; les refus définitifs (partition
+non accordée, signature étrangère, volume Ardoise abîmé, partition en
+lecture seule) finissent le service sans relance. Le volume a un tas de
+20 Mio et 4 Mio de modifications en attente au plus ; chaque validation
+du client écrit la génération et vide le disque avant de répondre.
 
 ## 7. Lecture : invariants vérifiés et travail borné
 

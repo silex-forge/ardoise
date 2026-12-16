@@ -4,7 +4,7 @@ client isolé, le témoin, qui tient la place de l'explorateur.
 
 Usage : essai-fichiers.py <partition de démarrage> <dossier de travail>
         [fichiers|mort|disque|disque-mort|disque-panique|disque-sale|disque-superbloc|
-         disque-inodes]
+         disque-inodes|partition|partition-etrangere|partition-autre-type]
 
 La partition vient de `scripts/services.sh fichiers` (avec
 `ardoised/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -38,16 +38,38 @@ témoin demande tout deux fois, reçoit des réponses ou des refus typés, le
 service ne tombe pas. Après chaque variante, l'image du disque est comparée
 à l'octet à ce qu'elle était.
 
+Variantes de la partition (partition de `scripts/services.sh partition`) :
+la machine reçoit un disque NVMe d'octets quelconques, à table GPT faite
+par `sfdisk`, où la partition d'essai de Silex (`silex-essai`, son type et
+son identifiant unique) est entre deux voisines. Le pilote NVMe de Quartz,
+construit avec `ecriture`, n'est appelé que par son relais d'écriture
+(`quartz-partd`), qui ne sert que cette partition, en blocs relatifs ;
+`ardoised`, construit avec `partition`, ne reçoit que ce relais.
+`partition` : quatre démarrages sur le même disque. Le premier trouve la
+partition vierge, la formate ; le témoin y écrit `persistant.txt`, valide
+et éteint la machine (ACPI). Le deuxième monte le volume, relit le fichier
+à l'octet, puis remplace `rafale.bin` tour après tour : la machine est
+tuée au milieu des écritures (coupure de courant). Le troisième remonte,
+relit les deux fichiers, entiers, au tour dit ou au suivant, et est tué à
+son tour ; le quatrième relit encore. Puis, sur l'hôte, `ardoise check` et
+`ardoise cat` sur la partition extraite. `partition-etrangere` : la
+partition d'essai porte un volume ext4 : refusée, sans une écriture.
+`partition-autre-type` : le bon identifiant, le type de Linux : le relais
+n'accorde rien, `ardoised` refuse. Après chaque variante, tout ce qui est
+hors de la partition est comparé à l'octet à ce qu'il était (et, pour les
+refus, la partition aussi).
+
 Ce que cela ne prouve pas : un disque réel (QEMU ne ment pas, et le pilote
-NVMe de Quartz n'a tourné sur aucune machine), un volume Ardoise sur disque
-(`ardoised` reste en mémoire : rien n'y survit à l'arrêt), deux clients à
-la fois.
+NVMe de Quartz n'a tourné sur aucune machine), que le cache d'un vrai
+disque soit vidé sur son support quand on le lui demande (QEMU ne le laisse
+pas voir), deux clients à la fois.
 
 Commande lourde (QEMU) : sur une machine partagée, à lancer sous un plafond
 de mémoire.
 """
 import os
 import pathlib
+import random
 import re
 import shutil
 import subprocess
@@ -281,11 +303,229 @@ def disk(machine: Machine, variant: str) -> int:
     return 0
 
 
+# La partition d'essai de Silex : son type et son identifiant unique, les
+# seuls que le relais d'écriture de Quartz accorde ; sur le disque d'essai,
+# ses secteurs, entre deux voisines.
+PARTITION_TYPE = "8E0FB31F-03CD-42C8-B7E6-420B8F9DD880"
+PARTITION_UNIQUE = "270F876C-8DDC-4754-B653-9728C30EC9F6"
+LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+DISK_SECTORS = 49152
+PARTITION_FIRST, PARTITION_SECTORS = 4096, 32768
+PARTITIONS = ("partition", "partition-etrangere", "partition-autre-type")
+PERSISTENT_LEN = 6000
+
+
+def partition_image(work: pathlib.Path, variant: str) -> pathlib.Path:
+    """Disque d'octets quelconques (une écriture égarée s'y voit, même de
+    zéros), la partition d'essai entre deux voisines. `partition-etrangere` :
+    un volume ext4 de `mke2fs` dans la partition ; `partition-autre-type` :
+    le bon identifiant, le type de Linux."""
+    work.mkdir(parents=True, exist_ok=True)
+    image = work / "disque.img"
+    image.write_bytes(random.Random(0xA4D0).randbytes(DISK_SECTORS * 512))
+    kind = LINUX_TYPE if variant == "partition-autre-type" else PARTITION_TYPE
+    end = PARTITION_FIRST + PARTITION_SECTORS
+    subprocess.run(["sfdisk", "--quiet", str(image)], check=True, text=True,
+                   input="label: gpt\n"
+                         f"start=2048, size={PARTITION_FIRST - 2048}, type={LINUX_TYPE}\n"
+                         f"start={PARTITION_FIRST}, size={PARTITION_SECTORS}, type={kind}, "
+                         f"uuid={PARTITION_UNIQUE}, name=silex-essai\n"
+                         f"start={end}, size=4096, type={LINUX_TYPE}\n",
+                   stdout=subprocess.DEVNULL)
+    if variant == "partition-etrangere":
+        ext4 = work / "ext4.img"
+        ext4.unlink(missing_ok=True)
+        subprocess.run(["truncate", "-s", str(PARTITION_SECTORS * 512), str(ext4)], check=True)
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-L", "autre", str(ext4)], check=True,
+                       env={**os.environ, "E2FSPROGS_FAKE_TIME": "1797163200"})
+        data = bytearray(image.read_bytes())
+        data[PARTITION_FIRST * 512:end * 512] = ext4.read_bytes()
+        image.write_bytes(data)
+    return image
+
+
+def outside(data: bytes) -> bytes:
+    """Ce qui est hors de la partition d'essai."""
+    return data[:PARTITION_FIRST * 512] + data[(PARTITION_FIRST + PARTITION_SECTORS) * 512:]
+
+
+def partition_machine(esp: pathlib.Path, work: pathlib.Path, image: pathlib.Path) -> Machine:
+    return Machine(esp, work, (
+        "-drive", f"file={image},if=none,id=disque,format=raw",
+        "-device", "nvme,serial=ardoise,drive=disque",
+    ))
+
+
+def wait_power_off(machine: Machine) -> None:
+    """La machine s'éteint d'elle-même (QEMU sort), dans le délai."""
+    while time.monotonic() < machine.end:
+        if machine.qemu.poll() is not None:
+            return
+        time.sleep(0.05)
+    raise SystemExit(f"la machine ne s'est pas éteinte\n--- journal\n{machine.log()[-3000:]}")
+
+
+def ardoise_tool() -> pathlib.Path:
+    root = pathlib.Path(__file__).resolve().parent.parent
+    subprocess.run(["cargo", "build", "--quiet", "--release", "-p", "ardoise"], cwd=root, check=True)
+    return root / "target/release/ardoise"
+
+
+def persistent(i: int) -> int:
+    """Octet `i` de `persistant.txt` (le témoin)."""
+    return (i * 13 + (i >> 8)) % 251
+
+
+GRANTED = rf"^partition: {PARTITION_SECTORS} blocks of 512 bytes from block {PARTITION_FIRST}, granted for writing$"
+REFUSED_ALWAYS = ["panic", "crashed", "power: the machine did not power off"]
+
+
+def partition_boot(esp: pathlib.Path, work: pathlib.Path, image: pathlib.Path, boot: int,
+                   first: bool) -> tuple[Machine, int]:
+    """Un démarrage : la partition accordée, le volume formaté ou monté, les
+    fichiers relus. Rend la machine en marche et où lire la suite."""
+    machine = partition_machine(esp, work / f"demarrage-{boot}", image)
+    machine.refused = ["FAILED", *REFUSED_ALWAYS]
+    at = machine.expect(GRANTED).end()
+    at = machine.expect(rf"^fs: partition of {PARTITION_SECTORS // 2} KiB granted for writing$", at).end()
+    if first:
+        at = machine.expect(r"^fs: blank partition formatted, generation 1$", at).end()
+    else:
+        at = machine.expect(r"^fs: Ardoise volume mounted, generation \d+$", at).end()
+    at = machine.expect(r"^fs: serving home$", at).end()
+    if first:
+        at = machine.expect(r"^witness: no persistent file, first boot$", at).end()
+    else:
+        at = machine.expect(
+            rf"^witness: persistant\.txt read back, {PERSISTENT_LEN} bytes, identical$", at).end()
+    return machine, at
+
+
+def partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    image = partition_image(work, variant)
+    before = image.read_bytes()
+    if variant != "partition":
+        machine = partition_machine(esp, work / "demarrage-1", image)
+        try:
+            machine.refused = list(REFUSED_ALWAYS)
+            if variant == "partition-autre-type":
+                at = machine.expect(
+                    r"^partition: nothing granted, no test partition in the table$").end()
+                at = machine.expect(r"^fs: FAILED no partition granted, nothing written$", at).end()
+            else:
+                at = machine.expect(GRANTED).end()
+                at = machine.expect(r"^fs: partition holds ext2, ext3 ou ext4$", at).end()
+                at = machine.expect(
+                    r"^fs: FAILED foreign partition refused, nothing written$", at).end()
+            machine.expect(r"^init: fs exited \(3\), not restarted$", at)
+            # Le témoin n'a plus de service ; rien d'autre ne vient.
+            time.sleep(1)
+            log = machine.log()
+            if log.count("fs: FAILED") != 1:
+                raise SystemExit(f"le service a été relancé\n{log[-3000:]}")
+            for line in ("fs: serving", "formatted", "mounted", *REFUSED_ALWAYS):
+                if line in log:
+                    raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        finally:
+            machine.close()
+        if image.read_bytes() != before:
+            raise SystemExit("l'image du disque a changé : quelque chose y a écrit")
+        print(f"essai-fichiers ({variant}) : "
+              + ("partition au bon identifiant mais d'un autre type : rien d'accordé, "
+                 "ardoised refuse" if variant == "partition-autre-type"
+                 else "partition d'essai qui porte un volume ext4 : refusée")
+              + " ; image du disque inchangée à l'octet, partition comprise")
+        for line in log.splitlines():
+            if line.startswith(("partition: ", "fs: ", "witness: ", "init: fs")):
+                print("  " + line)
+        return 0
+
+    lines = []
+    # 1. Vierge : formatée ; le témoin écrit, valide, éteint la machine.
+    machine, at = partition_boot(esp, work, image, 1, True)
+    try:
+        found = machine.expect(
+            rf"^witness: wrote {PERSISTENT_LEN} bytes to persistant\.txt, synced generation (\d+)$",
+            at)
+        machine.expect(r"^witness: powering off$", found.end())
+        wait_power_off(machine)
+        lines.append(f"démarrage 1 : vierge, formatée, {PERSISTENT_LEN} octets validés "
+                     f"(génération {found[1]}), machine éteinte par l'ACPI")
+    finally:
+        machine.close()
+    if outside(image.read_bytes()) != outside(before):
+        raise SystemExit("hors de la partition, le disque a changé (démarrage 1)")
+    # 2 et 3. Monté, relu, puis des tours d'écriture que la machine tuée
+    # interrompt ; 4 : relu une dernière fois.
+    last = 0
+    for boot in (2, 3, 4):
+        machine, at = partition_boot(esp, work, image, boot, False)
+        try:
+            if boot == 2:
+                at = machine.expect(r"^witness: no burst file yet$", at).end()
+            else:
+                found = machine.expect(r"^witness: rafale\.bin intact, round (\d+)$", at)
+                round_ = int(found[1])
+                # Un tour dit est validé : au moins celui-là. Les suivants
+                # ont pu être validés sans être dits.
+                if round_ < last:
+                    raise SystemExit(f"tour {round_} relu, au moins {last} attendu")
+                lines.append(f"démarrage {boot} : monté, persistant.txt identique, "
+                             f"rafale.bin entier au tour {round_} (dernier tour dit : {last})")
+                at = found.end()
+            if boot == 4:
+                break
+            # Quelques tours dits, puis la coupure.
+            for _ in range(3):
+                at = machine.expect(r"^witness: burst round \d+ synced generation \d+$", at).end()
+            # Coupure au milieu des tours qui suivent, à un instant variable.
+            time.sleep(random.Random(boot).uniform(0.05, 0.4))
+            machine.qemu.kill()
+            machine.qemu.wait()
+            rounds = [int(m) for m in re.findall(r"^witness: burst round (\d+) synced", machine.log(), re.M)]
+            last = max(rounds)
+            if boot == 2:
+                lines.append(f"démarrage 2 : monté, persistant.txt identique, tours validés "
+                             f"(dernier dit : {last}), machine tuée au milieu des écritures")
+            else:
+                lines.append(f"démarrage {boot} : tours validés (dernier dit : {last}), "
+                             "machine tuée de nouveau")
+        finally:
+            machine.close()
+        log = machine.log()
+        if "FAILED" in log:
+            raise SystemExit(f"« FAILED » dans le journal\n{log[-3000:]}")
+        if outside(image.read_bytes()) != outside(before):
+            raise SystemExit(f"hors de la partition, le disque a changé (démarrage {boot})")
+
+    # Sur l'hôte : la partition extraite, vérifiée et relue par l'outil.
+    volume = work / "partition.img"
+    volume.write_bytes(image.read_bytes()[PARTITION_FIRST * 512:(PARTITION_FIRST + PARTITION_SECTORS) * 512])
+    tool = ardoise_tool()
+    checked = subprocess.run([tool, "check", volume], capture_output=True, text=True)
+    if checked.returncode not in (0, 3):
+        raise SystemExit(f"ardoise check : {checked.returncode}\n{checked.stdout}{checked.stderr}")
+    content = subprocess.run([tool, "cat", volume, "home/persistant.txt"], capture_output=True,
+                             check=True).stdout
+    if content != bytes(persistent(i) for i in range(PERSISTENT_LEN)):
+        raise SystemExit("persistant.txt relu sur l'hôte : différent")
+    lines.append("sur l'hôte : ardoise check "
+                 + ("sain" if checked.returncode == 0 else "sain, superblocs dégradés")
+                 + f", persistant.txt identique ; hors de la partition, {len(outside(before))} "
+                 "octets inchangés après chaque démarrage")
+    print(f"essai-fichiers ({variant}) : " + " ; ".join(lines))
+    for line in checked.stdout.splitlines():
+        print("  " + line)
+    return 0
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "fichiers"
-    if variant not in ("fichiers", "mort", *DISKS):
+    if variant not in ("fichiers", "mort", *DISKS, *PARTITIONS):
         raise SystemExit(f"variante inconnue : {variant}")
+    if variant in PARTITIONS:
+        return partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant in DISKS:
         machine, image, before = disk_machine(pathlib.Path(sys.argv[1]), work, variant)
         try:

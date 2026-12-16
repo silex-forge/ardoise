@@ -1,0 +1,22 @@
+[package]
+name = "ardoise-disque"
+description = "Un disque de Quartz sur Basalte : le point d'appel d'un service de blocs et la fenêtre qu'il remplit ou lit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+test = false
+bench = false
+
+[dependencies]
+ardoise-blocs = { path = "../blocs" }
+ardoise-rt = { path = "../rt" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-wire = { path = "../../target/quartz/crates/quartz-wire" }
+
+[lints]
+workspace = true
