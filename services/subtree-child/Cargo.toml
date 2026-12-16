@@ -1,0 +1,23 @@
+[package]
+name = "subtree-child"
+description = "Programme d'essai : enfant lancé par subtree-witness, qui ne tient qu'une poignée dérivée bornée à /Documents et prouve qu'il n'en sort pas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "subtree-child"
+path = "src/main.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-rt = { path = "../rt" }
+basalte-sys = { path = "../../target/basalte/user/sys", features = ["start"] }
+
+[lints]
+workspace = true

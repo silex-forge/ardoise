@@ -40,6 +40,15 @@ pub const SWEEP_MAX: usize = 64;
 pub const CLIENTS_MAX: usize = 8;
 /// Droits donnés à des appelants nommés, au plus.
 pub const GRANTS_MAX: usize = 16;
+/// Bit des étiquettes des poignées dérivées : le service les choisit,
+/// `init` n'en donne jamais qui le portent.
+pub const DERIVED: u64 = 1 << 63;
+/// Poignées dérivées vivantes, au plus.
+pub const DERIVED_MAX: usize = 64;
+/// Poignées dérivées vivantes d'une même origine (un appelant nommé par
+/// `init` et tout ce qui descend de lui), au plus : un client ne prive
+/// pas les autres de dérivations.
+pub const DERIVED_PER_ORIGIN: usize = 16;
 
 /// Un système de fichiers que le service sait servir. Les objets y sont
 /// désignés par un identifiant ; les noms sont ceux du protocole.
@@ -159,6 +168,18 @@ pub enum GrantError {
     Full,
 }
 
+/// Une poignée dérivée vivante.
+#[derive(Clone, Copy, Debug)]
+struct Derived {
+    /// Son étiquette ([`DERIVED`] et un numéro jamais redonné).
+    tag: u64,
+    /// L'étiquette d'où elle a été dérivée.
+    parent: u64,
+    /// L'appelant nommé au bout de la chaîne.
+    origin: u64,
+    grant: Grant,
+}
+
 /// Un objet ouvert par un client.
 #[derive(Clone, Copy, Debug)]
 struct Open {
@@ -185,6 +206,15 @@ pub struct Server<V> {
     others: Option<Grant>,
     sessions: Vec<Session>,
     serial: u32,
+    /// Le service sait-il faire donner une poignée par le noyau ?
+    deriving: bool,
+    derived: Vec<Derived>,
+    /// Dernier numéro de poignée dérivée donné.
+    last_derived: u64,
+    /// Étiquette à faire donner avec la réponse qui vient d'être rendue.
+    given: Option<u64>,
+    /// Étiquettes à révoquer partout.
+    revoked: Vec<u64>,
 }
 
 /// Numéros d'ouverture : 24 bits, jamais 0.
@@ -200,7 +230,100 @@ impl<V: Volume> Server<V> {
             others: None,
             sessions: Vec::new(),
             serial: 0,
+            deriving: false,
+            derived: Vec::new(),
+            last_derived: 0,
+            given: None,
+            revoked: Vec::new(),
         }
+    }
+
+    /// Le service sait faire donner par le noyau une poignée étiquetée et
+    /// en révoquer par étiquette : les clients peuvent dériver. Sans
+    /// cela, une dérivation est refusée ([`Status::Unsupported`]).
+    pub const fn allow_derive(&mut self) {
+        self.deriving = true;
+    }
+
+    /// L'étiquette de la poignée à joindre à la réponse que [`Server::serve`]
+    /// vient de rendre (une dérivation acceptée) : au service de la
+    /// fabriquer (`SEND`, étiquetée ainsi) et de la donner avec la
+    /// réponse ; s'il n'y parvient pas, [`Server::forget`].
+    pub const fn take_given(&mut self) -> Option<u64> {
+        self.given.take()
+    }
+
+    /// Une étiquette dont toutes les poignées sont à révoquer (une poignée
+    /// à laquelle on a renoncé, ou qui en descend), jusqu'à `None`.
+    pub fn take_revoked(&mut self) -> Option<u64> {
+        self.revoked.pop()
+    }
+
+    /// Oublie la poignée dérivée `tag` (le noyau n'a pas pu la donner) et
+    /// ce qui en descend ; leurs étiquettes sont à révoquer.
+    pub fn forget(&mut self, tag: u64) {
+        let mut gone = Vec::new();
+        gone.push(tag);
+        // Une passe par génération : au plus DERIVED_MAX passes.
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for derived in &self.derived {
+                if gone.contains(&derived.parent) && !gone.contains(&derived.tag) {
+                    gone.push(derived.tag);
+                    grew = true;
+                }
+            }
+        }
+        self.derived.retain(|derived| !gone.contains(&derived.tag));
+        self.sessions
+            .retain(|session| !gone.contains(&session.caller));
+        self.revoked.extend(gone);
+    }
+
+    /// Dérive pour `caller`, qui tient `grant`, le dossier `path` de son
+    /// sous-arbre.
+    fn derive(
+        &mut self,
+        caller: u64,
+        grant: Grant,
+        path: &[u8],
+        write: bool,
+    ) -> Result<(), Status> {
+        if !self.deriving {
+            return Err(Status::Unsupported);
+        }
+        if write && !grant.write {
+            return Err(Status::Denied);
+        }
+        let root = match walk(&mut self.volume, grant.root, path)? {
+            (root, Kind::Directory) => root,
+            _ => return Err(Status::NotADirectory),
+        };
+        let origin = self
+            .derived
+            .iter()
+            .find(|derived| derived.tag == caller)
+            .map_or(caller, |derived| derived.origin);
+        let lineage = self.derived.iter().filter(|d| d.origin == origin).count();
+        if self.derived.len() >= DERIVED_MAX || lineage >= DERIVED_PER_ORIGIN {
+            return Err(Status::Limit);
+        }
+        let number = self
+            .last_derived
+            .checked_add(1)
+            .filter(|&n| n & DERIVED == 0);
+        let number = number.ok_or(Status::Limit)?;
+        self.last_derived = number;
+        let tag = DERIVED | number;
+        self.derived.push(Derived {
+            tag,
+            parent: caller,
+            origin,
+            grant: Grant { root, write },
+        });
+        self.given = Some(tag);
+        Ok(())
     }
 
     /// Le volume servi.
@@ -251,6 +374,16 @@ impl<V: Volume> Server<V> {
     }
 
     fn grant_of(&self, caller: u64) -> Result<Grant, Status> {
+        // Une étiquette dérivée vaut ce que le service lui a donné, ou rien
+        // (jamais le droit des autres appelants).
+        if caller & DERIVED != 0 {
+            return self
+                .derived
+                .iter()
+                .find(|derived| derived.tag == caller)
+                .map(|derived| derived.grant)
+                .ok_or(Status::Denied);
+        }
         self.grants
             .iter()
             .find(|(c, _)| *c == caller)
@@ -272,6 +405,7 @@ impl<V: Volume> Server<V> {
         out: &mut [u8; DATA_MAX],
     ) -> (Words, usize) {
         let mut scratch = [0u8; DATA_MAX];
+        self.given = None;
         let reply = Request::decode(words, data)
             .and_then(|request| self.answer(caller, &request, now, &mut scratch))
             .unwrap_or_else(Reply::Refused);
@@ -412,6 +546,17 @@ impl<V: Volume> Server<V> {
                 }
                 let count = self.volume.read_link(id, scratch)?;
                 Ok(Reply::Data(scratch.get(..count).ok_or(Status::Io)?))
+            }
+            Request::Derive { path, write } => {
+                self.derive(caller, grant, path, write)?;
+                Ok(Reply::Derived)
+            }
+            Request::Release => {
+                if caller & DERIVED == 0 {
+                    return Err(Status::Denied);
+                }
+                self.forget(caller);
+                Ok(Reply::Done)
             }
         }
     }

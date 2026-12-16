@@ -13,6 +13,8 @@ ardoise-core = { path = "../ardoise-core" }
 ardoise-ext4 = { path = "../ardoise-ext4" }
 ardoise-format = { path = "../ardoise-format" }
 ardoise-disk = { path = "../ardoise-disk" }
+ardoise-proto = { path = "../ardoise-proto" }
+ardoise-serve = { path = "../ardoise-serve" }
 ardoise-sim = { path = "../ardoise-sim" }
 # Outil de l'hôte, jamais livré : le générateur commun de Grès.
 gres-crc32.workspace = true

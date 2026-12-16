@@ -11,6 +11,8 @@
 #   scripts/services.sh disque-hostile  (témoin qui admet tout refus typé)
 #   scripts/services.sh partition       (ardoised sur la partition d'essai,
 #                                        relais d'écriture de Quartz)
+#   scripts/services.sh sous-arbre      (un enfant qui ne tient qu'une
+#                                        poignée dérivée bornée à Documents)
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau, image).
 #
@@ -32,6 +34,9 @@ quartz_features=""
 manifest_name="$name"
 case "$name" in
     fichiers) programs=(ardoised ardoise-witness) ;;
+    # Le témoin des poignées dérivées et l'enfant qu'il lance, de l'image
+    # de démarrage (absent du manifeste).
+    sous-arbre) programs=(ardoised subtree-witness subtree-child) ;;
     disque | disque-mort | disque-panique | disque-hostile)
         # Le même manifeste ; `disque-mort` : pilote NVMe de Quartz qui
         # meurt une fois en lisant le dernier secteur, qu'`ext4d` lit alors

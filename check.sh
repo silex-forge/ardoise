@@ -105,7 +105,8 @@ if [[ "$MODE" != "--miri-only" ]]; then
         # Les essais d'`ardoise-blocs` lisent les images ext4 d'essai.
         [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
         cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle \
-            -p ardoise-blocs -p ardoised -p ardoise-witness -p partition-witness -p ext4d -p ext4-witness -- --check
+            -p ardoise-blocs -p ardoise-disque -p ardoised -p ardoise-witness -p partition-witness \
+            -p ext4d -p ext4-witness -p subtree-witness -p subtree-child -- --check
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked --release --target x86_64-unknown-none --all-features -- -D warnings
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \

@@ -25,6 +25,13 @@ struct Fake {
     sent: Vec<(Words, Vec<u8>)>,
     /// Longueur annoncée à la place de la vraie (réponse menteuse).
     lie: Option<usize>,
+    /// Poignée du noyau que porte la prochaine réponse.
+    given: Option<u64>,
+    /// Demandes parties en acceptant une poignée.
+    taking: Vec<bool>,
+    /// Poignées reçues que le client a rendues au transport pour les
+    /// fermer.
+    discarded: Vec<u64>,
 }
 
 impl Link for Fake {
@@ -40,6 +47,21 @@ impl Link for Fake {
         let (words, bytes) = self.replies.pop_front().expect("réponse scénarisée")?;
         reply[..bytes.len()].copy_from_slice(&bytes);
         Ok((words, self.lie.unwrap_or(bytes.len())))
+    }
+
+    fn call_taking(
+        &mut self,
+        words: Words,
+        data: &[u8],
+        reply: &mut [u8; DATA_MAX],
+    ) -> Result<(Words, usize, Option<u64>), u8> {
+        let (words, len) = self.call(words, data, reply)?;
+        self.taking.push(true);
+        Ok((words, len, self.given.take()))
+    }
+
+    fn discard(&mut self, handle: u64) {
+        self.discarded.push(handle);
     }
 }
 
@@ -450,4 +472,72 @@ fn a_replacement_writes_beside_then_renames_over() {
     assert_eq!(c.replace(&[b'n'; 126], b"x"), Err(Error::Unsendable));
     assert_eq!(c.replace(b"", b"x"), Err(Error::Unsendable));
     assert!(sent(&mut c).is_empty());
+}
+
+#[test]
+fn deriving_returns_the_handle_the_reply_carries() {
+    let mut c = client(&[([0, 1, 0, 0], b"")]);
+    c.link_mut().given = Some(41);
+    assert_eq!(c.derive(b"Documents", false), Ok(41));
+    assert_eq!(sent(&mut c), [([13, 0, 0, 0], b"Documents".to_vec())]);
+    assert_eq!(c.link_mut().taking, [true]);
+    let mut c = client(&[([0; 4], b"")]);
+    assert_eq!(c.release(), Ok(()));
+    assert_eq!(sent(&mut c), [([14, 0, 0, 0], vec![])]);
+    // Les autres demandes n'acceptent aucune poignée.
+    assert!(c.link_mut().taking.is_empty());
+}
+
+#[test]
+fn a_derivation_without_its_handle_or_with_one_too_many_is_refused() {
+    // Annoncée mais absente : défaillant.
+    let mut c = client(&[([0, 1, 0, 0], b"")]);
+    assert_eq!(c.derive(b"", true), Err(Error::Malformed));
+    // Refusée mais portant une poignée : celle-ci est rendue pour être
+    // fermée, rien n'en est gardé.
+    let mut c = client(&[([14, 0, 0, 0], b"")]);
+    c.link_mut().given = Some(7);
+    assert_eq!(c.derive(b"a", true), Err(Error::Refused(Status::Denied)));
+    assert_eq!(c.link_mut().discarded, [7]);
+    // De la mauvaise forme : de même.
+    let mut c = client(&[([0, 0, 0, 0], b"")]);
+    c.link_mut().given = Some(8);
+    assert_eq!(c.derive(b"a", false), Err(Error::Malformed));
+    assert_eq!(c.link_mut().discarded, [8]);
+    // Un chemin qui remonte ne part pas.
+    let mut c = client(&[]);
+    assert_eq!(c.derive(b"../x", false), Err(Error::Unsendable));
+    assert_eq!(c.derive(b"/x", false), Err(Error::Unsendable));
+    assert!(sent(&mut c).is_empty());
+}
+
+/// Un transport qui ne reçoit jamais de poignée : seulement `call`.
+struct Plain;
+
+impl Link for Plain {
+    type Error = u8;
+
+    fn call(
+        &mut self,
+        _: Words,
+        _: &[u8],
+        reply: &mut [u8; DATA_MAX],
+    ) -> Result<(Words, usize), u8> {
+        reply[0] = 0xEE;
+        Ok(([0, 1, 0, 0], 0))
+    }
+}
+
+#[test]
+fn a_link_that_takes_no_handle_cannot_derive() {
+    // « Dérivé » annoncé, mais aucune poignée n'a pu venir.
+    assert_eq!(
+        Client::new(Plain).derive(b"a", false),
+        Err(Error::Malformed)
+    );
+    let mut reply = [0; DATA_MAX];
+    assert_eq!(
+        Plain.call_taking([13, 0, 0, 0], b"a", &mut reply),
+        Ok(([0, 1, 0, 0], 0, None))
+    );
 }

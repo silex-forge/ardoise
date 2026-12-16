@@ -84,6 +84,15 @@ fn requests() -> Vec<Request<'static>> {
         Request::Remove { path: b"a/b" },
         Request::Sync,
         Request::ReadLink { path: b"a/lien" },
+        Request::Derive {
+            path: b"",
+            write: false,
+        },
+        Request::Derive {
+            path: b"Documents/a",
+            write: true,
+        },
+        Request::Release,
     ]
 }
 
@@ -121,6 +130,9 @@ fn every_request_expects_its_reply() {
         Expect::Done,
         Expect::Synced,
         Expect::Data,
+        Expect::Derived,
+        Expect::Derived,
+        Expect::Done,
     ];
     let got: Vec<Expect> = requests().iter().map(Request::expect).collect();
     assert_eq!(got, expected);
@@ -281,7 +293,7 @@ fn every_field_of_a_request_is_checked() {
         let (words, len) = request.encode(&mut data).unwrap();
         // Opération inconnue, ou bits hauts.
         refused(&request, 0, 0, Status::BadRequest);
-        refused(&request, 0, 13, Status::BadRequest);
+        refused(&request, 0, 15, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 8, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 63, Status::BadRequest);
         // Un mot inutilisé doit être nul.
@@ -414,7 +426,7 @@ fn every_field_of_a_request_is_checked() {
 
 fn uses(request: &Request<'_>, word: usize) -> bool {
     match request {
-        Request::Open { .. } => word == 1,
+        Request::Open { .. } | Request::Derive { .. } => word == 1,
         // Le mot 1 d'une demande de métadonnées choisit poignée ou chemin.
         Request::Close { .. }
         | Request::List { .. }
@@ -425,14 +437,18 @@ fn uses(request: &Request<'_>, word: usize) -> bool {
         Request::MakeDir { .. }
         | Request::Remove { .. }
         | Request::Sync
-        | Request::ReadLink { .. } => false,
+        | Request::ReadLink { .. }
+        | Request::Release => false,
     }
 }
 
 fn takes_data(request: &Request<'_>) -> bool {
     matches!(
         request,
-        Request::Open { .. } | Request::List { .. } | Request::StatPath { .. }
+        Request::Open { .. }
+            | Request::List { .. }
+            | Request::StatPath { .. }
+            | Request::Derive { .. }
     )
 }
 
@@ -468,6 +484,7 @@ fn replies() -> Vec<(Expect, Reply<'static>)> {
         (Expect::Entry, Reply::End),
         (Expect::Meta, Reply::Meta(meta(Kind::File))),
         (Expect::Synced, Reply::Synced { generation: 9 }),
+        (Expect::Derived, Reply::Derived),
     ]
 }
 
@@ -486,6 +503,7 @@ fn every_reply_round_trips() {
         Expect::Entry,
         Expect::Meta,
         Expect::Synced,
+        Expect::Derived,
     ] {
         for code in 1..=20 {
             let status = Status::from_code(code).unwrap();
@@ -591,6 +609,13 @@ fn every_field_of_a_reply_is_checked() {
     assert_eq!(Reply::decode(Expect::Done, [0, 0, 1, 0], b""), None);
     assert_eq!(Reply::decode(Expect::Done, [0, 0, 0, 1], b""), None);
     assert_eq!(Reply::decode(Expect::Done, [0, 0, 0, 0], b"x"), None);
+
+    // Dérivé : une poignée annoncée, rien d'autre.
+    malformed(Expect::Derived, &Reply::Derived, 1, 0);
+    malformed(Expect::Derived, &Reply::Derived, 1, 2);
+    malformed(Expect::Derived, &Reply::Derived, 2, 1);
+    malformed(Expect::Derived, &Reply::Derived, 3, 1);
+    assert_eq!(Reply::decode(Expect::Derived, [0, 1, 0, 0], b"x"), None);
 }
 
 #[test]
@@ -607,7 +632,7 @@ fn any_message_decodes_without_panic_and_re_encodes_to_itself() {
             _ => 0,
         };
         let words = [
-            rng.next_u64() % 14,
+            rng.next_u64() % 16,
             small(&mut rng),
             small(&mut rng),
             small(&mut rng),
@@ -631,6 +656,7 @@ fn any_message_decodes_without_panic_and_re_encodes_to_itself() {
             Expect::Entry,
             Expect::Meta,
             Expect::Synced,
+            Expect::Derived,
         ] {
             let mut words = words;
             words[0] %= 3;
@@ -686,4 +712,48 @@ fn reading_a_link_is_operation_twelve_and_expects_data() {
     assert_eq!(request.expect(), Expect::Data);
     assert_eq!(Status::NotALink.code(), 19);
     assert_eq!(Status::Unsupported.code(), 20);
+}
+
+#[test]
+fn deriving_is_operation_thirteen_and_releasing_fourteen() {
+    let mut data = [0; DATA_MAX];
+    let derive = Request::Derive {
+        path: b"Documents",
+        write: true,
+    };
+    let (words, len) = derive.encode(&mut data).unwrap();
+    assert_eq!(
+        (words, &data[..len]),
+        ([13, 1, 0, 0], b"Documents".as_slice())
+    );
+    let (words, len) = Request::Release.encode(&mut data).unwrap();
+    assert_eq!((words, len), ([14, 0, 0, 0], 0));
+    // Le droit d'écrire est un booléen, rien d'autre.
+    assert_eq!(Request::decode([13, 2, 0, 0], b""), Err(Status::BadRequest));
+    // Aucun chemin qui remonte, absolu, ou d'un composant vide.
+    for path in [
+        b"..".as_slice(),
+        b"a/..",
+        b"/a",
+        b"/",
+        b"a//b",
+        b"a/",
+        b".",
+        b"a/./b",
+        b"a\0",
+    ] {
+        assert_eq!(
+            Request::decode([13, 0, 0, 0], path),
+            Err(Status::InvalidName),
+            "{path:?}"
+        );
+        let request = Request::Derive { path, write: false };
+        assert!(request.encode(&mut data).is_none());
+    }
+    // La réponse annonce une poignée ; un refus n'en annonce aucune.
+    assert_eq!(Reply::Derived.encode(&mut data), Some(([0, 1, 0, 0], 0)));
+    assert_eq!(
+        Reply::decode(Expect::Derived, [14, 0, 0, 0], b""),
+        Some(Reply::Refused(Status::Denied))
+    );
 }

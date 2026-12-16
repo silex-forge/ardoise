@@ -31,6 +31,7 @@ pub const TARGETS: &[&str] = &[
     "write_hostile",
     "gpt",
     "ext4",
+    "derive",
 ];
 
 /// Issue d'un cas : nom de l'issue et, pour `image`, le champ muté et s'il a
@@ -70,6 +71,7 @@ pub fn run(name: &str, seed: u64) -> Outcome {
         "write_hostile" => write_hostile(seed),
         "gpt" => crate::foreign::gpt(seed),
         "ext4" => crate::foreign::ext4(seed),
+        "derive" => crate::derive::derive(seed),
         _ => panic!("cible inconnue : {name}"),
     }
 }

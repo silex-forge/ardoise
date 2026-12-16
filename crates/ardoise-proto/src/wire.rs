@@ -21,6 +21,8 @@ const RENAME: u64 = 9;
 const REMOVE: u64 = 10;
 const SYNC: u64 = 11;
 const READ_LINK: u64 = 12;
+const DERIVE: u64 = 13;
+const RELEASE: u64 = 14;
 
 /// Une demande d'un client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +108,18 @@ pub enum Request<'a> {
         /// Chemin du lien, non vide.
         path: &'a [u8],
     },
+    /// Une poignée d'accès neuve, bornée au dossier `path` du sous-arbre
+    /// de l'appelant : en écriture seulement si l'appelant écrit. La
+    /// réponse la porte (une poignée du noyau, transmissible).
+    Derive {
+        /// Dossier, depuis le sous-arbre de l'appelant (vide : lui-même).
+        path: &'a [u8],
+        /// Écriture demandée : refusée à qui ne l'a pas.
+        write: bool,
+    },
+    /// L'appelant, qui tient une poignée dérivée, y renonce : elle et
+    /// celles qui en sont dérivées cessent partout de servir.
+    Release,
 }
 
 /// Forme de la réponse qu'une demande attend.
@@ -125,6 +139,8 @@ pub enum Expect {
     Meta,
     /// [`Reply::Synced`].
     Synced,
+    /// [`Reply::Derived`].
+    Derived,
 }
 
 /// Copie `parts` bout à bout dans `out` ; `None` si cela dépasse.
@@ -195,7 +211,9 @@ impl<'a> Request<'a> {
             Self::List { .. } => Expect::Entry,
             Self::Stat { .. } | Self::StatPath { .. } => Expect::Meta,
             Self::Sync => Expect::Synced,
-            Self::Close { .. }
+            Self::Derive { .. } => Expect::Derived,
+            Self::Release
+            | Self::Close { .. }
             | Self::Truncate { .. }
             | Self::MakeDir { .. }
             | Self::Rename { .. }
@@ -248,6 +266,10 @@ impl<'a> Request<'a> {
             Self::Remove { path } => ([REMOVE, 0, 0, 0], fill(out, &[path])?),
             Self::Sync => ([SYNC, 0, 0, 0], 0),
             Self::ReadLink { path } => ([READ_LINK, 0, 0, 0], fill(out, &[path])?),
+            Self::Derive { path, write } => {
+                ([DERIVE, u64::from(*write), 0, 0], fill(out, &[path])?)
+            }
+            Self::Release => ([RELEASE, 0, 0, 0], 0),
         })
     }
 
@@ -363,6 +385,23 @@ impl<'a> Request<'a> {
                 zero(&[a, b, c])?;
                 Ok(Self::ReadLink { path: named(data)? })
             }
+            DERIVE => {
+                zero(&[b, c])?;
+                let write = match a {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Status::BadRequest),
+                };
+                Ok(Self::Derive {
+                    path: path(data)?,
+                    write,
+                })
+            }
+            RELEASE => {
+                zero(&[a, b, c])?;
+                empty(data)?;
+                Ok(Self::Release)
+            }
             _ => Err(Status::BadRequest),
         }
     }
@@ -404,6 +443,8 @@ pub enum Reply<'a> {
         /// Génération du volume.
         generation: u64,
     },
+    /// Poignée dérivée : le message en porte une, du noyau.
+    Derived,
 }
 
 impl<'a> Reply<'a> {
@@ -444,6 +485,7 @@ impl<'a> Reply<'a> {
                 0,
             ),
             Self::Synced { generation } => (Expect::Synced, [0, *generation, 0, 0], 0),
+            Self::Derived => (Expect::Derived, [0, 1, 0, 0], 0),
         })
     }
 
@@ -502,6 +544,7 @@ impl<'a> Reply<'a> {
                 }))
             }
             Expect::Synced => (b == 0 && c == 0 && bare).then_some(Self::Synced { generation: a }),
+            Expect::Derived => (a == 1 && b == 0 && c == 0 && bare).then_some(Self::Derived),
         }
     }
 }

@@ -519,11 +519,54 @@ def partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     return 0
 
 
+# Ce que disent, dans l'ordre, le témoin des poignées dérivées et son
+# enfant (qui écrit par le journal du témoin, sous le même nom).
+SUBTREE = (
+    r"^witness: handle bounded to Documents derived \(send, duplicate, transfer\)$",
+    r"^witness: its own handle from init cannot be given$",
+    r"^witness: lists /Documents, nothing from beside it, reads lettre\.txt$",
+    r"^witness: wrote de-l-enfant\.txt inside /Documents$",
+    r"^witness: nothing outside /Documents: \.\., absolute paths, rename upward refused$",
+    r"^witness: read-only handle derived from its own; writes and a writable derivation "
+    r"refused$",
+    r"^witness: child saw only /Documents and exited 0$",
+    r"^witness: outside Documents unchanged, the child's file inside$",
+    r"^witness: derived handle released, it no longer answers$",
+    r"^witness: powering off$",
+)
+
+
+def subtree(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """Un enfant qui ne voit que /Documents, par une poignée dérivée."""
+    machine = Machine(esp, work)
+    try:
+        machine.expect(r"^fs: serving home$")
+        at = 0
+        for line in SUBTREE:
+            at = machine.expect(line, at).end()
+        wait_power_off(machine)
+        log = machine.log()
+        for line in ("FAILED", "panic", "crashed", "restarting"):
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print("essai-fichiers (sous-arbre) : poignée dérivée bornée à Documents, enfant "
+              "lancé avec elle seule, rien vu ni touché au-dehors, lecture seule tenue, "
+              "poignée rendue puis morte, machine éteinte")
+        for line in log.splitlines():
+            if line.startswith(("fs: ", "witness: ", "init: ")):
+                print("  " + line)
+        return 0
+    finally:
+        machine.close()
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "fichiers"
-    if variant not in ("fichiers", "mort", *DISKS, *PARTITIONS):
+    if variant not in ("fichiers", "mort", "sous-arbre", *DISKS, *PARTITIONS):
         raise SystemExit(f"variante inconnue : {variant}")
+    if variant == "sous-arbre":
+        return subtree(pathlib.Path(sys.argv[1]), work)
     if variant in PARTITIONS:
         return partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant in DISKS:

@@ -68,6 +68,7 @@ mémoire.
 | Coupure de courant | copie sur écriture, ordre écrire → vider → superbloc → vider (section 6) ; preuve par exploration des coupures (jalon A.2) |
 | Disque qui ment sur la durabilité | `NotDurable` ou premier échec d'écriture ou de vidage → **lecture seule** (Q10) |
 | Traversée par `..` | le serveur n'a pas de chemin : un nom refuse `.`, `..`, `/`, NUL ; la résolution du cœur ne connaît pas `..` |
+| Poignée donnée à un enfant, puis élargie (M3) | une poignée dérivée (0.16.0, protocole 2.1) est un `SEND` étiqueté par le service ; l'étiquette, que le client ne change pas, désigne un dossier pris dans le sous-arbre de qui dérive, en écriture seulement si celui-ci écrit ; une étiquette dérivée inconnue est refusée, jamais confondue avec un appelant d'`init` (bit 63) ; renoncer révoque par le noyau la poignée, ses copies et ses descendantes ; 64 vivantes au plus, 16 par origine |
 | Rémanence | un bloc n'est publié qu'entièrement écrit ; un trou se lit en zéros sans bloc |
 | Objet réemployé | identifiant 48 bits **jamais réemployé** (compteur dans le superbloc) |
 | Volume d'un format plus récent | version et bits incompatibles vérifiés sur chaque copie du superbloc : refus du volume entier, jamais de repli sur une génération plus ancienne |

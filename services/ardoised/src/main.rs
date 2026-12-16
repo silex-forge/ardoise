@@ -22,7 +22,11 @@
 //! `partition`). Ce qu'un client valide survit à l'arrêt.
 //!
 //! Tout appelant que le manifeste autorise reçoit le dossier `home` du
-//! volume, en écriture ; le dossier `system` n'est donné à personne.
+//! volume, en écriture ; le dossier `system` n'est donné à personne. Un
+//! client peut en dériver une poignée bornée à l'un de ses dossiers, en
+//! lecture seule s'il le veut, et la transmettre (`ardoise_boucle::
+//! serve_derivable`, un second fil relaie le point de réception
+//! d'`init`).
 #![no_std]
 #![no_main]
 
@@ -33,7 +37,7 @@ mod memory;
 #[cfg(feature = "partition")]
 mod partition;
 
-use ardoise_boucle::serve;
+use ardoise_boucle::serve_derivable;
 #[cfg(feature = "partition")]
 use ardoise_core::WriteOptions;
 use ardoise_rt::{Buffer, EXIT_KERNEL, Line, say};
@@ -125,5 +129,5 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);
     #[cfg(not(feature = "essai-mort"))]
     let spy = |_: [u64; 4], _: &[u8]| {};
-    serve(b"ardoised", ENDPOINT, &buffer, &mut server, spy)
+    serve_derivable(b"ardoised", ENDPOINT, &buffer, &mut server, spy)
 }

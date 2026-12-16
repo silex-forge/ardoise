@@ -13,7 +13,8 @@ qui réalise ce trait.
   le service **répond aussitôt** : il n'attend jamais un client.
 - Un message : l'étiquette `0x5346_5331` (`SFS1`) dans le mot `info`,
   **quatre mots** de 64 bits, et **au plus 256 octets** de données (le
-  tampon de messages du fil). Aucune poignée du noyau ne voyage.
+  tampon de messages du fil). Aucune poignée du noyau ne voyage, sauf
+  celle que porte la réponse à une dérivation (section 2.1).
 - L'identité d'un client est l'étiquette que le noyau joint à son appel
   (posée par `init` sur sa poignée d'appel : son rang dans le manifeste).
   Le client ne peut pas la changer.
@@ -40,6 +41,50 @@ sans que le service la suive jamais, et que nul chemin ne traverse
 (`NotADirectory`). Le client d'`ardoise-proto`
 n'envoie pas un chemin invalide (`Unsendable`) ; envoyé quand même, il est
 refusé (`InvalidName`).
+
+### 2.1 Poignées dérivées (0.16.0)
+
+Un client peut **dériver** de son droit une poignée d'accès bornée à l'un
+de ses dossiers (demande 13), et la donner : à un enfant qu'il lance (sous
+un préfixe de son espace de noms, `basalte_sys::spawn::Loader::spawn_in`),
+ou dans un message. C'est une poignée `SEND` du noyau vers le service,
+avec `DUPLICATE` et `TRANSFER`, étiquetée par le service : le noyau joint
+cette étiquette à chaque appel, et le service y lit le droit dérivé, comme
+celui d'un appelant d'`init`. Qui la tient voit le dossier dérivé comme
+son sous-arbre, avec les règles de la section 2 : aucun chemin ne remonte
+au-dessus, ni `..`, ni chemin absolu, ni lien, ni renommage.
+
+- **Jamais plus large** : le dossier est pris dans le sous-arbre de qui
+  dérive ; l'écriture n'est donnée qu'à qui écrit (sinon `Denied`) ; la
+  lecture seule se dérive d'une poignée en écriture, jamais l'inverse. Une
+  poignée dérivée dérive à son tour, sous les mêmes règles.
+- **Ce qu'elle tient** : un dossier par son identité, pas par son nom ;
+  renommé par son parent, elle le suit ; supprimé, elle rend `NotFound`.
+  Ses poignées d'objets ouverts sont à elle seule, comme celles de tout
+  client.
+- **Y renoncer** (demande 14, par la poignée elle-même) : elle, toutes ses
+  copies (chez un enfant aussi) et tout ce qui en a été dérivé cessent de
+  servir ; le service fait révoquer leurs étiquettes par le noyau
+  (`endpoint_revoke`), un appel suivant échoue au transport. Un appelant
+  d'`init` n'a rien à quoi renoncer (`Denied`).
+- **Bornes** : 64 poignées dérivées vivantes au plus, 16 par origine (un
+  appelant d'`init` et tout ce qui descend de lui) : un client ne prive
+  pas les autres ; au-delà, `Limit`. Une étiquette n'est jamais redonnée.
+- **Durée** : celle du service. Relancé, il ne connaît plus aucune poignée
+  dérivée (leur point de réception est mort avec lui) ; un client en
+  redérive par la poignée que lui donne `init`. Le service n'apprend pas
+  la mort d'un enfant : son lanceur renonce pour lui.
+- Un service qui ne sait pas donner de poignée (`ext4d`) refuse la
+  dérivation (`Unsupported`).
+
+Sur Basalte, seul le détenteur de `RECEIVE` avec `DUPLICATE` étiquette
+une poignée, et `init` ne donne à un service que `RECEIVE` sur son point de
+réception. `ardoised` sert donc ses clients sur un point de réception à lui
+(`endpoint_create`) et un second fil, le relais, reçoit sur celui d'`init`
+et fait passer chaque demande, sans en lire ni changer les octets, par une
+poignée étiquetée comme son appelant (`ardoise_boucle::serve_derivable`).
+
+### 2.2 Poignées d'objets
 
 Une **poignée** désigne un objet ouvert : un nombre de 32 bits non nul,
 choisi par le service, valable pour le seul client qui l'a reçue. Au plus
@@ -68,6 +113,8 @@ absente, sinon `BadRequest`.
 | 10 | supprimer | | | | chemin non vide | fait |
 | 11 | synchroniser | | | | | génération |
 | 12 | lire un lien | | | | chemin non vide | octets : la cible |
+| 13 | dériver | 1 : écriture | | | chemin d'un dossier, ou rien | dérivé, une poignée du noyau jointe |
+| 14 | renoncer | | | | | fait |
 
 Drapeaux d'ouverture : `CREATE` 1, `EXCLUSIVE` 2, `TRUNCATE` 4,
 `DIRECTORY` 8, `WRITE` 16. `DIRECTORY` s'emploie seul (ouvrir un dossier
@@ -116,6 +163,7 @@ aucune donnée ; **un refus est sans effet**.
 | fin | 0 | | | |
 | métadonnées | genre | taille | date | |
 | synchronisé | génération | | | |
+| dérivé | 1 (une poignée jointe) | | | |
 
 Genre : 1 fichier, 2 dossier, 3 lien symbolique, 4 autre (périphérique,
 tube, prise : listé, jamais ouvert). Les genres 3 et 4 ne viennent que
@@ -156,7 +204,10 @@ client.sync()?;
 ```
 
 `Link` est une seule fonction : envoyer quatre mots et des données, rendre
-quatre mots et des données. Sur Basalte : `call(endpoint,
+quatre mots et des données. Pour une dérivation, `call_taking` accepte en
+plus une poignée dans la réponse (le mot `BUFFER_ACCEPT` du tampon) et la
+rend ; `discard` ferme celle qu'une réponse hostile porterait sans raison
+(`Client::derive`, `Client::release`). Sur Basalte : `call(endpoint,
 message_info(len, 0, LABEL, false), words)`, les données à l'octet 0 du
 tampon de messages, la longueur de la réponse dans les bits 0 à 8 du mot
 `info` rendu (modèle : `services/rt` de ce dépôt).
@@ -288,5 +339,7 @@ Limites, dites :
   `ardoised` (un volume Ardoise n'a ni lien ni objet d'un autre genre) ;
   chez un service ext4, il refuse un genre qu'il ne connaît pas
   (`Malformed`) : il faut le client de la 0.8.0.
-- Le droit d'un appelant est une table du service, pas encore une poignée
-  de dossier transmissible (plan A.4).
+- Ajouts de la 0.16.0, sans changer ce qui précédait : demandes 13 et 14,
+  réponse « dérivé ». Le droit d'un appelant d'`init` reste une table du
+  service ; la poignée dérivée est la poignée de dossier transmissible
+  (section 2.1).

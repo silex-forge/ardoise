@@ -1,0 +1,26 @@
+# Les poignées dérivées : le témoin dérive de sa poignée une poignée bornée
+# à son dossier Documents et lance un enfant (subtree-child, de l'image de
+# démarrage, absent du manifeste) qui ne tient qu'elle.
+#
+# L'ordre de `caps` fixe les poignées de chaque service (à partir de 2).
+[system]
+reserve = 32M
+
+# Le service de fichiers, volume en mémoire, comme dans `fichiers`.
+[fs]
+source = boot:ardoised
+caps = [receive, log]
+quota = 24M
+priority = service
+restart = 5/30s
+
+# Le témoin : l'appel au service (sans `+give` : sa propre poignée ne passe
+# à aucun enfant), l'image de démarrage pour lancer l'enfant, l'arrêt, et
+# son journal, qu'il donne à l'enfant.
+[witness]
+source = boot:subtree-witness
+after = [fs]
+caps = [endpoint:fs, boot-image, power, log+give]
+quota = 4M
+priority = session
+restart = never

@@ -1,6 +1,6 @@
 //! Le client : ce qu'un programme appelle.
 
-use crate::wire::{Reply, Request};
+use crate::wire::{Expect, Reply, Request};
 use crate::{DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, Status, Words};
 
 /// Ce que [`Client::replace`] ajoute au chemin pour nommer le fichier d'à
@@ -31,6 +31,28 @@ pub trait Link {
         data: &[u8],
         reply: &mut [u8; DATA_MAX],
     ) -> Result<(Words, usize), Self::Error>;
+
+    /// Comme [`Link::call`], la réponse pouvant porter une poignée du
+    /// noyau (une seule, celle d'une dérivation) : le transport l'accepte
+    /// et la rend. Un transport qui n'en reçoit jamais garde ce défaut.
+    ///
+    /// # Errors
+    /// Comme [`Link::call`].
+    fn call_taking(
+        &mut self,
+        words: Words,
+        data: &[u8],
+        reply: &mut [u8; DATA_MAX],
+    ) -> Result<(Words, usize, Option<u64>), Self::Error> {
+        self.call(words, data, reply)
+            .map(|(words, len)| (words, len, None))
+    }
+
+    /// Ferme une poignée reçue que le client ne garde pas (une réponse
+    /// hostile qui en porte une sans raison).
+    fn discard(&mut self, handle: u64) {
+        let _ = handle;
+    }
 }
 
 /// Échec d'une opération du client.
@@ -382,6 +404,50 @@ impl<L: Link> Client<L> {
             .ok_or(Error::Malformed)?
             .copy_from_slice(target);
         Ok(len)
+    }
+
+    /// Une poignée d'accès neuve au dossier `path` de son sous-arbre, en
+    /// écriture si `write` : la poignée du noyau, à transmettre (un enfant,
+    /// un espace de noms). Elle ne voit que ce dossier et ce qu'il
+    /// contient ; jamais plus que celle d'où elle vient.
+    ///
+    /// # Errors
+    /// [`Status::Denied`] (écriture demandée sans l'avoir),
+    /// [`Status::NotADirectory`], [`Status::NotFound`], [`Status::Limit`]
+    /// (trop de poignées dérivées), [`Status::Unsupported`]…
+    pub fn derive(&mut self, path: &[u8], write: bool) -> Result<u64, Error<L::Error>> {
+        let request = Request::Derive { path, write };
+        let (words, len) = request.encode(&mut self.out).ok_or(Error::Unsendable)?;
+        let data = self.out.get(..len).ok_or(Error::Unsendable)?;
+        let (words, len, given) = self
+            .link
+            .call_taking(words, data, &mut self.inp)
+            .map_err(Error::Link)?;
+        let reply = self
+            .inp
+            .get(..len)
+            .and_then(|data| Reply::decode(Expect::Derived, words, data));
+        match (reply, given) {
+            (Some(Reply::Derived), Some(handle)) => Ok(handle),
+            (reply, given) => {
+                if let Some(handle) = given {
+                    self.link.discard(handle);
+                }
+                match reply {
+                    Some(Reply::Refused(status)) => Err(Error::Refused(status)),
+                    _ => Err(Error::Malformed),
+                }
+            }
+        }
+    }
+
+    /// Renonce à la poignée dérivée par laquelle ce client parle : elle,
+    /// ses copies et ce qui en est dérivé cessent de servir.
+    ///
+    /// # Errors
+    /// [`Status::Denied`] pour une poignée qui n'est pas dérivée.
+    pub fn release(&mut self) -> Result<(), Error<L::Error>> {
+        self.perform(&Request::Release)
     }
 
     /// Valide tout ce qui précède ; rend la génération du volume.

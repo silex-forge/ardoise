@@ -12,10 +12,10 @@
 #![no_std]
 
 use ardoise_proto::{DATA_MAX, LABEL, Link, Words};
-use basalte_abi::{BUFFER_DATA, BUFFER_HANDLES, BUFFER_RIGHTS};
+use basalte_abi::{BUFFER_ACCEPT, BUFFER_DATA, BUFFER_HANDLES, BUFFER_RIGHTS};
 use basalte_manifest::StartWord;
 use basalte_sys::start::{Cap, start_block};
-use basalte_sys::{Error, Rights, call, debug_write, log_write, message_info};
+use basalte_sys::{Error, Rights, call, debug_write, handle_close, log_write, message_info};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Taille d'une page.
@@ -48,6 +48,13 @@ pub fn say(text: &[u8]) {
     let line = line.get(..line.len().min(LOG_LINE)).unwrap_or(line);
     // Débit épuisé : la ligne est perdue, le noyau le dira à la suivante.
     let _ = log_write(log, own_text(line));
+}
+
+/// Écrit désormais par le journal `log` : celui qu'un parent donne à un
+/// processus qu'il lance (poignée nommée du bloc de lancement), quand
+/// `init` n'en donne pas.
+pub fn use_log(log: u64) {
+    LOG.store(log, Ordering::Relaxed);
 }
 
 /// `line` sans son préfixe `<programme>: ` : un mot sans espace, de 24
@@ -121,6 +128,20 @@ impl Buffer {
         }
     }
 
+    /// Le tampon de messages d'un autre fil du service, à l'adresse
+    /// `messages`.
+    ///
+    /// # Safety
+    ///
+    /// Une page est projetée à `messages` en lecture et écriture pour la
+    /// vie du processus ; c'est le tampon déclaré à `thread_create` du fil
+    /// qui se servira de ce `Buffer`, et de lui seul.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub const unsafe fn at(messages: u64) -> Self {
+        Self { messages }
+    }
+
     /// Octet `offset` de la page du tampon, s'il est dans la page.
     fn address(&self, offset: u64) -> Option<*mut u8> {
         if offset >= PAGE {
@@ -163,6 +184,33 @@ impl Buffer {
         }
     }
 
+    /// Accepte au plus `count` poignées dans le prochain message reçu (le
+    /// noyau remet ce mot à 0 à chaque message livré).
+    #[allow(unsafe_code)]
+    pub fn accept(&mut self, count: u64) {
+        for (offset, byte) in (BUFFER_ACCEPT..).zip(count.to_le_bytes()) {
+            if let Some(address) = self.address(offset) {
+                // SAFETY: comme `put`.
+                unsafe { address.write_volatile(byte) };
+            }
+        }
+    }
+
+    /// La première poignée installée par le dernier message reçu (à lire
+    /// seulement si son mot `info` en annonce une).
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn received(&self) -> u64 {
+        let mut raw = [0u8; 4];
+        for (offset, byte) in (BUFFER_HANDLES..).zip(raw.iter_mut()) {
+            if let Some(address) = self.address(offset) {
+                // SAFETY: comme `take`.
+                *byte = unsafe { address.read_volatile() };
+            }
+        }
+        u64::from(u32::from_le_bytes(raw))
+    }
+
     /// Copie dans `data` les données du dernier message reçu.
     #[allow(unsafe_code)]
     pub fn take(&self, data: &mut [u8]) {
@@ -202,6 +250,28 @@ impl Link for FsLink<'_> {
             self.buffer.take(bytes);
         }
         Ok((answer.words, len))
+    }
+
+    fn call_taking(
+        &mut self,
+        words: Words,
+        data: &[u8],
+        reply: &mut [u8; DATA_MAX],
+    ) -> Result<(Words, usize, Option<u64>), Error> {
+        self.buffer.put(data);
+        self.buffer.accept(1);
+        let len = u64::try_from(data.len().min(DATA_MAX)).unwrap_or(0);
+        let answer = call(self.endpoint, message_info(len, 0, LABEL, false), words)?;
+        let given = (handles(answer.info) == 1).then(|| self.buffer.received());
+        let len = data_len(answer.info);
+        if let Some(bytes) = reply.get_mut(..len) {
+            self.buffer.take(bytes);
+        }
+        Ok((answer.words, len, given))
+    }
+
+    fn discard(&mut self, handle: u64) {
+        let _ = handle_close(handle);
     }
 }
 
