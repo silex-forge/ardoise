@@ -6,12 +6,13 @@
 [system]
 reserve = 32M
 
-# Le service de fichiers : son point de réception, rien d'autre. Son
+# Le service de fichiers : son point de réception, avec de quoi étiqueter
+# les poignées dérivées de ses clients (`+tag`, jamais `MANAGE`). Son
 # volume est en mémoire : le compte couvre le tas (volume de 8 Mio et
 # modifications en attente).
 [fs]
 source = boot:ardoised
-caps = [receive, log]
+caps = [receive+tag, log]
 quota = 24M
 priority = service
 restart = 5/30s

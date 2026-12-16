@@ -78,11 +78,15 @@ au-dessus, ni `..`, ni chemin absolu, ni lien, ni renommage.
   dérivation (`Unsupported`).
 
 Sur Basalte, seul le détenteur de `RECEIVE` avec `DUPLICATE` étiquette
-une poignée, et `init` ne donne à un service que `RECEIVE` sur son point de
-réception. `ardoised` sert donc ses clients sur un point de réception à lui
-(`endpoint_create`) et un second fil, le relais, reçoit sur celui d'`init`
-et fait passer chaque demande, sans en lire ni changer les octets, par une
-poignée étiquetée comme son appelant (`ardoise_boucle::serve_derivable`).
+une poignée. Le manifeste le donne à `ardoised` par `receive+tag`
+(Basalte 0.14.0) : `RECEIVE`, `SEND`, `DUPLICATE` et `TRANSFER` sur son
+propre point de réception, jamais `MANAGE`. Les étiquettes dérivées sont
+dans l'espace du serveur (bit 63, `SERVER_TAG`), où `init` n'étiquette
+jamais et que le service peut révoquer sans `MANAGE` ; les clients d'`init`
+échappent à toute révocation du service (`ardoise_boucle::serve_derivable`).
+Sans `+tag`, chaque dérivation est refusée (`Limit`). En 0.16.0, faute de
+ce droit, un second fil relayait le point de réception d'`init` vers un
+point de réception du service : retiré en 0.16.1.
 
 ### 2.2 Poignées d'objets
 

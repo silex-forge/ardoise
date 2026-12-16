@@ -32,7 +32,7 @@ restart = 5/30s
 [fs]
 source = boot:ardoised
 after = [partition]
-caps = [receive, endpoint:partition, log]
+caps = [receive+tag, endpoint:partition, log]
 quota = 24M
 priority = service
 restart = 5/30s

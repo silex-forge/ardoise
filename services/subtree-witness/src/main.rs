@@ -156,6 +156,39 @@ fn wait_end(notif: u64) {
     }
 }
 
+/// Demandes chronométrées par poignée.
+const ROUNDS: u64 = 2000;
+
+/// Durée moyenne, en nanosecondes, d'une demande de métadonnées de la
+/// racine par `fs`.
+fn mean_ns(fs: &mut Fs<'_>) -> u64 {
+    // Une première demande hors du compte (caches, poignée étiquetée).
+    check(fs.stat_path(b"").is_ok(), b"stat");
+    let start = clock_now(0).unwrap_or(0);
+    for _ in 0..ROUNDS {
+        check(fs.stat_path(b"").is_ok(), b"stat");
+    }
+    clock_now(0).unwrap_or(0).saturating_sub(start) / ROUNDS
+}
+
+/// L'aller-retour d'une demande, par la poignée d'`init` et par la
+/// poignée dérivée : écrit au journal pour comparer les versions.
+fn round_trips(fs: &mut Fs<'_>, derived: u64) {
+    let by_init = mean_ns(fs);
+    let mut other = Client::new(FsLink {
+        endpoint: derived,
+        buffer: &mut *fs.link_mut().buffer,
+    });
+    let by_derived = mean_ns(&mut other);
+    Line::new()
+        .text(b"subtree-witness: round trip, init handle ")
+        .decimal(by_init)
+        .text(b" ns, derived handle ")
+        .decimal(by_derived)
+        .text(b" ns")
+        .say();
+}
+
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn basalte_main(word: u64, _: u64) -> ! {
@@ -196,6 +229,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         b"derived handle rights",
     );
     say(b"subtree-witness: handle bounded to Documents derived (send, duplicate, transfer)\n");
+    round_trips(&mut fs, documents);
 
     let notif = notification_create().unwrap_or_else(|_| fail(b"notification"));
     // SAFETY: `SCRATCH_VA` (2 Tio) n'est projetée par rien d'autre dans ce

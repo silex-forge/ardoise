@@ -128,20 +128,6 @@ impl Buffer {
         }
     }
 
-    /// Le tampon de messages d'un autre fil du service, à l'adresse
-    /// `messages`.
-    ///
-    /// # Safety
-    ///
-    /// Une page est projetée à `messages` en lecture et écriture pour la
-    /// vie du processus ; c'est le tampon déclaré à `thread_create` du fil
-    /// qui se servira de ce `Buffer`, et de lui seul.
-    #[allow(unsafe_code)]
-    #[must_use]
-    pub const unsafe fn at(messages: u64) -> Self {
-        Self { messages }
-    }
-
     /// Octet `offset` de la page du tampon, s'il est dans la page.
     fn address(&self, offset: u64) -> Option<*mut u8> {
         if offset >= PAGE {

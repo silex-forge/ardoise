@@ -523,6 +523,7 @@ def partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 # enfant (qui écrit par le journal du témoin, sous le même nom).
 SUBTREE = (
     r"^witness: handle bounded to Documents derived \(send, duplicate, transfer\)$",
+    r"^witness: round trip, init handle \d+ ns, derived handle \d+ ns$",
     r"^witness: its own handle from init cannot be given$",
     r"^witness: lists /Documents, nothing from beside it, reads lettre\.txt$",
     r"^witness: wrote de-l-enfant\.txt inside /Documents$",

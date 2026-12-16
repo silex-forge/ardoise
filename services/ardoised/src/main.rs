@@ -3,7 +3,7 @@
 //! Le manifeste ne lui donne que son point de réception :
 //!
 //! ```text
-//! caps = [receive]
+//! caps = [receive+tag]
 //! ```
 //!
 //! Toute la logique est ailleurs : `ardoise-core` (le système de
@@ -17,7 +17,7 @@
 //!
 //! **Construit avec `partition`**, le volume est sur la partition d'essai
 //! `silex-essai`, que le relais d'écriture de Quartz lui sert, et rien
-//! d'autre (`caps = [receive, endpoint:partition, log]`) : monté s'il y est,
+//! d'autre (`caps = [receive+tag, endpoint:partition, log]`) : monté s'il y est,
 //! formaté si elle est vierge, refusé sinon sans une écriture (module
 //! `partition`). Ce qu'un client valide survit à l'arrêt.
 //!
@@ -25,8 +25,7 @@
 //! volume, en écriture ; le dossier `system` n'est donné à personne. Un
 //! client peut en dériver une poignée bornée à l'un de ses dossiers, en
 //! lecture seule s'il le veut, et la transmettre (`ardoise_boucle::
-//! serve_derivable`, un second fil relaie le point de réception
-//! d'`init`).
+//! serve_derivable` ; le manifeste donne `receive+tag`).
 #![no_std]
 #![no_main]
 

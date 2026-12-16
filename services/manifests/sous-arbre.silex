@@ -9,7 +9,7 @@ reserve = 32M
 # Le service de fichiers, volume en mémoire, comme dans `fichiers`.
 [fs]
 source = boot:ardoised
-caps = [receive, log]
+caps = [receive+tag, log]
 quota = 24M
 priority = service
 restart = 5/30s

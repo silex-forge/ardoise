@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.1 — 2026-12-16 · « Sans relais »
+
+**Sous QEMU seulement. Dépend de Basalte 0.15.0 (`5b49db7`, épinglé dans `basalte.rev`) pour `receive+tag` et la révocation par un serveur (0.14.0) ; Quartz 0.20.0 inchangé. Le protocole ne change pas.**
+
+- **`receive+tag` au manifeste d'`ardoised`** (`fichiers`, `partition`, `sous-arbre`) : `init` lui donne, sur son propre point de réception, `RECEIVE`, `SEND`, `DUPLICATE` et `TRANSFER`, jamais `MANAGE`. Il y étiquette lui-même les poignées dérivées et les révoque par `endpoint_revoke`, permis à un serveur dans l'espace de ses étiquettes (bit 63, `SERVER_TAG` de Basalte, égal par construction au `DERIVED` d'`ardoise-serve`, vérifié à la compilation).
+- **Le relais est retiré** : plus de second point de réception, de second fil, de pile ni de tampon à lui. `ardoise_boucle::serve` donne et révoque elle-même ; `serve_derivable` ne fait plus qu'autoriser la dérivation. `Buffer::at` d'`ardoise-rt`, qui ne servait qu'au relais, est retiré. Sans `+tag`, une dérivation est refusée (`Limit`) : vu rouge dans le scénario `sous-arbre` en retirant `+tag` du manifeste.
+- **Aller-retour mesuré** (scénario `sous-arbre`, 2 000 demandes de métadonnées par poignée, moyenne, une exécution par cas, cœurs 12-15, même Basalte 0.15.0) : par la poignée d'`init`, 7 041 ns avec le relais contre 4 396 ns sans, sous KVM (−2,6 µs, −38 %) ; 63 458 ns contre 32 355 ns sans KVM (−49 %). Par la poignée dérivée, qui ne passait déjà pas par le relais : 4 811 puis 4 582 ns sous KVM, 47 992 puis 32 005 ns sans KVM. Le témoin écrit ces mesures au journal à chaque passage.
+- **Porte** verte, Miri 231 essais sur 231 ; douze scénarios QEMU verts avec et sans KVM. Sous la charge de cette porte (deux Miri à la fois, machine partagée), trois essais d'`ardoise-core` que cette version ne touche pas ont pris 145 à 166 s (80 s au plus le matin même) ; le plus lent, relancé seul, prend 62 s.
+- **Mort de l'enfant d'un client** : toujours aucun signal du noyau (conception de Basalte 0.14.0) ; le lanceur renonce à la dérivée à la fin de l'enfant, comme le fait le témoin ; les bornes (16 par origine, 64 vivantes) restent la défense.
+
 ## 0.16.0 — 2026-12-16 · « Un dossier, pas plus »
 
 **Demande A4 de Pyrite. Sous QEMU seulement. Dépend de Basalte 0.13.0 (`d28feb5`, épinglé dans `basalte.rev` ; espace de noms du bloc de lancement, `Loader::spawn_in`) ; Quartz 0.20.0 inchangé.**
