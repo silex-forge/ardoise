@@ -1,9 +1,10 @@
 # Ardoise : système de fichiers de Silex.
 # Les bibliothèques sont pures (`no_std` + `alloc`, sans `unsafe`) et
 # testées sur l'hôte. Aucune dépendance tierce, ni à l'exécution ni pour
-# les tests ; seule exception, sous la fonctionnalité `rustc-dep-of-std`
-# d'`ardoise-proto` : `rustc-std-workspace-core`, la crate vide du projet
-# Rust que la construction de `std` remplace par son `core`.
+# les tests, hors des briques de Grès, communes à Silex ; seule exception,
+# sous la fonctionnalité `rustc-dep-of-std` d'`ardoise-proto` :
+# `rustc-std-workspace-core`, la crate vide du projet Rust que la
+# construction de `std` remplace par son `core`.
 [workspace]
 resolver = "3"
 # `services/` est un espace de travail à part (il dépend de Basalte), et le
@@ -17,14 +18,19 @@ members = [
     "crates/ardoise-ext4",
     "crates/ardoise-format",
     "crates/ardoise-fuzz",
-    "crates/ardoise-gpt",
     "crates/ardoise-proto",
     "crates/ardoise-serve",
     "crates/ardoise-sim",
 ]
 
+# Grès : les briques communes de Silex, à une version publiée (tag).
+[workspace.dependencies]
+gres-crc32 = { git = "https://github.com/silex-forge/gres", tag = "v0.4.1" }
+gres-essai = { git = "https://github.com/silex-forge/gres", tag = "v0.4.1" }
+gres-gpt = { git = "https://github.com/silex-forge/gres", tag = "v0.4.1" }
+
 [workspace.package]
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/ardoise"

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ardoise_core::{Dir, Entry};
 
-use crate::rng::Rng;
+use crate::rng::{Rng, RngExt};
 
 /// Morceaux de noms : ASCII, accents, écritures diverses, emoji.
 const PIECES: &[&str] = &[
@@ -40,7 +40,7 @@ pub fn file_size(rng: &mut Rng, large: bool) -> usize {
         0, 1, 3071, 3072, 3073, 4095, 4096, 4097, 65535, 65536, 65537,
     ];
     match rng.below(10) {
-        0..=4 => *rng.pick(&edges),
+        0..=4 => rng.pick(&edges),
         5..=7 => rng.index(20_000),
         8 => rng.index(300_000),
         _ if large => 96 * 65536 + rng.index(200_000),

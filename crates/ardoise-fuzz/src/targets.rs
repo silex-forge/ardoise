@@ -16,7 +16,7 @@ use ardoise_format::{
 
 use crate::layout::{BlockCount, ItemKind, Layout};
 use crate::mutate::{Field, mutate};
-use crate::rng::Rng;
+use crate::rng::{Rng, RngExt};
 use crate::tree as forest;
 use ardoise_sim::world::{self, World};
 
@@ -288,7 +288,7 @@ fn some_block(rng: &mut Rng, seed: u64, kinds: &[ItemKind]) -> Option<(ItemKind,
     if items.is_empty() {
         return None;
     }
-    let it = *rng.pick(&items);
+    let it = rng.pick(&items);
     Some((it.kind, *dev.block(it.block).unwrap()))
 }
 
@@ -439,7 +439,7 @@ fn write_hostile(seed: u64) -> Outcome {
     let mut errors = 0u32;
     for i in 0..12u64 {
         let id = 16 + rng.below(next.saturating_sub(15).max(1));
-        let entry = (!names.is_empty()).then(|| rng.pick(&names).clone());
+        let entry = (!names.is_empty()).then(|| names[rng.index(names.len())].clone());
         let name = entry.as_ref().map_or(b"neuf".as_slice(), |e| &e.name);
         let fresh = [b'n', b'0' + (i % 10) as u8];
         let r = match rng.below(7) {

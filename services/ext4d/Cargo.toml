@@ -25,7 +25,6 @@ essai-panique = ["dep:basalte-manifest"]
 ardoise-blocs = { path = "../blocs" }
 ardoise-disk = { path = "../../crates/ardoise-disk" }
 ardoise-ext4 = { path = "../../crates/ardoise-ext4" }
-ardoise-gpt = { path = "../../crates/ardoise-gpt" }
 ardoise-boucle = { path = "../boucle" }
 ardoise-rt = { path = "../rt" }
 ardoise-serve = { path = "../../crates/ardoise-serve" }

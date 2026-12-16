@@ -11,5 +11,8 @@ publish.workspace = true
 ardoise-core = { path = "../ardoise-core" }
 ardoise-format = { path = "../ardoise-format" }
 
+[dev-dependencies]
+gres-essai.workspace = true
+
 [lints]
 workspace = true

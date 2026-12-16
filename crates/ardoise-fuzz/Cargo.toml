@@ -12,8 +12,11 @@ default-run = "ardoise-fuzz"
 ardoise-core = { path = "../ardoise-core" }
 ardoise-ext4 = { path = "../ardoise-ext4" }
 ardoise-format = { path = "../ardoise-format" }
-ardoise-gpt = { path = "../ardoise-gpt" }
+ardoise-disk = { path = "../ardoise-disk" }
 ardoise-sim = { path = "../ardoise-sim" }
+# Outil de l'hôte, jamais livré : le générateur commun de Grès.
+gres-crc32.workspace = true
+gres-essai.workspace = true
 
 [lints]
 workspace = true

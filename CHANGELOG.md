@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.14.0 — 2026-12-16 · « La table de Grès »
+
+**Migration vers Grès, la bibliothèque commune de Silex (dépôt `silex-forge/gres`, tag `v0.4.1`, dépendance git). Aucun comportement d'Ardoise ne change hors de la lecture de la table GPT, plus stricte.**
+
+- **`ardoise-gpt` est retirée** (174 lignes de code, 283 d'essais) : `ardoise_disk::find` lit la table par `gres-gpt`, derrière un adaptateur de vingt lignes (`Sectors` vu comme `SectorRead`) ; deux lectures (l'en-tête, puis les entrées) dans un tampon de 64 Kio pris le temps de la lecture. `find` rend `Found` (premier octet, taille) ; `GptError` est celle de `gres-gpt`, réexportée ; `DiskError::Io` (nouveau) dit que le disque n'a pas rendu la table ; `LINUX_FILESYSTEM` vient d'`ardoise-disk`.
+- **Plus strict** : révision 1.0 exigée, entrées de 128, 256 ou 512 octets seulement, chaque partition dans la zone utilisable de l'en-tête, deux partitions qui se chevauchent font refuser la table entière. **Plus large** : secteurs de 4 096 octets (essai nouveau, `a_table_on_4096_byte_sectors_is_read` ; en 0.13.1, `SectorSize`). Les essais d'`ardoise-gpt` (tables de `sfdisk`) vivent dans Grès ; ceux d'`ardoise-disk` passent inchangés, hors deux noms d'erreur (`NoTable` → `Signature`, `BadHeader` → `Header`).
+- **Essais et fuzzing** : `gres_essai::Rng` remplace le générateur d'`ardoise-fuzz` (un trait `RngExt` garde `one_in` et `bytes`) et ceux recopiés dans les essais d'`ardoise-proto`, d'`ardoise-ext4` et d'`ardoise-format` ; `gres_crc32` fait les sommes des tables d'essai. La cible de fuzzing `gpt` passe par `ardoise_disk::find` (une partition Linux et une Ardoise, chacune cherchée).
+- **Gardés, et pourquoi** : les faux services de blocs d'`ardoise-disk` (`Blocks`, `Relay`) ne passent pas à `gres_essai::disk::MemDisk` : ils coupent le courant au milieu d'une écriture, secteur par secteur, disent le disque inscriptible ou non, durable ou non, et rangent 8 Mio d'un tenant ; `MemDisk` échoue un appel entier, n'a ni l'un ni l'autre drapeau, et range chaque bloc à part (sous Miri, ce rangement d'un disque de 8 Mio serait parcouru octet par octet à chaque fabrication). Le générateur d'`ardoise-sim` reste : il fait partie de son modèle. `MemDevice` d'`ardoise-core` sert hors des essais.
+- **Mesures** (même machine, cœurs 12-15) : `ext4d` livré passe de 82 384 à 91 760 octets (`.text` 44 383 → 52 463, + 8 080 octets ; Grès annonce 2,9 Kio pour un usage minimal, ici la vérification complète de la table et les sommes CRC) ; une lecture de table de 128 entrées par `find`, 213,8 µs avant, 215,1 µs après (somme bit à bit dans les deux cas). Code : 637 lignes retirées, 245 ajoutées (hors verrous et documents).
+- Porte : `ardoise-gpt` sort de la construction `no_std`.
+
 ## 0.13.1 — 2026-12-16 · « La partition confiée, une panique vue »
 
 **La décision sur la partition confiée est sur l'hôte seulement : rien n'est branché à `ardoised`, qui garde son volume en mémoire ; le relais d'écriture de Quartz (0.20.0) n'existe pas encore ; rien sur un disque réel.**

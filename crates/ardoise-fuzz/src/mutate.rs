@@ -9,7 +9,7 @@ use ardoise_format::{
 };
 
 use crate::layout::{BlockCount, ItemKind, Layout, Parent, resum_superblock};
-use crate::rng::Rng;
+use crate::rng::{Rng, RngExt};
 
 /// Champ d'une structure : nom, octet de début dans le bloc, largeur, et
 /// « strict » : tout changement **doit** être détecté.
@@ -385,8 +385,8 @@ fn graft(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout) -> Option<Mutation
     if slots.len() < 2 {
         return None;
     }
-    let (to_block, to_off, to_extent) = *rng.pick(&slots);
-    let (from_block, from_off, from_extent) = *rng.pick(&slots);
+    let (to_block, to_off, to_extent) = rng.pick(&slots);
+    let (from_block, from_off, from_extent) = rng.pick(&slots);
     let src = *dev.block(from_block)?;
     // Une étendue garde son bloc logique (l'ordre du fichier reste juste) ;
     // un pointeur reçoit un pointeur, une étendue une étendue.
@@ -420,7 +420,7 @@ pub fn mutate(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout, next_object: 
     let total = dev.block_count_u64();
     let on_sb = rng.one_in(8) || layout.items.is_empty();
     let (block, fields) = if on_sb {
-        let at = *rng.pick(&layout.superblocks);
+        let at = rng.pick(&layout.superblocks);
         (at, superblock_fields(rng))
     } else {
         // Genre d'abord (uniforme parmi les genres présents), élément
@@ -429,7 +429,7 @@ pub fn mutate(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout, next_object: 
         let mut kinds: Vec<ItemKind> = layout.items.values().map(|it| it.kind).collect();
         kinds.sort();
         kinds.dedup();
-        let kind = *rng.pick(&kinds);
+        let kind = rng.pick(&kinds);
         let mut keys: Vec<u64> = layout
             .items
             .values()
@@ -447,7 +447,7 @@ pub fn mutate(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout, next_object: 
                 keys = inner;
             }
         }
-        let it = layout.items[rng.pick(&keys)];
+        let it = layout.items[&rng.pick(&keys)];
         let blk = it.block + rng.below(it.len);
         let b = *dev.block(blk).unwrap_or(&[0; BLOCK_SIZE]);
         (blk, item_fields(rng, it.kind, &b, 1))
@@ -455,7 +455,7 @@ pub fn mutate(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout, next_object: 
     let field = if fields.is_empty() {
         f("data.byte", rng.index(BLOCK_SIZE), 1, false)
     } else {
-        *rng.pick(&fields)
+        rng.pick(&fields)
     };
     let fixup = !rng.one_in(8);
     let mut changed = false;

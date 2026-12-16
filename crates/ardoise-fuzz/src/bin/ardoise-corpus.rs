@@ -11,7 +11,7 @@
 use ardoise_core::{CheckLimits, Error, Filesystem, check};
 use ardoise_fuzz::layout::Layout;
 use ardoise_fuzz::mutate::mutate;
-use ardoise_fuzz::rng::Rng;
+use ardoise_fuzz::rng::{Rng, RngExt};
 use ardoise_fuzz::targets::sample_image;
 use ardoise_fuzz::vectors::try_listing;
 

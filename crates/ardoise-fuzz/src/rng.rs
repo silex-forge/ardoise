@@ -1,52 +1,24 @@
-//! Générateur pseudo-aléatoire déterministe (xorshift64*), sans dépendance.
+//! Le générateur déterministe de Grès (`gres_essai::Rng`, xorshift64*),
+//! et deux commodités du fuzzing d'Ardoise.
 
-/// Générateur reproductible à partir d'une graine.
-#[derive(Clone, Debug)]
-pub struct Rng(u64);
+pub use gres_essai::Rng;
 
-impl Rng {
-    /// Générateur de graine `seed` (0 est remplacé par une constante).
-    #[must_use]
-    pub fn new(seed: u64) -> Self {
-        Self(if seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            seed
-        })
-    }
+/// Ce que le fuzzing d'Ardoise demande en plus au générateur.
+pub trait RngExt {
+    /// Vrai une fois sur `n` (toujours si `n` vaut 0).
+    fn one_in(&mut self, n: u64) -> bool;
+    /// `len` octets.
+    fn bytes(&mut self, len: usize) -> Vec<u8>;
+}
 
-    /// 64 bits.
-    pub fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    /// Entier dans `0..n` (0 si `n` vaut 0).
-    pub fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next_u64() % n }
-    }
-
-    /// Indice dans `0..n`.
-    pub fn index(&mut self, n: usize) -> usize {
-        usize::try_from(self.below(n as u64)).unwrap_or(0)
-    }
-
-    /// Vrai une fois sur `n`.
-    pub fn one_in(&mut self, n: u64) -> bool {
+impl RngExt for Rng {
+    fn one_in(&mut self, n: u64) -> bool {
         self.below(n) == 0
     }
 
-    /// `len` octets.
-    pub fn bytes(&mut self, len: usize) -> Vec<u8> {
-        (0..len).map(|_| (self.next_u64() >> 56) as u8).collect()
-    }
-
-    /// Un élément d'une tranche non vide.
-    pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.index(items.len())]
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        self.fill(&mut bytes);
+        bytes
     }
 }

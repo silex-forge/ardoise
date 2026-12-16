@@ -21,10 +21,11 @@ use ardoise_core::{
     MemDevice, WriteOptions, build,
 };
 use ardoise_disk::{
-    ARDOISE_VOLUME, Area, DiskError, Sectors, SectorsMut, ardoise_partition, find, linux_area,
+    ARDOISE_VOLUME, Area, DiskError, GptError, LINUX_FILESYSTEM, Sectors, SectorsMut,
+    ardoise_partition, find, linux_area,
 };
 use ardoise_format::ObjectKind;
-use ardoise_gpt::{GptError, LINUX_FILESYSTEM, crc32};
+use gres_crc32::crc32;
 
 /// Fenêtre la plus grande qu'un client confie au pilote : un transfert ne
 /// la dépasse pas.
@@ -169,9 +170,17 @@ const ENTRIES: usize = if cfg!(miri) { 8 } else { 128 };
 /// Disque de 8 Mio à secteurs de 512 octets, rempli de 0x77, avec une
 /// table GPT de ces partitions.
 fn disk(parts: &[Part<'_>]) -> Vec<u8> {
-    let mut bytes = vec![0x77u8; DISK_SECTORS as usize * 512];
-    bytes[..34 * 512].fill(0);
-    let entries = 2 * 512;
+    gpt_disk(512, DISK_SECTORS, parts)
+}
+
+/// Disque de `total` secteurs de `sector` octets, rempli de 0x77, avec une
+/// table GPT de ces partitions : en-tête au secteur 1, entrées au secteur
+/// 2, zone utilisable juste après elles.
+fn gpt_disk(sector: usize, total: u64, parts: &[Part<'_>]) -> Vec<u8> {
+    let usable = 2 + (ENTRIES * 128).div_ceil(sector) as u64;
+    let mut bytes = vec![0x77u8; total as usize * sector];
+    bytes[..usable as usize * sector].fill(0);
+    let entries = 2 * sector;
     for (i, (kind, name, first, count)) in parts.iter().enumerate() {
         let at = entries + i * 128;
         bytes[at..at + 16].copy_from_slice(*kind);
@@ -183,15 +192,15 @@ fn disk(parts: &[Part<'_>]) -> Vec<u8> {
         }
     }
     let table = crc32(&bytes[entries..entries + ENTRIES * 128]);
-    let header = 512;
+    let header = sector;
     bytes[header..header + 8].copy_from_slice(b"EFI PART");
     let fields: [(usize, u64, usize); 9] = [
         (8, 0x0001_0000, 4),
         (12, 92, 4),
         (24, 1, 8),
-        (32, DISK_SECTORS - 1, 8),
-        (40, 34, 8),
-        (48, DISK_SECTORS - 34, 8),
+        (32, total - 1, 8),
+        (40, usable, 8),
+        (48, total - usable, 8),
         (72, 2, 8),
         (80, ENTRIES as u64, 4),
         (84, 128, 4),
@@ -336,10 +345,27 @@ fn an_impossible_geometry_is_refused_before_any_read() {
     // Le plus grand disque permis : 2^63 octets moins un secteur.
     assert!(Area::new(Liar(4096, (1 << 51) - 1), 0, 4096).is_ok());
     // Secteurs d'une taille que le lecteur de table ne connaît pas.
-    assert_eq!(
-        find(&Liar(4096, 1024), &LINUX_FILESYSTEM, None).err(),
-        Some(DiskError::SectorSize)
-    );
+    for sector in [1024, 2048] {
+        assert_eq!(
+            find(&Liar(sector, 1024), &LINUX_FILESYSTEM, None).err(),
+            Some(DiskError::SectorSize)
+        );
+    }
+}
+
+#[test]
+fn a_table_on_4096_byte_sectors_is_read() {
+    // 64 secteurs de 4 096 octets ; la partition Linux du secteur 8 au 39.
+    let bytes = gpt_disk(4096, 64, &[(&LINUX_FILESYSTEM, "linux", 8, 32)]);
+    let blocks = Blocks::new(bytes, 4096, false);
+    let found = find(&blocks, &LINUX_FILESYSTEM, Some("linux")).unwrap();
+    assert_eq!((found.first_byte, found.bytes), (8 * 4096, 32 * 4096));
+    let area = linux_area(blocks.clone(), None).unwrap();
+    assert_eq!((area.first_byte(), area.block_count()), (8 * 4096, 32));
+    // Lu, deux fois : l'en-tête, puis les entrées ; rien d'autre.
+    let entries = (ENTRIES * 128).div_ceil(4096) as u64;
+    assert_eq!(blocks.reads(), [(1, 1), (2, entries), (1, 1), (2, entries)]);
+    assert!(blocks.writes().is_empty());
 }
 
 #[test]
@@ -387,13 +413,13 @@ fn a_partition_is_chosen_by_type_and_label_or_not_at_all() {
     let blank = Blocks::new(vec![0u8; 1 << 20], 512, false);
     assert_eq!(
         find(&blank, &LINUX_FILESYSTEM, None).err(),
-        Some(DiskError::Table(GptError::NoTable))
+        Some(DiskError::Table(GptError::Signature))
     );
     let mut spoiled = disk(&[(&ARDOISE_VOLUME, "silex", SILEX.0, SILEX.1)]);
     spoiled[512 + 40] ^= 1;
     assert_eq!(
         find(&Blocks::new(spoiled, 512, false), &ARDOISE_VOLUME, None).err(),
-        Some(DiskError::Table(GptError::BadHeader))
+        Some(DiskError::Table(GptError::Header))
     );
 }
 
@@ -563,7 +589,7 @@ fn what_is_not_a_formatted_ardoise_partition_is_never_written() {
     // Sans table : rien.
     assert_eq!(
         refusal(vec![0u8; 1 << 20], true, None),
-        Err(DiskError::Table(GptError::NoTable))
+        Err(DiskError::Table(GptError::Signature))
     );
 }
 

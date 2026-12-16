@@ -90,7 +90,7 @@ if [[ "$MODE" != "--miri-only" ]]; then
     # seule une construction pour une cible sans `std` prouve que les
     # bibliothèques restent `no_std` + `alloc`.
     step "construction no_std (x86_64-unknown-none)"
-    for lib in ardoise-format ardoise-core ardoise-sim ardoise-proto ardoise-serve ardoise-gpt ardoise-ext4 ardoise-disk; do
+    for lib in ardoise-format ardoise-core ardoise-sim ardoise-proto ardoise-serve ardoise-ext4 ardoise-disk; do
         cargo build --quiet -p "$lib" --target x86_64-unknown-none
     done
 

@@ -1,22 +1,27 @@
 //! Cibles des formats des autres : table GPT et volume ext4, abîmés puis
 //! relus. Invariants : jamais de panique, jamais plus de travail que le
-//! budget, jamais une partition hors du disque.
+//! budget, jamais une partition hors du disque. La table est lue par
+//! `ardoise_disk::find`, donc par `gres-gpt` derrière l'adaptateur
+//! d'Ardoise.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ardoise_core::{BlockDevice, Budget, IoError, MemDevice};
+use ardoise_core::{BlockDevice, Budget, IoError};
+use ardoise_disk::{ARDOISE_VOLUME, DiskError, LINUX_FILESYSTEM, Sectors, find};
 use ardoise_ext4::{Error, Ext4, FileType, ROOT_INODE};
 use ardoise_format::{BLOCK_SIZE, Block};
-use ardoise_gpt::{GptError, SECTOR, crc32};
+use gres_crc32::crc32;
 
-use crate::rng::Rng;
+use crate::rng::{Rng, RngExt};
 use crate::targets::Outcome;
 
 /// Blocs lus par cas, au plus.
 const WORK: u64 = 20_000;
 /// Octets du disque de la cible `gpt`.
 const GPT_DISK: usize = 1 << 20;
+/// Octets d'un secteur du disque de la cible `gpt`.
+const SECTOR: u64 = 512;
 
 /// Un octet abîmé : zéro, tout à un, un bit retourné, ou quelconque.
 fn spoil(rng: &mut Rng, old: u8) -> u8 {
@@ -29,13 +34,17 @@ fn spoil(rng: &mut Rng, old: u8) -> u8 {
 }
 
 /// Un disque sain : en-tête au secteur 1, 8 entrées de 128 octets au
-/// secteur 2, deux partitions.
+/// secteur 2, deux partitions, Linux puis Ardoise.
 fn gpt_disk() -> Vec<u8> {
     let mut disk = vec![0u8; GPT_DISK];
     let sectors = (GPT_DISK as u64) / SECTOR;
-    for (slot, (first, last)) in [(64u64, 1023u64), (1024, sectors - 64)].iter().enumerate() {
+    let parts = [
+        (LINUX_FILESYSTEM, 64u64, 1023u64),
+        (ARDOISE_VOLUME, 1024, sectors - 64),
+    ];
+    for (slot, (kind, first, last)) in parts.iter().enumerate() {
         let at = 1024 + slot * 128;
-        disk[at..at + 16].copy_from_slice(&ardoise_gpt::LINUX_FILESYSTEM);
+        disk[at..at + 16].copy_from_slice(kind);
         disk[at + 16] = slot as u8 + 1;
         disk[at + 32..at + 40].copy_from_slice(&first.to_le_bytes());
         disk[at + 40..at + 48].copy_from_slice(&last.to_le_bytes());
@@ -94,21 +103,44 @@ pub fn gpt(seed: u64) -> Outcome {
     if !rng.one_in(4) {
         gpt_seal(&mut disk);
     }
-    match ardoise_gpt::read(&MemDevice::from_bytes(&disk)) {
-        Ok(partitions) => {
-            for p in &partitions {
-                let end = p.first_byte.checked_add(p.bytes);
+    let disk = Slice(&disk);
+    let mut seen = Vec::new();
+    for (name, kind) in [("linux", &LINUX_FILESYSTEM), ("ardoise", &ARDOISE_VOLUME)] {
+        match find(&disk, kind, None) {
+            Ok(found) => {
+                let end = found.first_byte.checked_add(found.bytes);
                 assert!(
-                    p.bytes > 0
-                        && p.first_byte >= 2 * SECTOR
+                    found.bytes > 0
+                        && found.first_byte >= 2 * SECTOR
                         && end.is_some_and(|end| end <= GPT_DISK as u64),
-                    "partition hors du disque : {p:?}"
+                    "partition hors du disque : {found:?}"
                 );
+                seen.push(name.to_string());
             }
-            Outcome::plain(format!("accepted:{}", partitions.len()))
+            Err(DiskError::Io) => panic!("le disque en mémoire ne refuse aucune lecture"),
+            Err(e) => seen.push(format!("{e:?}")),
         }
-        Err(GptError::Io) => panic!("le disque en mémoire ne refuse aucune lecture"),
-        Err(e) => Outcome::plain(format!("{e:?}")),
+    }
+    Outcome::plain(seen.join(","))
+}
+
+/// Un disque en mémoire, lu par secteurs de 512 octets ; une lecture hors
+/// de lui fait échouer la cible.
+struct Slice<'a>(&'a [u8]);
+
+impl Sectors for Slice<'_> {
+    fn sector_bytes(&self) -> u32 {
+        SECTOR as u32
+    }
+
+    fn sectors(&self) -> u64 {
+        self.0.len() as u64 / SECTOR
+    }
+
+    fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let at = usize::try_from(lba * SECTOR).unwrap();
+        buf.copy_from_slice(&self.0[at..at + buf.len()]);
+        Ok(())
     }
 }
 

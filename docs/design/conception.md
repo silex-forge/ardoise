@@ -858,8 +858,19 @@ qu'aucun service ne puisse les oublier :
   signatures.
 
 Dans le doute, refus : deux partitions qui conviennent (`Ambiguous`,
-jamais « la première »), table abîmée, secteurs d'une autre taille que
-512 octets (le lecteur GPT ne les connaît pas), géométrie impossible.
+jamais « la première »), table abîmée, secteurs ni de 512 ni de 4 096
+octets (le lecteur GPT ne les connaît pas), géométrie impossible.
+
+Depuis la 0.14.0, la table est lue par `gres-gpt`, la brique commune de
+Silex (dépôt Grès, tag `v0.4.1`), à la place d'`ardoise-gpt` : deux
+lectures (l'en-tête, puis les entrées entières) dans un tampon de 64 Kio
+pris le temps de la lecture, table vérifiée en entier avant d'en rien
+rendre. Ses règles sont plus strictes que celles d'`ardoise-gpt` :
+révision 1.0 exigée, entrées de 128, 256 ou 512 octets seulement, chaque
+partition dans la zone utilisable de l'en-tête, deux partitions qui se
+chevauchent font refuser toute la table ; et plus larges : secteurs de
+4 096 octets. `ardoise-disk` ne garde que l'adaptateur (`Sectors` vu comme
+`SectorRead`) et le choix par type et étiquette.
 
 Le trait `Sectors` est taillé sur le protocole de blocs de Quartz
 (`quartz_wire::block` : secteurs de 512 à 4 096 octets, lecture par plages

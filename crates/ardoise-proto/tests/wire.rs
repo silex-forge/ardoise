@@ -14,6 +14,7 @@ use ardoise_proto::{
     DATA_MAX, Expect, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, Reply, Request,
     Status, Words, components, split_last, valid_name, valid_path,
 };
+use gres_essai::Rng;
 
 fn h(raw: u32) -> Handle {
     Handle::new(raw).unwrap()
@@ -592,41 +593,29 @@ fn every_field_of_a_reply_is_checked() {
     assert_eq!(Reply::decode(Expect::Done, [0, 0, 0, 0], b"x"), None);
 }
 
-/// Générateur déterministe (xorshift) : aucune dépendance.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-}
-
 #[test]
 fn any_message_decodes_without_panic_and_re_encodes_to_itself() {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15);
     let mut accepted = 0;
     // Sous Miri, cent fois moins de cas : l'interprète y passerait des heures.
     let cases = if cfg!(miri) { 2_000 } else { 200_000 };
     for _ in 0..cases {
-        let small = |r: &mut Rng| match r.next() % 4 {
-            0 => r.next(),
-            1 => r.next() % 20,
-            2 => r.next() % 300,
+        let small = |r: &mut Rng| match r.next_u64() % 4 {
+            0 => r.next_u64(),
+            1 => r.next_u64() % 20,
+            2 => r.next_u64() % 300,
             _ => 0,
         };
         let words = [
-            rng.next() % 14,
+            rng.next_u64() % 14,
             small(&mut rng),
             small(&mut rng),
             small(&mut rng),
         ];
-        let len = (rng.next() % 8) as usize;
+        let len = (rng.next_u64() % 8) as usize;
         let mut data = [0u8; 8];
         for byte in &mut data {
-            *byte = b"ab/.\0"[(rng.next() % 5) as usize];
+            *byte = b"ab/.\0"[(rng.next_u64() % 5) as usize];
         }
         if let Ok(request) = Request::decode(words, &data[..len]) {
             accepted += 1;

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ardoise"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -12,61 +12,63 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-format",
 ]
 
 [[package]]
 name = "ardoise-disk"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
  "ardoise-format",
- "ardoise-gpt",
+ "gres-crc32",
+ "gres-essai",
+ "gres-gpt",
 ]
 
 [[package]]
 name = "ardoise-ext4"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
+ "gres-essai",
 ]
 
 [[package]]
 name = "ardoise-format"
-version = "0.13.1"
-
-[[package]]
-name = "ardoise-fuzz"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
- "ardoise-core",
- "ardoise-ext4",
- "ardoise-format",
- "ardoise-gpt",
- "ardoise-sim",
+ "gres-essai",
 ]
 
 [[package]]
-name = "ardoise-gpt"
-version = "0.13.1"
+name = "ardoise-fuzz"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
+ "ardoise-disk",
+ "ardoise-ext4",
+ "ardoise-format",
+ "ardoise-sim",
+ "gres-crc32",
+ "gres-essai",
 ]
 
 [[package]]
 name = "ardoise-proto"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
+ "gres-essai",
  "rustc-std-workspace-core",
 ]
 
 [[package]]
 name = "ardoise-serve"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
@@ -76,11 +78,35 @@ dependencies = [
 
 [[package]]
 name = "ardoise-sim"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
 ]
+
+[[package]]
+name = "gres-crc32"
+version = "0.4.1"
+source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+
+[[package]]
+name = "gres-essai"
+version = "0.4.1"
+source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+
+[[package]]
+name = "gres-gpt"
+version = "0.4.1"
+source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+dependencies = [
+ "gres-crc32",
+ "gres-secu",
+]
+
+[[package]]
+name = "gres-secu"
+version = "0.4.1"
+source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
 
 [[package]]
 name = "rustc-std-workspace-core"

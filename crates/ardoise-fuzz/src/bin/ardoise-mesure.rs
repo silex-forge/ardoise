@@ -19,7 +19,7 @@ use ardoise_core::{
 };
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{OBJ_ROOT, ObjectKind};
-use ardoise_fuzz::rng::Rng;
+use ardoise_fuzz::rng::{Rng, RngExt};
 
 fn rate(bytes: usize, t: f64) -> String {
     format!("{:.0} Mio/s", bytes as f64 / t / (1024.0 * 1024.0))

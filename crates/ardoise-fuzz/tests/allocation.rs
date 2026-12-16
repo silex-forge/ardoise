@@ -20,7 +20,7 @@ use ardoise_format::{
     BLOCK_SIZE, Block, BlockKind, DirNode, ExtentNode, NodeHeader, ObjectNode, Superblock,
 };
 use ardoise_fuzz::layout::{BlockCount, ItemKind, Layout};
-use ardoise_fuzz::rng::Rng;
+use ardoise_fuzz::rng::{Rng, RngExt};
 use ardoise_fuzz::targets::{inspect, sample_image};
 
 struct Counting;
@@ -174,13 +174,13 @@ fn hostile_images_allocate_in_proportion_to_their_real_size() {
         let layout = Layout::of(&dev);
         // Valeurs extrêmes dans les champs qui annoncent une quantité.
         let keys: Vec<u64> = layout.items.keys().copied().collect();
-        let it = layout.items[r.pick(&keys)];
+        let it = layout.items[&r.pick(&keys)];
         let b = dev.block_mut(it.block).unwrap();
         let (off, w) = match it.kind {
             ItemKind::ObjectNode | ItemKind::DomainNode => {
-                *r.pick(&[(4usize, 4usize), (40, 8), (72, 8)])
+                r.pick(&[(4usize, 4usize), (40, 8), (72, 8)])
             }
-            ItemKind::DirTree | ItemKind::ExtentTree => *r.pick(&[(4, 4), (1, 1)]),
+            ItemKind::DirTree | ItemKind::ExtentTree => r.pick(&[(4, 4), (1, 1)]),
             ItemKind::ObjectTable | ItemKind::SpaceMap => (25, 1),
             _ => (0, 1),
         };

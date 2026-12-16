@@ -19,6 +19,7 @@ use std::sync::Once;
 use ardoise_core::{BlockDevice, Budget, IoError};
 use ardoise_ext4::{Error, Ext4, FileType, INCOMPAT_SUPPORTED, Inode, ROOT_INODE, Unsupported};
 use ardoise_format::Block;
+use gres_essai::Rng;
 
 const IMAGES: [&str; 7] = [
     "defaut",
@@ -557,18 +558,6 @@ fn each_checksum_catches_a_flipped_byte() {
     }
 }
 
-/// Générateur déterministe (xorshift) : aucune dépendance.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-}
-
 #[test]
 fn a_mangled_volume_never_panics_and_stays_within_its_budget() {
     // Sans sommes, pour que les mutations atteignent les analyseurs ; avec
@@ -580,19 +569,19 @@ fn a_mangled_volume_never_panics_and_stays_within_its_budget() {
         ("defaut", 4),
     ] {
         let bytes = image(name);
-        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15 ^ seed);
         let (mut mounted, mut refused, mut limited) = (0, 0, 0);
         for _ in 0..1500 {
             let mut patches = Vec::new();
-            for _ in 0..1 + rng.next() % 6 {
+            for _ in 0..1 + rng.next_u64() % 6 {
                 // Superbloc, descripteurs, tables d'inodes, dossiers : le
                 // début du volume.
-                let at = (rng.next() % (700 << 10)) as usize;
-                let value = match rng.next() % 4 {
+                let at = (rng.next_u64() % (700 << 10)) as usize;
+                let value = match rng.next_u64() % 4 {
                     0 => 0,
                     1 => 0xFF,
-                    2 => bytes[at] ^ (1 << (rng.next() % 8)),
-                    _ => rng.next() as u8,
+                    2 => bytes[at] ^ (1 << (rng.next_u64() % 8)),
+                    _ => rng.next_u64() as u8,
                 };
                 patches.push((at, value));
             }

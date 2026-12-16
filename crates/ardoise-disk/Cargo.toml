@@ -10,10 +10,12 @@ publish.workspace = true
 [dependencies]
 ardoise-core = { path = "../ardoise-core" }
 ardoise-format = { path = "../ardoise-format" }
-ardoise-gpt = { path = "../ardoise-gpt" }
+gres-gpt.workspace = true
 
 [dev-dependencies]
 ardoise-ext4 = { path = "../ardoise-ext4" }
+gres-crc32.workspace = true
+gres-essai.workspace = true
 
 [lints]
 workspace = true

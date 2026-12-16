@@ -22,7 +22,6 @@ use ardoise_blocs::{OpenError, ReadDisk};
 use ardoise_boucle::serve;
 use ardoise_disk::{Area, DiskError, linux_area};
 use ardoise_ext4::{Error, Ext4};
-use ardoise_gpt::GptError;
 use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, fail, say};
 use ardoise_serve::{Ext4Volume, Server};
 use basalte_sys::heap::{ProcessHeap, heap_words};
@@ -106,7 +105,7 @@ fn mount(buffer: &RefCell<Buffer>) -> Volume<'_> {
     death::last_sector(&disk);
     let area = match linux_area(disk, None) {
         Ok(area) => area,
-        Err(DiskError::Table(GptError::Io)) => leave(b"disk not read", EXIT_DISK),
+        Err(DiskError::Io) => leave(b"disk not read", EXIT_DISK),
         Err(DiskError::Table(_) | DiskError::Geometry) => {
             leave(b"no partition table", EXIT_DEFINITIVE)
         }

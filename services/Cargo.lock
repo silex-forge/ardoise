@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ardoise-blocs"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-disk",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-boucle"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -24,23 +24,23 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-format",
 ]
 
 [[package]]
 name = "ardoise-disk"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
- "ardoise-gpt",
+ "gres-gpt",
 ]
 
 [[package]]
 name = "ardoise-ext4"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -48,22 +48,15 @@ dependencies = [
 
 [[package]]
 name = "ardoise-format"
-version = "0.13.1"
-
-[[package]]
-name = "ardoise-gpt"
-version = "0.13.1"
-dependencies = [
- "ardoise-core",
-]
+version = "0.14.0"
 
 [[package]]
 name = "ardoise-proto"
-version = "0.13.1"
+version = "0.14.0"
 
 [[package]]
 name = "ardoise-rt"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-proto",
  "basalte-abi",
@@ -73,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-serve"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
@@ -83,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-witness"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -92,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "ardoised"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-boucle",
  "ardoise-core",
@@ -134,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "ext4-witness"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -143,19 +136,37 @@ dependencies = [
 
 [[package]]
 name = "ext4d"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "ardoise-blocs",
  "ardoise-boucle",
  "ardoise-disk",
  "ardoise-ext4",
- "ardoise-gpt",
  "ardoise-rt",
  "ardoise-serve",
  "basalte-manifest",
  "basalte-sys",
  "quartz-wire",
 ]
+
+[[package]]
+name = "gres-crc32"
+version = "0.4.1"
+source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+
+[[package]]
+name = "gres-gpt"
+version = "0.4.1"
+source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+dependencies = [
+ "gres-crc32",
+ "gres-secu",
+]
+
+[[package]]
+name = "gres-secu"
+version = "0.4.1"
+source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
 
 [[package]]
 name = "quartz-fb"

@@ -50,17 +50,11 @@ fn rfc3720_iscsi_read_pdu() {
     assert_eq!(crc32c(&pdu), 0xD996_3A56);
 }
 
-/// Générateur déterministe sans dépendance (xorshift64*).
+/// Octets déterministes, du générateur de Grès.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s >> 12;
-            s ^= s << 25;
-            s ^= s >> 27;
-            (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
-        })
-        .collect()
+    let mut bytes = vec![0u8; len];
+    gres_essai::Rng::new(seed).fill(&mut bytes);
+    bytes
 }
 
 #[test]

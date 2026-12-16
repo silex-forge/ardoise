@@ -27,12 +27,15 @@
 //!
 //! Dans le doute, refus : deux partitions qui conviennent
 //! ([`DiskError::Ambiguous`]), une table abîmée, des secteurs d'une taille
-//! que le lecteur GPT ne connaît pas.
+//! que le lecteur GPT ne connaît pas. La table est lue par `gres-gpt`, la
+//! brique commune de Silex.
 //!
 //! `no_std`, sans `unsafe`.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 mod claim;
 
@@ -40,7 +43,15 @@ pub use claim::{ClaimError, Content, FOREIGN, Fresh, Origin, Signature, claim, e
 
 use ardoise_core::{BlockDevice, BlockDeviceMut, Filesystem, IoError};
 use ardoise_format::Block;
-use ardoise_gpt::{GptError, LINUX_FILESYSTEM, Partition};
+use gres_gpt::{Partition, ReadError, SectorRead, TABLE_BYTES_MAX};
+
+/// Pourquoi la table GPT n'est pas crue (celle de `gres-gpt`).
+pub use gres_gpt::Error as GptError;
+
+/// Type de partition « système de fichiers Linux »
+/// (0FC63DAF-8483-4772-8E79-3D69D8477DE4), tel qu'il est rangé sur le
+/// disque.
+pub const LINUX_FILESYSTEM: [u8; 16] = gres_gpt::LINUX_FILESYSTEM.0;
 
 /// Taille du bloc des systèmes de fichiers, en octets.
 const BLOCK: u64 = 4096;
@@ -104,8 +115,10 @@ pub enum DiskError {
     /// Le disque annonce une taille de secteur ou un nombre de secteurs
     /// impossibles, ou la zone demandée n'est pas dedans.
     Geometry,
-    /// Secteurs d'une autre taille que 512 octets : la table n'est pas lue.
+    /// Secteurs ni de 512 ni de 4 096 octets : la table n'est pas lue.
     SectorSize,
+    /// Le disque n'a pas rendu la table.
+    Io,
     /// La table de partitions est refusée.
     Table(GptError),
     /// Aucune partition de ce type (et de cette étiquette).
@@ -226,6 +239,34 @@ impl<S: Sectors> BlockDevice for Area<S> {
     }
 }
 
+/// Une partition trouvée : sa place sur le disque, en octets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// Premier octet.
+    pub first_byte: u64,
+    /// Taille.
+    pub bytes: u64,
+}
+
+/// Le disque vu par le lecteur GPT de Grès.
+struct Reader<'a, S: ?Sized>(&'a S);
+
+impl<S: Sectors + ?Sized> SectorRead for Reader<'_, S> {
+    type Error = IoError;
+
+    fn sector_size(&self) -> usize {
+        usize::try_from(self.0.sector_bytes()).unwrap_or(0)
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.0.sectors()
+    }
+
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        self.0.read(lba, buf)
+    }
+}
+
 /// La partition qui convient, seule de son espèce : type `kind` et, si
 /// `label` est donnée, ce nom exact.
 ///
@@ -236,15 +277,24 @@ pub fn find<S: Sectors>(
     disk: &S,
     kind: &[u8; 16],
     label: Option<&str>,
-) -> Result<Partition, DiskError> {
-    if disk.sector_bytes() != 512 {
+) -> Result<Found, DiskError> {
+    let sector = u64::from(disk.sector_bytes());
+    if sector != 512 && sector != 4096 {
         return Err(DiskError::SectorSize);
     }
-    let whole = Area::whole(disk)?;
-    let table = ardoise_gpt::read(&whole).map_err(DiskError::Table)?;
+    // Une géométrie impossible est refusée avant toute lecture.
+    Area::whole(disk)?;
+    // Toute table, au plus 128 entrées de 512 octets : 64 Kio, le temps de
+    // la lire.
+    let mut buf = alloc::vec![0u8; TABLE_BYTES_MAX];
+    let table = gres_gpt::read(&mut Reader(disk), &mut buf).map_err(|e| match e {
+        ReadError::Device(IoError) => DiskError::Io,
+        ReadError::Gpt(GptError::SectorSize) => DiskError::SectorSize,
+        ReadError::Gpt(e) => DiskError::Table(e),
+    })?;
     let mut found = None;
-    for partition in table {
-        if partition.type_guid != *kind || !label.is_none_or(|label| named(&partition, label)) {
+    for partition in table.partitions() {
+        if partition.kind.0 != *kind || !label.is_none_or(|label| named(&partition, label)) {
             continue;
         }
         if found.is_some() {
@@ -252,14 +302,23 @@ pub fn find<S: Sectors>(
         }
         found = Some(partition);
     }
-    found.ok_or(DiskError::NoPartition)
+    let partition = found.ok_or(DiskError::NoPartition)?;
+    // `gres-gpt` a vérifié que les deux tiennent sur 64 bits.
+    Ok(Found {
+        first_byte: partition
+            .first
+            .checked_mul(sector)
+            .ok_or(DiskError::Geometry)?,
+        bytes: partition
+            .sectors
+            .checked_mul(sector)
+            .ok_or(DiskError::Geometry)?,
+    })
 }
 
 /// Le nom de la partition est-il exactement `label` ?
 fn named(partition: &Partition, label: &str) -> bool {
-    let mut name = partition.name.iter().copied();
-    let same = label.encode_utf16().all(|unit| name.next() == Some(unit));
-    same && name.all(|unit| unit == 0)
+    partition.name().iter().copied().eq(label.encode_utf16())
 }
 
 /// La partition « système de fichiers Linux » du disque, en lecture seule.
