@@ -2,8 +2,9 @@
 //! (longueur, nombre d'entrées, taille, profondeur) : prouvé par un
 //! allocateur qui compte, fil par fil, le pic d'octets alloués.
 //!
-//! Seul fichier du dépôt qui lève `unsafe_code` : un `GlobalAlloc` est un
-//! trait `unsafe` ; il délègue à l'allocateur du système sans rien d'autre.
+//! Lève `unsafe_code` (comme `ardoise-sim/tests/relecture2.rs`, qui compte
+//! de même) : un `GlobalAlloc` est un trait `unsafe` ; il délègue à
+//! l'allocateur du système sans rien d'autre.
 #![allow(
     unsafe_code,
     clippy::unwrap_used,

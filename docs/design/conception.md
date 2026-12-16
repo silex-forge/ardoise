@@ -748,7 +748,12 @@ travers lui rend l'état en attente. Rien ne touche le disque avant `sync`.
   fermé à tout ce qui ne libère rien, la réserve à ce qui ne libère ni ne
   raccourcit rien hors du domaine système. La mémoire comptée est celle
   qui est tenue : supprimer un fichier rend celle de ses écritures en
-  attente (512 octets restent comptés par objet touché).
+  attente (512 octets restent comptés par objet touché). L'essai qui le
+  prouve (800 Mio écrits puis supprimés sous une borne de 9 Mio) compte
+  par un allocateur, fil par fil, ce que tiennent l'écrivain et l'essai :
+  au plus 9 Mio ; les tampons d'un fichier supprimé gardés en mémoire en
+  feraient 802 (essayé, 0.14.1). La mémoire résidente du processus ne le
+  prouve pas : elle mêle les essais voisins.
 - **Identifiants** : une création vérifie que l'identifiant qu'elle
   attribue est libre dans la table des objets ; un superbloc qui annonce
   un prochain identifiant déjà pris est refusé (`Corrupted`), jamais suivi.

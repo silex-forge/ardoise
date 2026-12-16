@@ -482,10 +482,11 @@ fn refusals_of_the_volume_are_typed_and_without_effect() {
 
 #[test]
 fn a_full_volume_refuses_and_still_removes() {
-    // Sous Miri, une validation tous les seize blocs au lieu de chacun : même
+    // Sous Miri, une validation tous les trente-deux blocs au lieu de chacun
+    // (une seule avant le refus, vers quarante blocs) : même
     // sens (rempli jusqu'au refus, puis vidé), bien moins de validations à
     // interpréter. Le volume est déjà le plus petit que le format permet.
-    let stride = if cfg!(miri) { 16 } else { 1 };
+    let stride = if cfg!(miri) { 32 } else { 1 };
     let server = volume(&[("home/x", b"x")], 64, WriteOptions::default());
     server.borrow_mut().grant(1, b"home", true).unwrap();
     let mut c = client(&server, 1);
@@ -810,19 +811,33 @@ fn a_replacement_refused_by_a_full_volume_leaves_the_old_content() {
     assert_eq!(names(&mut c, b""), ["notes.txt"]);
 }
 
+// Ouvrir, quatre écritures, renommer, fermer : sept appels ; le
+// remplacement est fait dès le sixième. Deux essais, avant et après le
+// renommage, qui coûtent chacun la moitié sous Miri. Sous Miri, quatre
+// coupures au lieu de neuf : à l'ouverture, au milieu des écritures, au
+// renommage, et à la fermeture.
+
 #[test]
-fn a_replacement_cut_at_any_call_leaves_the_old_content_whole() {
+fn a_replacement_cut_before_its_rename_leaves_the_old_content_whole() {
+    let cuts: &[u32] = if cfg!(miri) {
+        &[0, 3]
+    } else {
+        &[0, 1, 2, 3, 4]
+    };
+    replacement_cut(cuts);
+}
+
+#[test]
+fn a_replacement_cut_from_its_rename_on_leaves_one_content_whole() {
+    let cuts: &[u32] = if cfg!(miri) { &[5, 6] } else { &[5, 6, 7, 8] };
+    replacement_cut(cuts);
+}
+
+/// Un remplacement coupé après `left` appels, pour chaque `left` : l'ancien
+/// contenu entier tant que le renommage n'est pas fait, le nouveau ensuite.
+fn replacement_cut(cuts: &[u32]) {
     let new = vec![7u8; 1000];
     let mut verdicts = Vec::new();
-    // Ouvrir, quatre écritures, renommer, fermer : sept appels ; le
-    // remplacement est fait dès le sixième. Sous Miri, quatre coupures au
-    // lieu de neuf : à l'ouverture, au milieu des écritures, au renommage,
-    // et à la fermeture.
-    let cuts: &[u32] = if cfg!(miri) {
-        &[0, 3, 5, 6]
-    } else {
-        &[0, 1, 2, 3, 4, 5, 6, 7, 8]
-    };
     for &left in cuts {
         let server = world();
         client(&server, 1).replace(b"notes.txt", b"ancien").unwrap();

@@ -1,6 +1,7 @@
 //! Relecture n° 2 : essais hors du scénario de l'auteur.
 //! À copier dans `crates/ardoise-sim/tests/relecture2.rs`.
 #![allow(
+    unsafe_code,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -12,6 +13,9 @@
 )]
 
 mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 
 use ardoise_core::{
     BlockDevice, BuildOptions, Dir, Entry, Error, FsWriter, MemDevice, WriteOptions, build,
@@ -524,10 +528,38 @@ fn a_full_volume_is_not_stuck_forever() {
     }
 }
 
-fn rss_mib() -> u64 {
-    let s = std::fs::read_to_string("/proc/self/statm").unwrap();
-    (s.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 4096) >> 20
+/// Allocateur qui compte, fil par fil, les octets tenus et leur pic (le
+/// même que `ardoise-fuzz/tests/allocation.rs`). La mémoire résidente du
+/// processus ne mesure pas ce que tient un essai : elle mêle les essais
+/// voisins qui tournent sur d'autres fils et ce que l'allocateur du système
+/// garde après une libération. Lève `unsafe_code` : `GlobalAlloc` est un
+/// trait `unsafe` ; il délègue à l'allocateur du système sans rien d'autre.
+struct Counting;
+
+thread_local! {
+    static CURRENT: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
 }
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = CURRENT.try_with(|c| {
+            let now = c.get() + layout.size();
+            c.set(now);
+            let _ = PEAK.try_with(|p| p.set(p.get().max(now)));
+        });
+        // SAFETY : délégation pure à l'allocateur du système.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = CURRENT.try_with(|c| c.set(c.get().saturating_sub(layout.size())));
+        // SAFETY : délégation pure à l'allocateur du système.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 /// F. La borne de mémoire des modifications en attente (`max_pending`)
 /// tient-elle quand on écrit dans un fichier validé puis qu'on le supprime
@@ -549,7 +581,8 @@ fn pending_memory_stays_bounded_when_written_files_are_removed() {
     }
     w.sync().unwrap();
     let chunk = vec![0x5Au8; 1 << 20];
-    let before = rss_mib();
+    let before = CURRENT.with(Cell::get);
+    PEAK.with(|p| p.set(before));
     let mut accepted = 0u64;
     for (id, name) in &ids {
         for k in 0..8u64 {
@@ -559,11 +592,17 @@ fn pending_memory_stays_bounded_when_written_files_are_removed() {
         // Une neuvième écriture serait refusée : la borne est bien de 9 Mio.
         w.remove(OBJ_ROOT, name.as_bytes(), &mut budget()).unwrap();
     }
-    let held = rss_mib().saturating_sub(before);
+    // Pic, sur ce fil, de tout ce qu'ont tenu à la fois l'écrivain et
+    // l'essai pendant les 800 écritures : sans borne, il dépasserait
+    // 800 Mio.
+    let held = PEAK.with(Cell::get).saturating_sub(before) >> 20;
     println!(
-        "{accepted} Mio acceptés sans validation sous une borne de 9 Mio ; mémoire résidente +{held} Mio"
+        "{accepted} Mio acceptés sans validation sous une borne de 9 Mio ; au plus {held} Mio tenus"
     );
-    assert!(held < 64, "borne de 9 Mio, {held} Mio tenus en mémoire");
+    assert!(
+        held < 16,
+        "borne de 9 Mio, jusqu'à {held} Mio tenus en mémoire"
+    );
 }
 
 /// A4. Le même volume plein, mais la table des domaines quitte son nœud

@@ -36,10 +36,12 @@ impl ContentSource for Counting {
 }
 
 /// Tailles autour des bords (en ligne, une étendue, l'arbre d'étendues) ;
-/// sous Miri, sans l'arbre (le test dépasserait le plafond de durée).
+/// sous Miri, sans l'arbre, et le plus gros fichier n'a que trois étendues,
+/// la dernière partielle, au lieu de cinq (le test dépasserait le plafond
+/// de durée).
 fn sizes() -> Vec<usize> {
     if cfg!(miri) {
-        vec![0, 1, 3072, 3073, 65536, 65537, 300_000]
+        vec![0, 1, 3072, 3073, 65536, 65537, 140_000]
     } else {
         vec![0, 1, 3072, 3073, 65536, 65537, 97 * 65536 + 5, 300_000]
     }

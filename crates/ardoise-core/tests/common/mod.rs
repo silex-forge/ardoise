@@ -84,17 +84,20 @@ impl<D: BlockDevice> BlockDevice for Counting<D> {
     }
 }
 
-/// Contenu pseudo-aléatoire déterministe.
+/// Contenu pseudo-aléatoire déterministe, huit octets par pas du
+/// générateur : un octet par pas coûtait 11 s pour 128 Kio sous Miri, à
+/// fabriquer avant chaque essai de lecture ; huit, moins de 4 s.
 pub fn bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s >> 24) as u8
-        })
-        .collect()
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out.truncate(len);
+    out
 }
 
 /// Lit un fichier entier par `read_at`.

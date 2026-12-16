@@ -98,7 +98,13 @@ fn read_at_offsets_and_end_of_file() {
         let (id, _) = fs.resolve(path.as_bytes(), &mut budget()).unwrap();
         let len = content.len();
         let points: Vec<usize> = if cfg!(miri) {
-            vec![0, 4095, 4097, 65535, len.saturating_sub(1), len, len + 1]
+            // Au-delà de `len + 1`, une position ne lit rien de plus que
+            // `len + 1` : sous Miri, chaque position n'est lue qu'une fois.
+            let mut points = vec![0, 4095, 4097, 65535, len.saturating_sub(1), len, len + 1];
+            points.retain(|&p| p <= len + 1);
+            points.sort_unstable();
+            points.dedup();
+            points
         } else {
             vec![
                 0,

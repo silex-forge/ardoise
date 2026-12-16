@@ -7,7 +7,8 @@
 # REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
 # Compilation bornée à 2 tâches par défaut (CARGO_BUILD_JOBS pour changer) ;
 # Miri, 2 processus à la fois (MIRI_JOBS), chaque test plafonné à
-# MIRI_TEST_SECONDS secondes (600 par défaut) ; fuzzing, FUZZ_SECONDS
+# MIRI_TEST_SECONDS secondes (600 par défaut), MIRI_SLICE=k/n pour n'en
+# passer qu'une tranche ; fuzzing, FUZZ_SECONDS
 # secondes par cible (20 par défaut, 0 pour sauter), FUZZ_JOBS cibles à la
 # fois (2 par défaut).
 # Sur une machine partagée, lancer dans un cgroup à mémoire plafonnée
@@ -268,6 +269,21 @@ miri() {
     }
     : >"$work/failed"
     regular_bounded "$work/list" || return 1
+    # MIRI_SLICE=k/n : seulement la k-ième tranche sur n (un test sur n, à
+    # partir du k-ième), pour partager une crate entre plusieurs travaux de
+    # l'intégration continue ; les n tranches couvrent toute la liste.
+    if [[ -n "${MIRI_SLICE:-}" ]]; then
+        local k n
+        if [[ ! "$MIRI_SLICE" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
+            ((BASH_REMATCH[1] > BASH_REMATCH[2])); then
+            echo "MIRI_SLICE attend k/n avec 1 ≤ k ≤ n : $MIRI_SLICE" >&2
+            return 1
+        fi
+        k="${BASH_REMATCH[1]}" n="${BASH_REMATCH[2]}"
+        awk -v k="$k" -v n="$n" '(NR - 1) % n == k - 1' "$work/list" >"$work/slice"
+        mv "$work/slice" "$work/list"
+        echo "Miri : tranche $k sur $n"
+    fi
     if [[ ! -s "$work/list" ]]; then
         echo "Miri : aucun test listé" >&2
         return 1

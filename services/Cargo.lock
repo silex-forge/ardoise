@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ardoise-blocs"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-core",
  "ardoise-disk",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-boucle"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -24,14 +24,14 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-format",
 ]
 
 [[package]]
 name = "ardoise-disk"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-ext4"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -48,15 +48,15 @@ dependencies = [
 
 [[package]]
 name = "ardoise-format"
-version = "0.14.0"
+version = "0.14.1"
 
 [[package]]
 name = "ardoise-proto"
-version = "0.14.0"
+version = "0.14.1"
 
 [[package]]
 name = "ardoise-rt"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-proto",
  "basalte-abi",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-serve"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-witness"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "ardoised"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-boucle",
  "ardoise-core",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "ext4-witness"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "ext4d"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ardoise-blocs",
  "ardoise-boucle",

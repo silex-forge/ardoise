@@ -52,15 +52,22 @@ jobs:
         run: ./check.sh --no-miri
 
   miri:
-    name: Miri (${{ matrix.crate }})
+    name: Miri (${{ matrix.crate }} ${{ matrix.slice }})
     runs-on: ubuntu-latest
-    # Un travail par crate : chacun reste sous 20 minutes (plafond par test
-    # dans check.sh, MIRI_TEST_SECONDS).
+    # Un travail par crate, ardoise-core en deux tranches (MIRI_SLICE) :
+    # chacun reste sous 20 minutes (plafond par test dans check.sh,
+    # MIRI_TEST_SECONDS).
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        crate: [ardoise-format, ardoise-core, ardoise-proto, ardoise-serve, ardoise-disk]
+        include:
+          - { crate: ardoise-format, slice: 1/1 }
+          - { crate: ardoise-core, slice: 1/2 }
+          - { crate: ardoise-core, slice: 2/2 }
+          - { crate: ardoise-proto, slice: 1/1 }
+          - { crate: ardoise-serve, slice: 1/1 }
+          - { crate: ardoise-disk, slice: 1/1 }
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne nocturne et Miri
@@ -79,6 +86,7 @@ jobs:
           REQUIRE_MIRI: "1"
           MIRI_JOBS: "4"
           MIRI_TEST_SECONDS: "300"
+          MIRI_SLICE: ${{ matrix.slice }}
         run: ./check.sh --miri-only "${{ matrix.crate }}"
 
   std-dep:

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.1 — 2026-12-16 · « Ce que tient l'essai »
+
+**Correctif de l'intégration continue de la 0.14.0, rouge pour deux causes ; aucun code livré ne change, seulement des essais, la porte et la CI.**
+
+- **Borne de mémoire des modifications en attente** (`ardoise-sim`, `relecture2`, `pending_memory_stays_bounded_when_written_files_are_removed`) : rouge en CI (« mémoire résidente +86 Mio »), vert ici (+4 à +10 Mio sur cinq passages). Cause cherchée avant de corriger : ni l'écrivain ni le banc ne changent entre la 0.13.0 et la 0.14.0 ; c'est la **mesure** — la mémoire résidente du processus compte aussi les vingt autres essais du binaire, qui tournent sur un autre fil, et ce que l'allocateur du système garde après une libération. L'essai compte maintenant, par un allocateur qui compte fil par fil (comme `ardoise-fuzz/tests/allocation.rs`), le **pic** de ce que tiennent l'écrivain et l'essai pendant les 800 écritures : 9 Mio, sous une borne de 16 ; avec un défaut injecté (un fichier supprimé qui garde ses tampons), 802 Mio, et l'essai échoue.
+- **Miri d'`ardoise-core` en deux tranches dans la CI** (annulé à 20 minutes sur un exécutant lent ; 8,6 minutes sur un rapide) : `MIRI_SLICE=k/n` fait passer à `check.sh --miri-only` un essai sur n, à partir du k-ième ; les n tranches couvrent toute la liste (vérifié : aucun doublon, aucun oubli ; `3/2`, `0/2` et `abc` refusés).
+- **Essais allégés**, après mesure (profil sous Miri) : le contenu pseudo-aléatoire des essais du cœur se fabrique huit octets par pas au lieu d'un, partout (même générateur, autre suite ; 128 Kio : 11 s → 3,8 s sous Miri, pour chaque essai de lecture) ; sous Miri seulement : `streamed_build_equals_the_in_memory_build` : un gros fichier de trois étendues au lieu de cinq ; `read_at_offsets_and_end_of_file` : chaque position n'est lue qu'une fois (au-delà de `len + 1`, rien de plus n'est lu) ; le remplacement coupé à chaque appel est scindé en deux essais, avant et à partir du renommage (mêmes coupures, chacun la moitié du temps) ; le volume plein se valide tous les 32 blocs au lieu de 16.
+- **Mesuré** (porte complète, deux processus Miri à la fois, cœurs 12-15) : 216 essais sous Miri sur 216, le plus lent 70 s (avant : 230 s pour `read_at_offsets_and_end_of_file` à quatre à la fois, 174 s à deux) ; `read_at_offsets_and_end_of_file` 47 s, `streamed_build_equals_the_in_memory_build` 26 s, chaque moitié du remplacement coupé 36 s ; `ardoise-core` en tout 1 321 s de Miri (3 779 s en 0.14.0, machine alors plus lente). Un essai de plus (le remplacement coupé scindé). Porte verte, huit scénarios QEMU avec et sans KVM.
+
 ## 0.14.0 — 2026-12-16 · « La table de Grès »
 
 **Migration vers Grès, la bibliothèque commune de Silex (dépôt `silex-forge/gres`, tag `v0.4.1`, dépendance git). Aucun comportement d'Ardoise ne change hors de la lecture de la table GPT, plus stricte.**
