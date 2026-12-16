@@ -7,5 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# Dépendance de `std` (exigence A16 de Pyrite : `std::fs` de Silex parle
+# `SFS1`) : `core` vient alors de l'espace de travail de `library/`, comme
+# pour toute dépendance de `std`. Vérifié par `scripts/std-dep.sh`.
+[features]
+rustc-dep-of-std = ["dep:core"]
+
+[dependencies]
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
 [lints]
 workspace = true

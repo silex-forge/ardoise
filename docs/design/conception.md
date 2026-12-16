@@ -827,7 +827,7 @@ qu'aucun service ne puisse les oublier :
   ses blocs entiers est refusée avant le disque. Ce chemin ne formate
   pas : une partition vide, ou qui porte autre chose, n'y est jamais
   écrite.
-- **On ne formate que le vierge** (non publié, hôte seulement). Quand le
+- **On ne formate que le vierge** (0.13.1, hôte seulement). Quand le
   relais du pilote ne confie qu'**une** partition, en blocs relatifs
   (c'est lui qui en a vérifié le type, et qui borne), `granted` en fait
   le même `ArdoisePartition`, et `claim` décide avant la première
@@ -848,6 +848,14 @@ qu'aucun service ne puisse les oublier :
   n'a encore été validé — fait reprendre le formatage. La construction
   écrit le superbloc primaire puis son miroir : coupée après le premier,
   le volume se monte.
+  Enfin, un disque qui ne promet pas de garder ses écritures n'est pas
+  formaté, sauf décision explicite (`allow_volatile`, Q10) ; un volume
+  déjà là s'y monte en lecture seule. Ces quatre choix — vierge sans être
+  nulle, jamais de reformatage d'un volume abîmé, la seule exception du
+  premier superbloc coupé, pas de formatage sans durabilité — penchent
+  tous vers le refus : c'est le disque de l'utilisateur. Une partition
+  refusée à tort se rend vierge depuis un autre système, en effaçant ses
+  signatures.
 
 Dans le doute, refus : deux partitions qui conviennent (`Ambiguous`,
 jamais « la première »), table abîmée, secteurs d'une autre taille que
@@ -868,8 +876,13 @@ d'entrée-sortie.
 réception et le droit d'appeler le relais de lecture seule de Quartz
 (`endpoint:disk`), lui confie 64 Kio, cherche la partition Linux dans la
 table GPT, la monte, la sert. Avant de finir sur un refus, il reprend sa
-fenêtre : sous QEMU, tant que le relais tient la mémoire d'un processus qui
-a fini, `init` n'apprend pas sa fin. Le volume Ardoise sur disque n'existe
+fenêtre, pour que le relais libère la place qu'elle tient (il en a quatre
+et n'apprend pas la mort d'un client). Ce n'est plus ce qui fait voir sa
+fin : jusqu'à Basalte 0.10.1, tant que le relais tenait la mémoire d'un
+processus fini, `init` n'apprenait pas sa fin ; depuis Basalte 0.11.0 il
+l'apprend, et une fin non choisie (panique) suffit à faire relancer
+`ext4d`, dont la nouvelle vie reprend la place de son point d'appel
+(scénario `disque-panique`, rouge sous l'ancien Basalte). Le volume Ardoise sur disque n'existe
 pas encore : il demande l'écriture, qui n'est pas accordée, et un
 adaptateur qui n'est pas écrit.
 

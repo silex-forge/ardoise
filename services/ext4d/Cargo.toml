@@ -1,6 +1,6 @@
 [package]
 name = "ext4d"
-description = "Service de fichiers ext4 en lecture seule, processus isolé sur Basalte : le même protocole SFS1 qu'ardoised, sur un disque embarqué tant que le protocole de blocs n'existe pas"
+description = "Service de fichiers ext4 en lecture seule, processus isolé sur Basalte : le même protocole SFS1 qu'ardoised, sur le disque que sert le relais de lecture seule de Quartz"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,9 @@ bench = false
 # Scénario : lire le dernier secteur du disque avant tout, là où le pilote
 # NVMe d'essai de Quartz meurt une fois.
 essai-mort = []
+# Scénario : le service meurt d'une panique dans sa première vie, sa
+# fenêtre tenue par le relais ; relancé, il sert.
+essai-panique = ["dep:basalte-manifest"]
 
 [dependencies]
 ardoise-blocs = { path = "../blocs" }
@@ -27,6 +30,7 @@ ardoise-boucle = { path = "../boucle" }
 ardoise-rt = { path = "../rt" }
 ardoise-serve = { path = "../../crates/ardoise-serve" }
 quartz-wire = { path = "../../target/quartz/crates/quartz-wire" }
+basalte-manifest = { path = "../../target/basalte/lib/manifest", optional = true }
 basalte-sys = { path = "../../target/basalte/user/sys", features = ["alloc"] }
 
 [lints]

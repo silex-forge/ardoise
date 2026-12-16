@@ -27,7 +27,7 @@ MIRI_TOOLCHAIN="${MIRI_TOOLCHAIN:-nightly-2026-12-06}"
 # fuzzing ne font qu'appeler leur code). Le disque simulé `ardoise-sim`
 # n'y passe pas : outil de développement sans `unsafe`, il n'apporte à
 # Miri que des copies de blocs déjà couvertes par `ardoise-core`.
-MIRI_PACKAGES=(ardoise-format ardoise-core ardoise-proto ardoise-serve)
+MIRI_PACKAGES=(ardoise-format ardoise-core ardoise-proto ardoise-serve ardoise-disk)
 
 step() { printf '\n== %s\n' "$*"; }
 
@@ -311,6 +311,20 @@ miri() {
         return 1
     fi
 }
+
+# `ardoise-proto` comme dépendance de `std` (exigence A16 de Pyrite) : sur
+# la chaîne nocturne de Miri, avec ses sources (`rust-src`).
+if [[ "$MODE" == "" ]]; then
+    if cargo "+${MIRI_TOOLCHAIN}" miri --version >/dev/null 2>&1; then
+        step "ardoise-proto comme dépendance de std (scripts/std-dep.sh)"
+        MIRI_TOOLCHAIN="$MIRI_TOOLCHAIN" scripts/std-dep.sh
+    elif [[ "${REQUIRE_MIRI:-0}" == "1" ]]; then
+        echo "chaîne ${MIRI_TOOLCHAIN} absente : ardoise-proto non vérifiée comme dépendance de std" >&2
+        exit 1
+    else
+        step "chaîne ${MIRI_TOOLCHAIN} absente : dépendance de std non vérifiée"
+    fi
+fi
 
 if [[ "$MODE" == "--no-miri" ]]; then
     step "Miri sauté (--no-miri)"

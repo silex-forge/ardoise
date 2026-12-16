@@ -7,6 +7,7 @@
 #   scripts/services.sh fichiers ardoised/essai-mort
 #   scripts/services.sh disque          (pilote NVMe et relais de Quartz, ext4d)
 #   scripts/services.sh disque-mort     (le pilote meurt pendant une lecture)
+#   scripts/services.sh disque-panique  (ext4d panique une fois, fenêtre tenue)
 #   scripts/services.sh disque-hostile  (témoin qui admet tout refus typé)
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau, image).
@@ -29,11 +30,12 @@ quartz_features=""
 manifest_name="$name"
 case "$name" in
     fichiers) programs=(ardoised ardoise-witness) ;;
-    disque | disque-mort | disque-hostile)
+    disque | disque-mort | disque-panique | disque-hostile)
         # Le même manifeste ; `disque-mort` : pilote NVMe de Quartz qui
         # meurt une fois en lisant le dernier secteur, qu'`ext4d` lit alors
-        # exprès ; `disque-hostile` : témoin
-        # qui demande tout et admet tout refus typé.
+        # exprès ; `disque-panique` : `ext4d` panique dans sa première vie,
+        # sa fenêtre tenue par le relais ; `disque-hostile` : témoin qui
+        # demande tout et admet tout refus typé.
         manifest_name=disque
         programs=(ext4d ext4-witness)
         quartz_programs=(quartz-devmgr quartz-nvmed quartz-diskd)
@@ -41,6 +43,7 @@ case "$name" in
             quartz_features="quartz-nvmed/essai-mort"
             features="ext4d/essai-mort"
         fi
+        [[ "$name" == disque-panique ]] && features="ext4d/essai-panique"
         [[ "$name" == disque-hostile ]] && features="ext4-witness/essai-hostile"
         [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
         ;;
@@ -77,14 +80,22 @@ CARGO_TARGET_DIR="$out" \
 if ((${#quartz_programs[@]})); then
     # Les services de Quartz, du même clone épinglé, contre le même noyau :
     # leur espace de travail cherche Basalte dans `target/basalte` de leur
-    # dépôt, qui devient un lien vers le nôtre. Les deux révisions épinglées
-    # doivent être la même.
-    [[ "$(tr -d '[:space:]' <target/quartz/basalte.rev)" == "$(tr -d '[:space:]' <basalte.rev)" ]] || {
-        echo "Quartz épingle un autre Basalte que basalte.rev" >&2
+    # dépôt, qui devient un lien vers le nôtre. Le Basalte d'Ardoise est
+    # celui qu'épingle Quartz ou l'un de ses descendants (l'ABI de Basalte
+    # s'enrichit sans rien retirer) : jamais un plus ancien, ni une autre
+    # branche.
+    quartz_basalte="$(tr -d '[:space:]' <target/quartz/basalte.rev)"
+    git -C target/basalte merge-base --is-ancestor "$quartz_basalte" HEAD 2>/dev/null || {
+        echo "basalte.rev ne descend pas du Basalte qu'épingle Quartz ($quartz_basalte)" >&2
         exit 1
     }
     mkdir -p target/quartz/target
     ln -sfn ../../basalte target/quartz/target/basalte
+    # Un Basalte plus récent que celui de Quartz change la version de ses
+    # crates : le verrou du clone (jamais celui du dépôt de Quartz) est
+    # remis à jour hors ligne, ses dépendances étant toutes par chemin.
+    cargo metadata --offline --format-version 1 \
+        --manifest-path target/quartz/services/Cargo.toml >/dev/null
     quartz_packages=()
     for program in "${quartz_programs[@]}"; do
         quartz_packages+=(-p "$program")

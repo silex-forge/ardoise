@@ -294,7 +294,7 @@ const MIRROR: usize = (BLOCKS - 1) * BLOCK;
 
 #[test]
 fn a_blank_partition_is_formatted_then_mounted_and_keeps_its_files() {
-    for before in [zeros(), residue()] {
+    for before in blanks(true) {
         let relay = Relay::new(before.clone());
         assert_eq!(content(&relay), Ok(Content::Blank));
         relay.untouched(&before);
@@ -314,7 +314,9 @@ fn a_blank_partition_is_formatted_then_mounted_and_keeps_its_files() {
         let file = writer
             .create(root, b"notes.txt", ObjectKind::File, &mut budget())
             .unwrap();
-        let text: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        // Sous Miri, un peu plus d'un bloc suffit.
+        let len = if cfg!(miri) { 5_000 } else { 20_000 };
+        let text: Vec<u8> = (0..len).map(|i: u32| (i % 251) as u8).collect();
         writer.write_at(file, 0, &text, &mut budget()).unwrap();
         writer.sync().unwrap();
         assert!(relay.writes() > after_format);
@@ -368,7 +370,9 @@ fn foreign() -> Vec<(&'static str, usize, &'static [u8])> {
 fn every_recognised_signature_is_refused_and_nothing_is_written() {
     let list = foreign();
     assert_eq!(list.len(), FOREIGN.len());
-    for (name, at, mark) in list {
+    // Sous Miri, une signature sur trois : chaque partition essayée y coûte.
+    let step = if cfg!(miri) { 3 } else { 1 };
+    for (name, at, mark) in list.into_iter().step_by(step) {
         for mut before in blanks(true) {
             before[at..at + mark.len()].copy_from_slice(mark);
             let relay = Relay::new(before.clone());
@@ -517,11 +521,15 @@ fn a_power_cut_at_any_sector_of_the_format_never_locks_the_partition() {
         let sectors = whole.written();
         assert!(sectors > 24, "{sectors} secteurs");
 
-        let step = if cfg!(miri) { 37 } else { 1 };
-        let mut cuts: Vec<u64> = (0..sectors).step_by(step).collect();
-        // Les deux superblocs, secteur par secteur, toujours.
-        let last = if cfg!(miri) { 10 } else { 17 };
-        cuts.extend(sectors - last..sectors);
+        // Sous Miri, quelques coupures et les trois qui bornent le premier
+        // superbloc (avant, pendant, juste après) ; sinon chaque secteur.
+        let mut cuts: Vec<u64> = if cfg!(miri) {
+            let mut cuts: Vec<u64> = (0..sectors).step_by(97).collect();
+            cuts.extend([sectors - 17, sectors - 9, sectors - 8]);
+            cuts
+        } else {
+            (0..sectors).collect()
+        };
         cuts.sort_unstable();
         cuts.dedup();
         for cut in cuts {

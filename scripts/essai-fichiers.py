@@ -3,7 +3,8 @@
 client isolé, le témoin, qui tient la place de l'explorateur.
 
 Usage : essai-fichiers.py <partition de démarrage> <dossier de travail>
-        [fichiers|mort|disque|disque-mort|disque-sale|disque-superbloc|disque-inodes]
+        [fichiers|mort|disque|disque-mort|disque-panique|disque-sale|disque-superbloc|
+         disque-inodes]
 
 La partition vient de `scripts/services.sh fichiers` (avec
 `ardoised/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -20,7 +21,8 @@ constate que sa poignée d'avant est refusée et que le volume, en mémoire,
 est neuf.
 
 Variantes du disque (partition de `scripts/services.sh disque`, de
-`disque-mort` pour `disque-mort`, de `disque-hostile` pour `disque-inodes`) :
+`disque-mort` pour `disque-mort`, de `disque-panique` pour
+`disque-panique`, de `disque-hostile` pour `disque-inodes`) :
 la machine reçoit un disque NVMe (`-device nvme`), une image à table GPT et
 partition ext4 de `mke2fs`. Le pilote NVMe de Quartz le lit, son relais le
 sert en lecture seule, et `ext4d`, qui ne reçoit que son point de réception
@@ -28,7 +30,9 @@ et le droit d'appeler ce relais, y trouve la partition, la monte et la sert
 au témoin par le protocole de fichiers. `disque-sale` : journal à rejouer,
 volume refusé pour de bon, rien de servi. `disque-mort` : le pilote meurt
 pendant une lecture d'`ext4d`, son superviseur le relance, la lecture
-aboutit. `disque-superbloc` : superbloc absurde, volume refusé.
+aboutit. `disque-panique` : `ext4d` panique une fois monté, sa fenêtre
+tenue par le relais ; son superviseur l'apprend et le relance, le relancé
+sert. `disque-superbloc` : superbloc absurde, volume refusé.
 `disque-inodes` : chaque objet ment sur sa taille ou ses étendues ; le
 témoin demande tout deux fois, reçoit des réponses ou des refus typés, le
 service ne tombe pas. Après chaque variante, l'image du disque est comparée
@@ -148,6 +152,7 @@ ROOT = [
 DISKS = {
     "disque": "disque.img",
     "disque-mort": "disque.img",
+    "disque-panique": "disque.img",
     "disque-sale": "disque-journal.img",
     "disque-superbloc": "disque-superbloc.img",
     "disque-inodes": "disque-inodes.img",
@@ -223,6 +228,16 @@ def disk(machine: Machine, variant: str) -> int:
             at = machine.expect(r"^init: nvme exited \(\d+\), restarting$", at).end()
             at = machine.expect(r"^ext4: last sector read, the scenario's driver death survived$",
                                 at).end()
+        elif variant == "disque-panique":
+            machine.refused = ["crashed", "ext4: FAILED", "witness: FAILED", "not restarted",
+                               "giving up"]
+            # Première vie : monté, la fenêtre confiée au relais, puis une
+            # panique. `init` doit l'apprendre alors que le relais tient
+            # encore la fenêtre (Basalte 0.11.0) et relancer le service.
+            at = machine.expect(
+                r"^ext4: ext4 volume of 3008 KiB, blocks of 1024, checksums verified$").end()
+            at = machine.expect(r"^ext4: dying on purpose, window held by the relay$", at).end()
+            at = machine.expect(r"^init: ext4 exited \(\d+\), restarting$", at).end()
         at = machine.expect(
             r"^ext4: ext4 volume of 3008 KiB, blocks of 1024, checksums verified$", at).end()
         at = machine.expect(r"^ext4: serving, read-only$", at).end()
@@ -239,11 +254,17 @@ def disk(machine: Machine, variant: str) -> int:
         at = machine.expect(r"^witness: read bonjour\.txt, 13 bytes: bonjour ext4$", at).end()
         machine.expect(r"^witness: done$", at)
         log = machine.log()
-        refused = ["panic", "crashed", "ext4: FAILED", "witness: FAILED", "ext4 exited"]
-        if variant != "disque-mort":
-            refused += ["FAILED", "restarting"]
-        elif log.count("nvme: FAILED") != 1:
-            raise SystemExit(f"le pilote est mort plus d'une fois\n{log[-3000:]}")
+        refused = ["panic", "crashed", "ext4: FAILED", "witness: FAILED"]
+        if variant == "disque-mort":
+            refused.append("ext4 exited")
+            if log.count("nvme: FAILED") != 1:
+                raise SystemExit(f"le pilote est mort plus d'une fois\n{log[-3000:]}")
+        elif variant == "disque-panique":
+            refused += ["FAILED", "nvme exited", "disk exited"]
+            if log.count("ext4 exited") != 1 or log.count("dying on purpose") != 1:
+                raise SystemExit(f"le service n'est pas mort une fois exactement\n{log[-3000:]}")
+        else:
+            refused += ["FAILED", "restarting", "ext4 exited"]
         for line in refused:
             if line in log:
                 raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
@@ -251,7 +272,9 @@ def disk(machine: Machine, variant: str) -> int:
               "partition ext4 montée, racine listée, fichier, fichier profond, lien et "
               "fichier creux lus, aucune écriture acceptée"
               + (" ; pilote du disque tué pendant une lecture, relancé, rien de perdu"
-                 if variant == "disque-mort" else ""))
+                 if variant == "disque-mort" else "")
+              + (" ; ext4d mort d'une panique, fenêtre tenue par le relais, relancé, servi"
+                 if variant == "disque-panique" else ""))
     for line in machine.log().splitlines():
         if line.startswith(("nvme: ", "disk: ", "ext4: ", "witness: ", "init: ")):
             print("  " + line)

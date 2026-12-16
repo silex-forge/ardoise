@@ -28,6 +28,9 @@ if [[ ! -d "$clone/.git" ]]; then
     git clone -q "$source" "$clone"
 fi
 if [[ "$(git -C "$clone" rev-parse HEAD)" != "$rev" ]]; then
+    # Le verrou des services du clone a pu être remis à jour par
+    # `scripts/services.sh` : rendu tel que Quartz l'a écrit.
+    git -C "$clone" checkout -q -- .
     git -C "$clone" fetch -q "$source"
     git -C "$clone" checkout -q --detach "$rev"
 fi

@@ -161,6 +161,11 @@ type Part<'a> = (&'a [u8; 16], &'a str, u64, u64);
 
 const DISK_SECTORS: u64 = 16384;
 
+/// Entrées de la table : 128 comme `sfdisk` ; sous Miri, huit, parce que
+/// la somme CRC-32 (bit à bit) de 16 Kio d'entrées y prend près de 30 s,
+/// une fois à la fabrication et une fois à chaque lecture de la table.
+const ENTRIES: usize = if cfg!(miri) { 8 } else { 128 };
+
 /// Disque de 8 Mio à secteurs de 512 octets, rempli de 0x77, avec une
 /// table GPT de ces partitions.
 fn disk(parts: &[Part<'_>]) -> Vec<u8> {
@@ -177,7 +182,7 @@ fn disk(parts: &[Part<'_>]) -> Vec<u8> {
             bytes[at + 56 + 2 * j..at + 58 + 2 * j].copy_from_slice(&unit.to_le_bytes());
         }
     }
-    let table = crc32(&bytes[entries..entries + 128 * 128]);
+    let table = crc32(&bytes[entries..entries + ENTRIES * 128]);
     let header = 512;
     bytes[header..header + 8].copy_from_slice(b"EFI PART");
     let fields: [(usize, u64, usize); 9] = [
@@ -188,7 +193,7 @@ fn disk(parts: &[Part<'_>]) -> Vec<u8> {
         (40, 34, 8),
         (48, DISK_SECTORS - 34, 8),
         (72, 2, 8),
-        (80, 128, 4),
+        (80, ENTRIES as u64, 4),
         (84, 128, 4),
     ];
     for (at, value, size) in fields {
@@ -384,7 +389,7 @@ fn a_partition_is_chosen_by_type_and_label_or_not_at_all() {
         find(&blank, &LINUX_FILESYSTEM, None).err(),
         Some(DiskError::Table(GptError::NoTable))
     );
-    let mut spoiled = reference();
+    let mut spoiled = disk(&[(&ARDOISE_VOLUME, "silex", SILEX.0, SILEX.1)]);
     spoiled[512 + 40] ^= 1;
     assert_eq!(
         find(&Blocks::new(spoiled, 512, false), &ARDOISE_VOLUME, None).err(),
@@ -407,13 +412,20 @@ fn ardoise_writes_inside_its_formatted_partition_and_nowhere_else() {
     let file = writer
         .create(root, b"notes.txt", ObjectKind::File, &mut budget())
         .unwrap();
-    let content: Vec<u8> = (0..100_000u32).map(|i| (i % 253) as u8).collect();
+    // Sous Miri, trois blocs suffisent.
+    let len = if cfg!(miri) { 10_000 } else { 100_000 };
+    let content: Vec<u8> = (0..len).map(|i: u32| (i % 253) as u8).collect();
     writer.write_at(file, 0, &content, &mut budget()).unwrap();
     writer.sync().unwrap();
 
-    // Chaque écriture entendue par le disque est dans la partition.
+    // Chaque écriture entendue par le disque est dans la partition : au
+    // moins les blocs du fichier.
     let writes = blocks.writes();
-    assert!(writes.len() > 24, "{} écritures", writes.len());
+    assert!(
+        writes.len() > content.len() / 4096,
+        "{} écritures",
+        writes.len()
+    );
     for (lba, sectors) in &writes {
         assert_eq!(*sectors, 8);
         assert!(
@@ -500,10 +512,16 @@ fn what_is_not_a_formatted_ardoise_partition_is_never_written() {
         assert!(blocks.bytes() == bytes);
         result
     };
-    assert_eq!(refusal(reference(), true, Some("silex")), Ok(()));
-    assert_eq!(refusal(reference(), true, None), Ok(()));
+    // Le disque de référence, fait une fois : il porte ce même volume.
+    let mut sound = disk(&[
+        (&LINUX_FILESYSTEM, "linux", 2048, 2048),
+        (&ARDOISE_VOLUME, "silex", SILEX.0, SILEX.1),
+    ]);
+    put(&mut sound, SILEX.0, &volume);
+    assert_eq!(refusal(sound.clone(), true, Some("silex")), Ok(()));
+    assert_eq!(refusal(sound.clone(), true, None), Ok(()));
     // Le pilote ne laisse pas écrire.
-    assert_eq!(refusal(reference(), false, None), Err(DiskError::ReadOnly));
+    assert_eq!(refusal(sound, false, None), Err(DiskError::ReadOnly));
     // Du bon type, mais vide, ou portant autre chose.
     let blank = disk(&[(&ARDOISE_VOLUME, "silex", 4096, 8192)]);
     assert_eq!(
@@ -533,8 +551,9 @@ fn what_is_not_a_formatted_ardoise_partition_is_never_written() {
         (&ARDOISE_VOLUME, "silex", 2048, 4096),
         (&ARDOISE_VOLUME, "essai", 8192, 4096),
     ]);
-    put(&mut two, 2048, &ardoise_volume(512));
-    put(&mut two, 8192, &ardoise_volume(512));
+    let half = ardoise_volume(512);
+    put(&mut two, 2048, &half);
+    put(&mut two, 8192, &half);
     assert_eq!(refusal(two.clone(), true, None), Err(DiskError::Ambiguous));
     assert_eq!(refusal(two.clone(), true, Some("essai")), Ok(()));
     assert_eq!(

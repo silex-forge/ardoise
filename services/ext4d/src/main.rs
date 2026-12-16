@@ -61,9 +61,12 @@ fn refuse(why: &[u8]) -> ! {
 }
 
 /// Finit le service une fois la fenêtre confiée : elle est d'abord reprise
-/// au service de blocs. Constaté sous QEMU : tant que le relais de Quartz
-/// tient la mémoire d'un processus qui a fini, `init` n'apprend pas sa fin
-/// (ni refus définitif écrit, ni relance).
+/// au service de blocs, qui libère ainsi sa place (il en a quatre et ne
+/// sait pas qu'un client est mort). Depuis Basalte 0.11.0, `init` apprend
+/// la fin d'un processus même quand le relais tient encore sa fenêtre :
+/// une fin non choisie (panique, faute) ne la reprend pas et le service est
+/// relancé quand même (scénario `disque-panique`) ; le relancé reprend la
+/// même place, celle de son point d'appel.
 fn leave(buffer: &RefCell<Buffer>, why: &[u8], code: u64) -> ! {
     let mut link = DiskLink {
         endpoint: DISK,
@@ -167,6 +170,26 @@ mod death {
     }
 }
 
+#[cfg(feature = "essai-panique")]
+mod panic_once {
+    //! Pour le scénario où le service meurt sans l'avoir choisi : dans sa
+    //! première vie, une fois le volume monté (la fenêtre tenue par le
+    //! relais), il panique. Relancé, il sert.
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 39] = *b"ARDOISE-TEST-BUILD: ext4d essai-panique";
+
+    #[allow(clippy::panic)]
+    pub fn first_life(word: u64) {
+        if basalte_manifest::StartWord::decode(word).restarts == 0 {
+            super::say(b"ext4d: dying on purpose, window held by the relay\n");
+            panic!("scénario disque-panique");
+        }
+    }
+}
+
 /// Point d'entrée : le mot de démarrage du noyau.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
@@ -178,7 +201,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"ext4d", b"no message buffer", EXIT_KERNEL)
     };
     let buffer = RefCell::new(buffer);
-    let mut server = Server::new(Ext4Volume::new(mount(&buffer)));
+    let volume = mount(&buffer);
+    #[cfg(feature = "essai-panique")]
+    panic_once::first_life(word);
+    let mut server = Server::new(Ext4Volume::new(volume));
     // Tout le volume, sans écriture, à qui tient le droit d'appeler : le
     // manifeste décide de qui c'est.
     if server.grant_others(b"", false).is_err() {
