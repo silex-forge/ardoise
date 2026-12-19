@@ -93,6 +93,8 @@ fn requests() -> Vec<Request<'static>> {
             write: true,
         },
         Request::Release,
+        Request::Private { write: false },
+        Request::Private { write: true },
     ]
 }
 
@@ -133,6 +135,8 @@ fn every_request_expects_its_reply() {
         Expect::Derived,
         Expect::Derived,
         Expect::Done,
+        Expect::Derived,
+        Expect::Derived,
     ];
     let got: Vec<Expect> = requests().iter().map(Request::expect).collect();
     assert_eq!(got, expected);
@@ -293,7 +297,7 @@ fn every_field_of_a_request_is_checked() {
         let (words, len) = request.encode(&mut data).unwrap();
         // Opération inconnue, ou bits hauts.
         refused(&request, 0, 0, Status::BadRequest);
-        refused(&request, 0, 15, Status::BadRequest);
+        refused(&request, 0, 16, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 8, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 63, Status::BadRequest);
         // Un mot inutilisé doit être nul.
@@ -426,7 +430,7 @@ fn every_field_of_a_request_is_checked() {
 
 fn uses(request: &Request<'_>, word: usize) -> bool {
     match request {
-        Request::Open { .. } | Request::Derive { .. } => word == 1,
+        Request::Open { .. } | Request::Derive { .. } | Request::Private { .. } => word == 1,
         // Le mot 1 d'une demande de métadonnées choisit poignée ou chemin.
         Request::Close { .. }
         | Request::List { .. }
@@ -756,4 +760,30 @@ fn deriving_is_operation_thirteen_and_releasing_fourteen() {
         Reply::decode(Expect::Derived, [14, 0, 0, 0], b""),
         Some(Reply::Refused(Status::Denied))
     );
+}
+
+#[test]
+fn the_private_directory_is_operation_fifteen() {
+    let mut data = [0; DATA_MAX];
+    for (write, word) in [(false, 0), (true, 1)] {
+        let request = Request::Private { write };
+        assert_eq!(request.encode(&mut data), Some(([15, word, 0, 0], 0)));
+        assert_eq!(request.expect(), Expect::Derived);
+        assert_eq!(Request::decode([15, word, 0, 0], b""), Ok(request));
+    }
+    // Le droit d'écrire est un booléen ; aucun autre mot, aucune donnée :
+    // le dossier privé ne se nomme pas, il se déduit de l'appelant.
+    assert_eq!(Request::decode([15, 2, 0, 0], b""), Err(Status::BadRequest));
+    assert_eq!(Request::decode([15, 0, 1, 0], b""), Err(Status::BadRequest));
+    assert_eq!(Request::decode([15, 0, 0, 1], b""), Err(Status::BadRequest));
+    assert_eq!(
+        Request::decode([15, 1, 0, 0], b"autre"),
+        Err(Status::BadRequest)
+    );
+    assert_eq!(
+        Request::decode([15, 0, 0, 0], b".."),
+        Err(Status::BadRequest)
+    );
+    // Au-delà : toujours inconnu.
+    assert_eq!(Request::decode([16, 0, 0, 0], b""), Err(Status::BadRequest));
 }

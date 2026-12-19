@@ -4,7 +4,7 @@ client isolé, le témoin, qui tient la place de l'explorateur.
 
 Usage : essai-fichiers.py <partition de démarrage> <dossier de travail>
         [fichiers|mort|disque|disque-mort|disque-panique|disque-sale|disque-superbloc|
-         disque-inodes|partition|partition-etrangere|partition-autre-type]
+         disque-inodes|partition|partition-etrangere|partition-autre-type|prive]
 
 La partition vient de `scripts/services.sh fichiers` (avec
 `ardoised/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -561,13 +561,63 @@ def subtree(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+PRIVATE = (
+    r"^fs: client 1 bureau shares home, private folder by handle$",
+    r"^fs: client 2 reseau in its private folder only$",
+    r"^fs: serving 2 clients of the table, private folders under prive/$",
+)
+
+PRIVATE_WITNESS = (
+    r"^bureau: bureau reached nothing of reseau's folder, "
+    r"by path or derived handle$",
+    r"^bureau: bureau has its own private folder, apart from home$",
+    r"^bureau: powering off$",
+)
+
+
+def private(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """Dossiers privés : `reseau` garde sa phrase, le bureau et un intrus
+    n'y atteignent pas."""
+    machine = Machine(esp, work)
+    try:
+        at = 0
+        for line in PRIVATE:
+            at = machine.expect(line, at).end()
+        # `reseau` et l'intrus, dans un ordre quelconque, avant le bureau.
+        first = machine.expect(
+            r"^reseau: reseau keeps its phrase in its private folder, "
+            r"home out of reach$", at).end()
+        second = machine.expect(
+            r"^intrus: a caller absent from the table is denied$", at).end()
+        at = max(first, second)
+        for line in PRIVATE_WITNESS:
+            at = machine.expect(line, at).end()
+        wait_power_off(machine)
+        log = machine.log()
+        for line in ("FAILED", "panic", "crashed", "restarting", "serving home"):
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print("essai-fichiers (prive) : table des clients lue, phrase de reseau dans son "
+              "dossier privé, home hors de sa portée ; le bureau ne l'atteint ni par .., "
+              "ni par chemin absolu, ni par son nom, ni par poignée dérivée ; intrus "
+              "refusé ; dossier privé du bureau à part ; machine éteinte")
+        for line in log.splitlines():
+            if line.startswith(("fs: ", "bureau: ", "reseau: ", "intrus: ", "init: ")):
+                print("  " + line)
+        return 0
+    finally:
+        machine.close()
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "fichiers"
-    if variant not in ("fichiers", "mort", "sous-arbre", *DISKS, *PARTITIONS):
+    if variant not in ("fichiers", "mort", "sous-arbre", "prive", *DISKS, *PARTITIONS):
         raise SystemExit(f"variante inconnue : {variant}")
     if variant == "sous-arbre":
         return subtree(pathlib.Path(sys.argv[1]), work)
+    if variant == "prive":
+        return private(pathlib.Path(sys.argv[1]), work)
     if variant in PARTITIONS:
         return partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant in DISKS:

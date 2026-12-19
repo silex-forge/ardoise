@@ -82,7 +82,8 @@ fn welcome() -> Dir {
     ])
 }
 
-/// Formate le volume en mémoire, le monte, et y donne `home` à tous.
+/// Formate le volume en mémoire et le monte ; les droits viennent après
+/// (`crate::admit`).
 pub fn volume(now: u64) -> Server<ArdoiseVolume<RamDisk>> {
     let mut disk = RamDisk(MemDevice::new(VOLUME_BLOCKS));
     let options = BuildOptions {
@@ -103,9 +104,5 @@ pub fn volume(now: u64) -> Server<ArdoiseVolume<RamDisk>> {
     let Ok(writer) = FsWriter::mount(disk, options) else {
         fail(b"volume not mounted", EXIT_VOLUME)
     };
-    let mut server = Server::new(ArdoiseVolume::new(writer));
-    if server.grant_others(b"home", true).is_err() {
-        fail(b"home not granted", EXIT_VOLUME);
-    }
-    server
+    Server::new(ArdoiseVolume::new(writer))
 }

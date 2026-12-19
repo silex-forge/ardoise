@@ -13,6 +13,8 @@
 #                                        relais d'écriture de Quartz)
 #   scripts/services.sh sous-arbre      (un enfant qui ne tient qu'une
 #                                        poignée dérivée bornée à Documents)
+#   scripts/services.sh prive           (dossiers privés : ardoised construit
+#                                        avec une table des clients)
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau, image).
 #
@@ -37,6 +39,12 @@ case "$name" in
     # Le témoin des poignées dérivées et l'enfant qu'il lance, de l'image
     # de démarrage (absent du manifeste).
     sous-arbre) programs=(ardoised subtree-witness subtree-child) ;;
+    # La table des clients d'`ardoised`, d'après les rangs du manifeste ;
+    # le témoin tient les trois rôles.
+    prive)
+        programs=(ardoised private-witness)
+        export ARDOISE_CLIENTS="1:bureau:partage;2:reseau:prive:.reseau"
+        ;;
     disque | disque-mort | disque-panique | disque-hostile)
         # Le même manifeste ; `disque-mort` : pilote NVMe de Quartz qui
         # meurt une fois en lisant le dernier secteur, qu'`ext4d` lit alors

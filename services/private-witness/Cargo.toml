@@ -1,0 +1,23 @@
+[package]
+name = "private-witness"
+description = "Programme d'essai : clients d'ardoised qui éprouvent les dossiers privés (un bureau qui partage home, un service qui n'a que son dossier, un appelant absent de la table)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "private-witness"
+path = "src/main.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-rt = { path = "../rt" }
+basalte-sys = { path = "../../target/basalte/user/sys", features = ["start"] }
+
+[lints]
+workspace = true

@@ -17,7 +17,11 @@ qui réalise ce trait.
   celle que porte la réponse à une dérivation (section 2.1).
 - L'identité d'un client est l'étiquette que le noyau joint à son appel
   (posée par `init` sur sa poignée d'appel : son rang dans le manifeste).
-  Le client ne peut pas la changer.
+  Le client ne peut pas la changer : étiqueter une poignée demande
+  `RECEIVE` ou `MANAGE` sur le point de réception (Basalte,
+  `handle_duplicate` avec `DUPLICATE_SET_TAG`), que seul le service tient.
+  Il peut la donner s'il a reçu `endpoint:<service>+give` : qui la reçoit
+  parle en son nom.
 - Chaque côté tient l'autre pour hostile. Le service refuse toute demande
   qui n'a pas exactement la forme ci-dessous ; le client vérifie chaque mot
   d'une réponse avant d'en rendre quoi que ce soit.
@@ -88,7 +92,47 @@ Sans `+tag`, chaque dérivation est refusée (`Limit`). En 0.16.0, faute de
 ce droit, un second fil relayait le point de réception d'`init` vers un
 point de réception du service : retiré en 0.16.1.
 
-### 2.2 Poignées d'objets
+### 2.2 Dossiers privés (0.17.0)
+
+Le service peut tenir une **table des clients** (`ardoise_serve::
+parse_table`, donnée à `ardoised` par l'assemblage à la construction,
+variable `ARDOISE_CLIENTS`) : pour chaque rang du manifeste, un **nom** et
+un **espace**. Chaque client de la table a son **dossier privé**,
+`prive/<nom>` à la racine du volume, fait s'il manque ; nul autre ne
+l'atteint :
+
+- `prive` : ce dossier est sa racine, son seul droit (en écriture) ;
+  `home` lui est hors d'atteinte. Un client écrit pour `home` n'a rien à
+  changer : ses chemins tombent dans son dossier privé.
+- `partage` : sa racine est `home`, en écriture, et son dossier privé lui
+  vient par une poignée (demande 15), à ouvrir comme une poignée dérivée.
+- Un rang absent de la table est refusé (`Denied`) ; sans table, `home` à
+  tout appelant, et aucun dossier privé (demande 15 : `Denied`).
+
+Le dossier privé est **nommé** (pas numéroté par le rang) : réordonner le
+manifeste et refaire la table ne donne pas les fichiers d'un service à un
+autre. Aucun chemin n'y mène depuis `home` ni depuis un autre dossier
+privé (`prive` est à côté de `home`, et aucun chemin ne remonte) ; un lien
+n'est jamais traversé, même si un volume le résolvait (le service ne
+descend que dans un dossier) ; une poignée dérivée ne demande pas de
+dossier privé, pas même celui de son origine (`Denied`). Un même dossier
+privé n'est jamais donné à deux rangs.
+
+**Reprise** : la table peut nommer des fichiers à sortir de `home` (ce
+qu'un service y rangeait avant d'avoir un dossier privé). Au démarrage,
+chacun est déplacé dans le dossier privé par un renommage, tout ou rien ;
+présent des deux côtés, il est laissé où il est et le service le dit au
+journal ; tout est validé avant de servir. Rien n'est jamais écrasé.
+
+Le service le dit au journal, un client par ligne. Une table douteuse (rang
+répété, nom invalide, espace inconnu, plus de 16 clients ou de 4 fichiers)
+est refusée entière : le service s'arrête sans rien servir.
+
+Limite : un fichier privé est rangé en clair sur le volume ; le service, et
+qui lit le disque, le lisent. Le chiffrement au repos viendra avec
+Obsidienne et Onyx.
+
+### 2.3 Poignées d'objets
 
 Une **poignée** désigne un objet ouvert : un nombre de 32 bits non nul,
 choisi par le service, valable pour le seul client qui l'a reçue. Au plus
@@ -119,6 +163,7 @@ absente, sinon `BadRequest`.
 | 12 | lire un lien | | | | chemin non vide | octets : la cible |
 | 13 | dériver | 1 : écriture | | | chemin d'un dossier, ou rien | dérivé, une poignée du noyau jointe |
 | 14 | renoncer | | | | | fait |
+| 15 | dossier privé (0.17.0) | 1 : écriture | | | | dérivé, une poignée du noyau jointe |
 
 Drapeaux d'ouverture : `CREATE` 1, `EXCLUSIVE` 2, `TRUNCATE` 4,
 `DIRECTORY` 8, `WRITE` 16. `DIRECTORY` s'emploie seul (ouvrir un dossier
@@ -211,7 +256,7 @@ client.sync()?;
 quatre mots et des données. Pour une dérivation, `call_taking` accepte en
 plus une poignée dans la réponse (le mot `BUFFER_ACCEPT` du tampon) et la
 rend ; `discard` ferme celle qu'une réponse hostile porterait sans raison
-(`Client::derive`, `Client::release`). Sur Basalte : `call(endpoint,
+(`Client::derive`, `Client::private`, `Client::release`). Sur Basalte : `call(endpoint,
 message_info(len, 0, LABEL, false), words)`, les données à l'octet 0 du
 tampon de messages, la longueur de la réponse dans les bits 0 à 8 du mot
 `info` rendu (modèle : `services/rt` de ce dépôt).
@@ -347,3 +392,10 @@ Limites, dites :
   réponse « dérivé ». Le droit d'un appelant d'`init` reste une table du
   service ; la poignée dérivée est la poignée de dossier transmissible
   (section 2.1).
+- Ajout de la 0.17.0, sans changer ce qui précédait : demande 15 (dossier
+  privé, section 2.2), réponse « dérivé ». Un client d'avant ne l'envoie
+  pas ; un service d'avant la refuse (`BadRequest`, opération inconnue).
+  Un service sans table des clients se comporte comme avant. Avec une
+  table, un client `prive` voit son dossier privé à la place de `home` :
+  c'est la table, choix de l'assemblage, qui change ce qu'il voit, pas le
+  protocole.

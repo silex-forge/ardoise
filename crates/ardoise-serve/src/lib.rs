@@ -14,22 +14,32 @@
 //! de son sous-arbre. Les poignées sont à lui seul, au plus
 //! [`HANDLES_MAX`], et au plus [`CLIENTS_MAX`] clients en tiennent à la
 //! fois. Un refus est sans effet.
+//!
+//! **Dossiers privés** (0.17.0) : la table des clients ([`parse_table`])
+//! donne à chaque appelant un nom et un espace ; [`Server::admit`] lui
+//! associe le dossier `prive/<nom>`, que nul autre n'atteint. Un client
+//! `prive` l'a pour racine ; un client `partage` a `home`, et son dossier
+//! privé par une poignée (demande 15, [`Server::serve`]).
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 mod ardoise;
+mod clients;
 mod ext4;
 
 use alloc::vec::Vec;
 
 use ardoise_proto::{
     DATA_MAX, HANDLES_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, REPLACE_SUFFIX, Reply,
-    Request, Status, Words, components, split_last,
+    Request, Status, Words, components, split_last, valid_name,
 };
 
 pub use ardoise::{ArdoiseVolume, REQUEST_BUDGET};
+pub use clients::{
+    ADOPT_MAX, Admission, Adoption, PRIVATE_DIR, SHARED_DIR, Space, TableError, parse_table,
+};
 pub use ext4::Ext4Volume;
 
 /// Restes de remplacement tus pendant une seule demande de liste, au
@@ -166,6 +176,8 @@ pub enum GrantError {
     Root(Status),
     /// Déjà [`GRANTS_MAX`] appelants nommés.
     Full,
+    /// Ce dossier privé est déjà celui d'un autre appelant.
+    Taken,
 }
 
 /// Une poignée dérivée vivante.
@@ -203,6 +215,8 @@ struct Session {
 pub struct Server<V> {
     volume: V,
     grants: Vec<(u64, Grant)>,
+    /// Le dossier privé de chaque appelant admis.
+    private: Vec<(u64, u64)>,
     others: Option<Grant>,
     sessions: Vec<Session>,
     serial: u32,
@@ -227,6 +241,7 @@ impl<V: Volume> Server<V> {
         Self {
             volume,
             grants: Vec::new(),
+            private: Vec::new(),
             others: None,
             sessions: Vec::new(),
             serial: 0,
@@ -300,6 +315,12 @@ impl<V: Volume> Server<V> {
             (root, Kind::Directory) => root,
             _ => return Err(Status::NotADirectory),
         };
+        self.mint(caller, Grant { root, write })
+    }
+
+    /// Une poignée dérivée neuve pour `caller`, qui atteint `grant` :
+    /// enregistrée, son étiquette à faire donner avec la réponse.
+    fn mint(&mut self, caller: u64, grant: Grant) -> Result<(), Status> {
         let origin = self
             .derived
             .iter()
@@ -320,10 +341,137 @@ impl<V: Volume> Server<V> {
             tag,
             parent: caller,
             origin,
-            grant: Grant { root, write },
+            grant,
         });
         self.given = Some(tag);
         Ok(())
+    }
+
+    /// Le dossier privé de l'appelant `caller` : une poignée sur lui,
+    /// jamais pour une poignée dérivée (même de celui qui en a un).
+    fn private(&mut self, caller: u64, write: bool) -> Result<(), Status> {
+        if caller & DERIVED != 0 {
+            return Err(Status::Denied);
+        }
+        let root = self
+            .private
+            .iter()
+            .find(|(c, _)| *c == caller)
+            .map(|(_, root)| *root)
+            .ok_or(Status::Denied)?;
+        if !self.deriving {
+            return Err(Status::Unsupported);
+        }
+        // Le dossier peut avoir été supprimé par son propriétaire.
+        self.volume.stat(root)?;
+        self.mint(caller, Grant { root, write })
+    }
+
+    /// Admet le client `admission` de la table : son dossier privé,
+    /// `prive/<nom>`, est fait s'il manque (à valider par
+    /// [`Server::commit`]) ; il reçoit `home` (espace partagé) ou ce
+    /// dossier (espace privé) comme racine, en écriture. Réadmettre le
+    /// même client ne change rien. Les fichiers à reprendre ne sont pas
+    /// touchés ici ([`Server::adopt`]).
+    ///
+    /// # Errors
+    /// [`GrantError::Root`] si `prive` ou `prive/<nom>` n'est pas un
+    /// dossier (ou ne peut pas être fait), [`GrantError::Taken`] si ce
+    /// dossier est déjà celui d'un autre appelant, [`GrantError::Full`].
+    pub fn admit(&mut self, admission: &Admission<'_>, now: u64) -> Result<(), GrantError> {
+        let root = self.volume.root();
+        let dir = self
+            .directory(root, PRIVATE_DIR, now)
+            .and_then(|parent| self.directory(parent, admission.name, now))
+            .map_err(GrantError::Root)?;
+        if self
+            .private
+            .iter()
+            .any(|&(caller, id)| id == dir && caller != admission.caller)
+        {
+            return Err(GrantError::Taken);
+        }
+        let grant = match admission.space {
+            Space::Shared => self.root_grant(SHARED_DIR, true)?,
+            Space::Private => Grant {
+                root: dir,
+                write: true,
+            },
+        };
+        if let Some(slot) = self.grants.iter_mut().find(|(c, _)| *c == admission.caller) {
+            slot.1 = grant;
+        } else if self.grants.len() < GRANTS_MAX {
+            self.grants.push((admission.caller, grant));
+        } else {
+            return Err(GrantError::Full);
+        }
+        self.private
+            .retain(|(caller, _)| *caller != admission.caller);
+        self.private.push((admission.caller, dir));
+        Ok(())
+    }
+
+    /// Le dossier `name` de `parent`, fait s'il manque.
+    fn directory(&mut self, parent: u64, name: &[u8], now: u64) -> Result<u64, Status> {
+        if !valid_name(name) {
+            return Err(Status::InvalidName);
+        }
+        match self.volume.lookup(parent, name) {
+            Ok((id, Kind::Directory)) => Ok(id),
+            Ok(_) => Err(Status::NotADirectory),
+            Err(Status::NotFound) => self.volume.create(parent, name, Kind::Directory, now),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// Reprend le fichier `name` du dossier partagé `home` dans le dossier
+    /// privé de `caller` (admis) : un renommage, tout ou rien, qui ne
+    /// remplace jamais. Sert à sortir de `home` ce qu'un service y rangeait
+    /// avant d'avoir un dossier privé. À valider par [`Server::commit`].
+    ///
+    /// # Errors
+    /// [`Status::Denied`] (pas de dossier privé), [`Status::InvalidName`],
+    /// [`Status::NotAFile`] (ce n'est pas un fichier), ou le refus du
+    /// volume ; un refus est sans effet.
+    pub fn adopt(&mut self, caller: u64, name: &[u8], now: u64) -> Result<Adoption, Status> {
+        let dir = self
+            .private
+            .iter()
+            .find(|(c, _)| *c == caller)
+            .map(|(_, dir)| *dir)
+            .ok_or(Status::Denied)?;
+        if !valid_name(name) {
+            return Err(Status::InvalidName);
+        }
+        let root = self.volume.root();
+        let home = match self.volume.lookup(root, SHARED_DIR) {
+            Ok((home, Kind::Directory)) => home,
+            Ok(_) => return Err(Status::NotADirectory),
+            Err(Status::NotFound) => return Ok(Adoption::Absent),
+            Err(status) => return Err(status),
+        };
+        match self.volume.lookup(home, name) {
+            Ok((_, Kind::File)) => {}
+            Ok(_) => return Err(Status::NotAFile),
+            Err(Status::NotFound) => return Ok(Adoption::Absent),
+            Err(status) => return Err(status),
+        }
+        match self.volume.lookup(dir, name) {
+            Ok(_) => return Ok(Adoption::Kept),
+            Err(Status::NotFound) => {}
+            Err(status) => return Err(status),
+        }
+        self.volume.rename((home, name), (dir, name), false, now)?;
+        Ok(Adoption::Moved)
+    }
+
+    /// Valide tout ce qui précède (dossiers faits, fichiers repris) ; rend
+    /// la génération du volume.
+    ///
+    /// # Errors
+    /// Le refus du volume.
+    pub fn commit(&mut self) -> Result<u64, Status> {
+        self.volume.sync()
     }
 
     /// Le volume servi.
@@ -558,6 +706,10 @@ impl<V: Volume> Server<V> {
                 self.forget(caller);
                 Ok(Reply::Done)
             }
+            Request::Private { write } => {
+                self.private(caller, write)?;
+                Ok(Reply::Derived)
+            }
         }
     }
 
@@ -706,6 +858,11 @@ impl<V: Volume> Server<V> {
 fn walk<V: Volume>(volume: &mut V, root: u64, path: &[u8]) -> Result<(u64, Kind), Status> {
     let mut at = (root, Kind::Directory);
     for name in components(path) {
+        // Ne descend que dans un dossier : un lien, même résolu par un
+        // volume qui se tromperait, n'est jamais traversé.
+        if at.1 != Kind::Directory {
+            return Err(Status::NotADirectory);
+        }
         at = volume.lookup(at.0, name)?;
     }
     if path.is_empty() {

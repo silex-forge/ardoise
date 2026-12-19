@@ -416,7 +416,27 @@ impl<L: Link> Client<L> {
     /// [`Status::NotADirectory`], [`Status::NotFound`], [`Status::Limit`]
     /// (trop de poignées dérivées), [`Status::Unsupported`]…
     pub fn derive(&mut self, path: &[u8], write: bool) -> Result<u64, Error<L::Error>> {
-        let request = Request::Derive { path, write };
+        self.take_handle(&Request::Derive { path, write })
+    }
+
+    /// Une poignée d'accès neuve à son **dossier privé** (0.17.0) : celui
+    /// que le service associe à ce client, que nul autre n'atteint, en
+    /// écriture si `write`. À ouvrir par un second client sur cette
+    /// poignée ; elle se transmet comme une poignée dérivée.
+    ///
+    /// # Errors
+    /// [`Status::Denied`] (pas de dossier privé : service sans table des
+    /// clients, poignée dérivée), [`Status::Limit`], [`Status::Unsupported`]
+    /// (service qui ne sait pas donner de poignée) ; un service d'avant
+    /// 0.17.0 rend [`Status::BadRequest`].
+    pub fn private(&mut self, write: bool) -> Result<u64, Error<L::Error>> {
+        self.take_handle(&Request::Private { write })
+    }
+
+    /// Envoie une demande dont la réponse porte une poignée du noyau ; la
+    /// rend. Toute poignée jointe à une réponse qui n'en annonce pas, ou à
+    /// un refus, est rendue au transport pour être fermée.
+    fn take_handle(&mut self, request: &Request<'_>) -> Result<u64, Error<L::Error>> {
         let (words, len) = request.encode(&mut self.out).ok_or(Error::Unsendable)?;
         let data = self.out.get(..len).ok_or(Error::Unsendable)?;
         let (words, len, given) = self

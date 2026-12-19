@@ -21,11 +21,22 @@
 //! formaté si elle est vierge, refusé sinon sans une écriture (module
 //! `partition`). Ce qu'un client valide survit à l'arrêt.
 //!
-//! Tout appelant que le manifeste autorise reçoit le dossier `home` du
-//! volume, en écriture ; le dossier `system` n'est donné à personne. Un
-//! client peut en dériver une poignée bornée à l'un de ses dossiers, en
-//! lecture seule s'il le veut, et la transmettre (`ardoise_boucle::
-//! serve_derivable` ; le manifeste donne `receive+tag`).
+//! **Les droits** (0.17.0) viennent de la table des clients que
+//! l'assemblage donne à la construction (variable `ARDOISE_CLIENTS`,
+//! forme dans `ardoise_serve::parse_table`) : pour chaque rang du
+//! manifeste, un nom et un espace. Chacun a son dossier privé
+//! `prive/<nom>`, que nul autre n'atteint ; `partage` reçoit `home`, et
+//! son dossier privé par une poignée (demande 15) ; `prive`, son dossier
+//! privé seul. Un rang absent de la table est refusé. Les fichiers que la
+//! table nomme sont repris de `home` dans le dossier privé, validés avant
+//! de servir. Une table douteuse arrête le service sans rien servir.
+//!
+//! **Sans table**, comme avant : tout appelant que le manifeste autorise
+//! reçoit `home` en écriture, aucun dossier privé ; le service le dit au
+//! journal. Le dossier `system` n'est donné à personne. Un client peut
+//! dériver une poignée bornée à l'un de ses dossiers, en lecture seule
+//! s'il le veut, et la transmettre (`ardoise_boucle::serve_derivable` ;
+//! le manifeste donne `receive+tag`).
 #![no_std]
 #![no_main]
 
@@ -39,9 +50,10 @@ mod partition;
 use ardoise_boucle::serve_derivable;
 #[cfg(feature = "partition")]
 use ardoise_core::WriteOptions;
-use ardoise_rt::{Buffer, EXIT_KERNEL, Line, say};
+use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, say};
 #[cfg(feature = "partition")]
-use ardoise_serve::{ArdoiseVolume, Server};
+use ardoise_serve::ArdoiseVolume;
+use ardoise_serve::{Adoption, SHARED_DIR, Server, Space, Volume, parse_table};
 use basalte_sys::heap::{ProcessHeap, heap_words};
 use basalte_sys::{clock_now, process_exit};
 
@@ -60,9 +72,70 @@ const PENDING_BYTES: u64 = 4 << 20;
 /// Code de sortie : volume impossible à fabriquer.
 const EXIT_VOLUME: u64 = 2;
 
+/// La table des clients, donnée par l'assemblage à la construction ;
+/// absente, `home` à tout appelant (comme avant 0.17.0).
+const CLIENTS: Option<&str> = option_env!("ARDOISE_CLIENTS");
+
 fn fail(why: &[u8], code: u64) -> ! {
     Line::new().text(b"ardoised: FAILED ").text(why).say();
     process_exit(code)
+}
+
+/// Donne les droits : ceux de la table des clients, ou `home` à tous.
+fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
+    let Some(text) = CLIENTS else {
+        if server.grant_others(SHARED_DIR, true).is_err() {
+            fail(b"home not granted", EXIT_VOLUME);
+        }
+        say(b"ardoised: no client table, every caller shares home, no private folder\n");
+        say(b"ardoised: serving home\n");
+        return;
+    };
+    // Une table douteuse est une erreur de l'assemblage : relancé, le
+    // service ne ferait pas mieux.
+    let Ok(table) = parse_table(text.as_bytes()) else {
+        fail(b"client table refused, nothing served", EXIT_DEFINITIVE)
+    };
+    for client in &table {
+        let line = Line::new()
+            .text(b"ardoised: client ")
+            .decimal(client.caller)
+            .text(b" ")
+            .text(client.name)
+            .text(match client.space {
+                Space::Shared => b" shares home, private folder by handle".as_slice(),
+                Space::Private => b" in its private folder only",
+            });
+        if server.admit(client, now).is_err() {
+            line.say();
+            fail(b"private folder refused, nothing served", EXIT_DEFINITIVE);
+        }
+        line.say();
+        for file in &client.adopt {
+            let said = match server.adopt(client.caller, file, now) {
+                Ok(Adoption::Absent) => continue,
+                Ok(Adoption::Moved) => b" moved to its private folder".as_slice(),
+                Ok(Adoption::Kept) => b" left in home, its private folder already holds one",
+                Err(_) => b" left in home, not movable",
+            };
+            Line::new()
+                .text(b"ardoised: ")
+                .text(client.name)
+                .text(b": home/")
+                .text(file)
+                .text(said)
+                .say();
+        }
+    }
+    // Dossiers faits et fichiers repris : durables avant toute demande.
+    if server.commit().is_err() {
+        fail(b"private folders not committed", EXIT_VOLUME);
+    }
+    Line::new()
+        .text(b"ardoised: serving ")
+        .decimal(u64::try_from(table.len()).unwrap_or(u64::MAX))
+        .text(b" clients of the table, private folders under prive/")
+        .say();
 }
 
 #[cfg(feature = "essai-mort")]
@@ -116,13 +189,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             allow_volatile: false,
             max_pending: PENDING_BYTES,
         };
-        let mut server = Server::new(ArdoiseVolume::new(partition::volume(&buffer, now, options)));
-        if server.grant_others(b"home", true).is_err() {
-            fail(b"home not granted", EXIT_VOLUME);
-        }
-        server
+        Server::new(ArdoiseVolume::new(partition::volume(&buffer, now, options)))
     };
-    say(b"ardoised: serving home\n");
+    admit(&mut server, now);
 
     #[cfg(feature = "essai-mort")]
     let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);

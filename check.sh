@@ -106,7 +106,7 @@ if [[ "$MODE" != "--miri-only" ]]; then
         [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
         cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle \
             -p ardoise-blocs -p ardoise-disque -p ardoised -p ardoise-witness -p partition-witness \
-            -p ext4d -p ext4-witness -p subtree-witness -p subtree-child -- --check
+            -p ext4d -p ext4-witness -p subtree-witness -p subtree-child -p private-witness -- --check
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked --release --target x86_64-unknown-none --all-features -- -D warnings
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \

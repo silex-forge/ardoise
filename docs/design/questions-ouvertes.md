@@ -58,3 +58,24 @@ données divisé par deux à quatre en attendant.
 64 blocs (256 Kio) suffisent aux tests et aux vecteurs. Un volume réel a
 une réserve d'au moins 16 Mio. **Recommandation :** garder 64 pour les
 tests ; l'outil avertit sous 64 Mio. **Coût :** aucun.
+
+## QO-7 — Dossiers privés : chiffrement au repos et origine de la table
+
+Depuis 0.17.0, chaque service a son dossier privé (`prive/<nom>`), que nul
+autre client n'atteint par le protocole. Deux limites restent.
+**Au repos**, ses fichiers sont en clair : `ardoised`, et quiconque lit le
+disque (une autre machine, un autre système), les lisent ; les phrases
+Wi-Fi de `reseau` y sont donc protégées des autres services, pas d'un
+voleur du disque. **Recommandation :** les chiffrer avec Obsidienne (le
+coffre) et Onyx, quand ils existeront, par une clé que le service
+propriétaire obtient seul ; la place du chiffrement authentifié est
+réservée dans le format (jalon 3.9 de Silex). **La table** vient de
+l'assemblage à la construction (`ARDOISE_CLIENTS`) : elle doit être
+refaite du manifeste à chaque fois. La lire au démarrage dans le manifeste
+de l'image demanderait à `ardoised` la capacité `boot-image` (l'image
+entière, micrologiciels et réseau enregistré compris) et un lecteur du
+format binaire du manifeste de la même version que l'`init` qui tourne :
+écarté pour 0.17.0. **Recommandation :** que Basalte donne un jour au
+service, dans son bloc de départ, le nom de chaque client de son point de
+réception ; la table n'aurait plus que les espaces. **Coût :** aucun pour
+le format.

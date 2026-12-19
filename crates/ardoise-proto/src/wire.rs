@@ -23,6 +23,7 @@ const SYNC: u64 = 11;
 const READ_LINK: u64 = 12;
 const DERIVE: u64 = 13;
 const RELEASE: u64 = 14;
+const PRIVATE: u64 = 15;
 
 /// Une demande d'un client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +121,14 @@ pub enum Request<'a> {
     /// L'appelant, qui tient une poignée dérivée, y renonce : elle et
     /// celles qui en sont dérivées cessent partout de servir.
     Release,
+    /// Une poignée d'accès neuve, bornée au dossier privé de l'appelant
+    /// (0.17.0) : celui que le service lui associe, que lui seul atteint.
+    /// Rien ne le nomme : le service le déduit de l'appelant. La réponse
+    /// porte la poignée, comme pour [`Request::Derive`].
+    Private {
+        /// Écriture demandée.
+        write: bool,
+    },
 }
 
 /// Forme de la réponse qu'une demande attend.
@@ -211,7 +220,7 @@ impl<'a> Request<'a> {
             Self::List { .. } => Expect::Entry,
             Self::Stat { .. } | Self::StatPath { .. } => Expect::Meta,
             Self::Sync => Expect::Synced,
-            Self::Derive { .. } => Expect::Derived,
+            Self::Derive { .. } | Self::Private { .. } => Expect::Derived,
             Self::Release
             | Self::Close { .. }
             | Self::Truncate { .. }
@@ -270,6 +279,7 @@ impl<'a> Request<'a> {
                 ([DERIVE, u64::from(*write), 0, 0], fill(out, &[path])?)
             }
             Self::Release => ([RELEASE, 0, 0, 0], 0),
+            Self::Private { write } => ([PRIVATE, u64::from(*write), 0, 0], 0),
         })
     }
 
@@ -401,6 +411,16 @@ impl<'a> Request<'a> {
                 zero(&[a, b, c])?;
                 empty(data)?;
                 Ok(Self::Release)
+            }
+            PRIVATE => {
+                zero(&[b, c])?;
+                empty(data)?;
+                let write = match a {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Status::BadRequest),
+                };
+                Ok(Self::Private { write })
             }
             _ => Err(Status::BadRequest),
         }

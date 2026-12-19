@@ -511,6 +511,25 @@ fn a_derivation_without_its_handle_or_with_one_too_many_is_refused() {
     assert!(sent(&mut c).is_empty());
 }
 
+#[test]
+fn the_private_directory_comes_as_a_handle() {
+    let mut c = client(&[([0, 1, 0, 0], b"")]);
+    c.link_mut().given = Some(43);
+    assert_eq!(c.private(true), Ok(43));
+    assert_eq!(sent(&mut c), [([15, 1, 0, 0], vec![])]);
+    assert_eq!(c.link_mut().taking, [true]);
+    // Refusé (pas de dossier privé, poignée dérivée…) : la poignée jointe
+    // quand même est rendue pour être fermée.
+    let mut c = client(&[([14, 0, 0, 0], b"")]);
+    c.link_mut().given = Some(9);
+    assert_eq!(c.private(false), Err(Error::Refused(Status::Denied)));
+    assert_eq!(c.link_mut().discarded, [9]);
+    assert_eq!(sent(&mut c), [([15, 0, 0, 0], vec![])]);
+    // Annoncée mais absente : défaillant.
+    let mut c = client(&[([0, 1, 0, 0], b"")]);
+    assert_eq!(c.private(true), Err(Error::Malformed));
+}
+
 /// Un transport qui ne reçoit jamais de poignée : seulement `call`.
 struct Plain;
 
