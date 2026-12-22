@@ -115,6 +115,8 @@ fn requests() -> Vec<Request<'static>> {
             to_offset: 0,
             len: 77,
         },
+        Request::RemoveTree { path: b"a/b" },
+        Request::Version { handle: h(3) },
     ]
 }
 
@@ -159,6 +161,8 @@ fn every_request_expects_its_reply() {
         Expect::Derived,
         Expect::Space,
         Expect::Copied,
+        Expect::Done,
+        Expect::Version,
     ];
     let got: Vec<Expect> = requests().iter().map(Request::expect).collect();
     assert_eq!(got, expected);
@@ -323,7 +327,7 @@ fn every_field_of_a_request_is_checked() {
         let (words, len) = request.encode(&mut data).unwrap();
         // Opération inconnue, ou bits hauts.
         refused(&request, 0, 0, Status::BadRequest);
-        refused(&request, 0, 24, Status::BadRequest);
+        refused(&request, 0, 26, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 8, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 63, Status::BadRequest);
         // Un mot inutilisé doit être nul.
@@ -467,12 +471,14 @@ fn uses(request: &Request<'_>, word: usize) -> bool {
         Request::List { .. } | Request::Stat { .. } | Request::StatPath { .. } => word <= 2,
         Request::Copy { .. } => true,
         Request::Read { .. } => true,
+        Request::Version { .. } => word == 1,
         Request::Write { .. } | Request::Truncate { .. } | Request::Rename { .. } => word <= 2,
         Request::Unlock { .. } | Request::ChangePassphrase { .. } | Request::Rotate { .. } => {
             word == 1
         }
         Request::MakeDir { .. }
         | Request::Remove { .. }
+        | Request::RemoveTree { .. }
         | Request::Sync
         | Request::ReadLink { .. }
         | Request::Release
@@ -527,6 +533,7 @@ fn replies() -> Vec<(Expect, Reply<'static>)> {
         (Expect::Entry, Reply::End),
         (Expect::Meta, Reply::Meta(meta(Kind::File))),
         (Expect::Synced, Reply::Synced { generation: 9 }),
+        (Expect::Version, Reply::Version(u64::MAX)),
         (Expect::Derived, Reply::Derived),
         (
             Expect::DatedEntry,
@@ -848,8 +855,8 @@ fn the_private_directory_is_operation_fifteen() {
         Request::decode([15, 0, 0, 0], b".."),
         Err(Status::BadRequest)
     );
-    // Au-delà des demandes connues (1 à 23, 0.20.0) : toujours inconnu.
-    assert_eq!(Request::decode([24, 0, 0, 0], b""), Err(Status::BadRequest));
+    // Au-delà des demandes connues (1 à 25, 0.21.0) : toujours inconnu.
+    assert_eq!(Request::decode([26, 0, 0, 0], b""), Err(Status::BadRequest));
 }
 
 #[test]

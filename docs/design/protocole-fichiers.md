@@ -248,6 +248,8 @@ absente, sinon `BadRequest`.
 | 21 | verrouiller | | | | | fait |
 | 22 | espace (0.20.0) | | | | | espace |
 | 23 | copier (0.20.0) | poignée source | poignée destination | longueur, 1 à 1 Mio | décalage source, décalage destination (16 octets LE) | copié |
+| 24 | supprimer un arbre (0.21.0) | | | | chemin non vide | fait |
+| 25 | version d'un dossier (0.21.0) | poignée d'un dossier | | | | version |
 
 Drapeaux d'ouverture : `CREATE` 1, `EXCLUSIVE` 2, `TRUNCATE` 4,
 `DIRECTORY` 8, `WRITE` 16. `DIRECTORY` s'emploie seul (ouvrir un dossier
@@ -259,11 +261,16 @@ ne vide rien.
 Lire rend moins d'octets que demandé à la fin du fichier seulement. Écrire
 écrit tout ou rien ; `décalage + longueur` tient dans 64 bits (`TooLarge`).
 
-Lister rend l'entrée dont le nom suit, dans l'ordre des octets, le nom
-donné : le client repasse le dernier nom reçu. Le parcours n'a donc pas
-d'état chez le service, survit aux créations et suppressions faites entre
-deux appels, et avance toujours (le client refuse un nom qui ne suit pas
-le précédent).
+Lister rend l'entrée qui suit le nom donné : le client repasse le dernier
+nom reçu. Le parcours n'a donc pas d'état chez le service, survit aux
+créations et suppressions faites entre deux appels, et rend chaque entrée
+une fois. L'ordre est celui des octets du nom dans un dossier en clair ;
+dans un dossier aux **noms chiffrés** (0.21.0), celui de leur hachage à
+clé, stable tant que la clé ne tourne pas : **trier pour l'affichage
+revient au client**. Le client refuse un nom vide ou égal au nom donné
+(avant 0.21.0, il exigeait un nom plus grand). Verrouillé, lister un
+dossier aux noms chiffrés, y chercher, y créer, y retirer ou y renommer
+rend `Locked`, sans rien révéler.
 
 Lister et métadonnées **datés** (mot 2 = 1, 0.20.0) : la réponse porte la
 création et la modification (§ 4) ; mot 2 = 0 garde la forme d'avant, que
@@ -297,6 +304,38 @@ client ; annuler, c'est cesser d'appeler.
 Renommer déplace dans le sous-arbre du client ; les deux chemins tiennent
 ensemble dans 256 octets. Supprimer retire un fichier, ou un dossier vide.
 
+**Supprimer un arbre** (0.21.0, demande 7 de l'explorateur) : retire un
+fichier, ou un dossier avec tout ce qu'il contient. Le dossier est
+d'abord renommé, dans son parent, sous un nom tu (`.~sfs-` suivi de son
+identifiant en 16 chiffres hexadécimaux, `TREE_PREFIX`) : **une**
+modification du volume, donc pour tout autre client l'arbre disparaît
+d'un coup, et une validation le garde entier ou disparu. Le service le
+vide ensuite, des feuilles vers lui, par des suppressions ordinaires,
+validant en route quand sa mémoire en attente est pleine. Coupé pendant
+le vidage (service tué, courant), il reste un dossier tu, à moitié vide,
+que le **listage suivant** du parent finit de vider, comme les restes de
+remplacement. Le nom `.~sfs-…` est réservé, comme le suffixe `.~sfs`.
+Quota et espace reviennent au compte. Une réponse refusée en route
+(`Io`, `Locked`…) laisse le dossier tu ; il sera fini plus tard. Le
+service ne sert personne d'autre pendant le vidage (un fil) : un arbre de
+cent mille fichiers fait attendre les autres clients le temps de cent
+mille suppressions.
+
+**Version d'un dossier** (0.21.0, demande 8 de l'explorateur) : un nombre
+qui change dès qu'une entrée du dossier est créée, retirée, renommée (au
+départ comme à l'arrivée), écrite, taillée ou copiée par n'importe quel
+client, et qui ne change pas sinon. Un explorateur le demande à
+intervalles (un aller-retour, aucune lecture du volume) et ne relit le
+dossier que s'il a changé. Le nombre ne se compare qu'à lui-même : il est
+tenu en mémoire par le service, change à son redémarrage, au
+verrouillage, au déverrouillage et à l'activation, et quand plus de
+4 096 dossiers ont changé depuis le dernier oubli (alors tous changent
+une fois). Il peut donc changer sans modification, jamais rester égal
+après une modification faite par ce service. Pas de flux d'événements :
+une file par client aurait demandé de la mémoire et un mécanisme de
+réveil, et un nombre suffit pour se rafraîchir. Poignée d'un fichier :
+`NotADirectory`.
+
 Lire un lien rend sa cible telle qu'elle est rangée, sans l'interpréter ni
 la suivre : ce qu'elle désigne se rouvre par un chemin, que le service
 confine comme tout autre. Une cible de plus de 256 octets est refusée
@@ -328,6 +367,7 @@ aucune donnée ; **un refus est sans effet**.
 | métadonnées datées (0.20.0) | genre + taille × 256 | création | modification | |
 | espace (0.20.0) | taille du volume (octets) | libre (octets) | | limite, usage, limite d'objets, objets (4 × 8 octets LE) |
 | copié (0.20.0) | nombre, 0 à 1 Mio | | | |
+| version (0.21.0) | le nombre (64 bits) | | | |
 | synchronisé | génération | | | |
 | dérivé | 1 (une poignée jointe) | | | |
 
@@ -365,7 +405,7 @@ précéder la création si l'horloge a reculé. Pas de date d'accès.
 | 18 | `InvalidMove` | dossier déplacé dans son sous-arbre, ou vers un autre domaine |
 | 19 | `NotALink` | un lien symbolique était attendu |
 | 20 | `Unsupported` | le volume (étranger) porte ce que le service ne sait pas lire ; ou volume en clair pour une demande de clés |
-| 21 | `Locked` | contenu chiffré, volume verrouillé (0.19.0) |
+| 21 | `Locked` | contenu chiffré, volume verrouillé (0.19.0) ; ou dossier aux noms chiffrés (0.21.0) |
 | 22 | `BadSecret` | le secret n'ouvre aucun emplacement de clé |
 | 23 | `NoEntropy` | pas d'aléa : rien de chiffré ne s'écrit (rien n'est perdu, le service reste inscriptible) |
 | 24 | `Integrity` | contenu chiffré modifié ou déplacé : refusé, rien n'en est rendu |

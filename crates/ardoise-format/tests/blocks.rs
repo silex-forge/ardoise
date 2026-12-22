@@ -918,10 +918,11 @@ fn space_map_radix_children_and_equal_birth() {
 
 /// Réservation du chiffrement des noms (5.13) : la longueur d'un nom tient
 /// sur 16 bits pour qu'un nom chiffré et rempli (jusqu'à 312 octets) entre
-/// dans une entrée ; en v2, tout nom stocké de plus de 255 octets, et tout
-/// dossier marqué chiffré, est refusé.
+/// dans une entrée. Depuis 0.21.0, un nom stocké de plus de 255 octets
+/// n'est accepté que de la forme d'un nom chiffré (88 à 312 octets, au pas
+/// de 32), et un dossier marqué chiffré porte son nonce.
 #[test]
-fn encrypted_name_reservations_are_refused_in_v2() {
+fn encrypted_name_reservations_take_only_their_shape() {
     // Longueur sur 16 bits, petit-boutiste, dans les feuilles et les
     // nœuds internes.
     let leaf = DirNode::Leaf(vec![entry("ab", 16)]);
@@ -940,9 +941,9 @@ fn encrypted_name_reservations_are_refused_in_v2() {
     assert_eq!(bi[34], b'a');
     assert_eq!(&bi[35..37], &9u64.to_le_bytes()[..2]);
     assert_eq!(DirNode::decode(&bi).unwrap().1, inner);
-    // 256 et 312 octets (la place d'un nom chiffré de 255 octets) : place
-    // réservée, refusée en v2, à l'écriture comme à la lecture.
-    for len in [256usize, 312] {
+    // 256 et 313 octets : ni un nom clair ni la forme d'un nom chiffré,
+    // refusés à l'écriture comme à la lecture.
+    for len in [256usize, 313] {
         let long = DirNode::Leaf(vec![DirEntry {
             name: vec![b'a'; len],
             object: 16,
@@ -961,7 +962,8 @@ fn encrypted_name_reservations_are_refused_in_v2() {
     let mut raw = b;
     raw[41..43].copy_from_slice(&u16::MAX.to_le_bytes());
     assert!(DirNode::decode(&raw).is_err());
-    // Dossier marqué chiffré (drapeau 0 du nœud, noms chiffrés) : refusé.
+    // Dossier marqué chiffré (drapeau 0 du nœud, noms chiffrés) sans
+    // nonce : refusé.
     let mut d = file_node(0, NodeContent::Directory(None));
     d.kind = ObjectKind::Directory;
     let mut nb = d.encode().unwrap();

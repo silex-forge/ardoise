@@ -142,6 +142,8 @@ La place des noms chiffrés est réservée (312 octets). **Recommandation :**
 
 À l'étape 1, les noms de `prive/*` restent en clair. Ce sont des noms fixés par les services (`.reseau`), pas des secrets.
 
+**Livré à l'étape 2 (0.21.0)** : voir §13.
+
 ### 4.3 Anti-retour : ce qu'on ne promet pas, et pourquoi
 
 Les pointeurs et les nœuds ne portent qu'une somme CRC32C, non authentifiée
@@ -280,7 +282,8 @@ Galet ne deviendra utile qu'avec l'écran de connexion (§5.4) ou avec un domain
 - la **table des domaines** : limites, usages, utilisateur, application, genre, algorithme, compte d'objets ;
 - la table des clés, sans rien de secret : sels, paramètres, enveloppes ;
 - tout le domaine 0 ;
-- à l'étape 1, les **noms** de `prive/*` et toute la **forme** : arborescence, nombre d'entrées, tailles, dates, genres, nombre et longueur des étendues.
+- à l'étape 1, les **noms** de `prive/*` et toute la **forme** : arborescence, nombre d'entrées, tailles, dates, genres, nombre et longueur des étendues ;
+- depuis l'étape 2 (§13), les noms des dossiers chiffrés ne sont plus en clair, mais la **forme** l'est toujours, avec la longueur approchée de chaque nom.
 
 **Hors d'Ardoise, toujours en clair :**
 - l'image de démarrage sur l'ESP, y compris l'entrée `reseau-wifi` d'une clé construite avec `SILEX_WIFI_RESEAU`. Ardoise n'y peut rien. **Proposé** : retirer cette option de construction dès que l'étape 1 est livrée ;
@@ -368,3 +371,116 @@ Les questions telles qu'elles étaient posées :
 - **Outil de l'hôte** : `ardoise mkfs --chiffre` (phrase sur l'entrée standard, clé de secours sur la sortie), `ardoise cat … --phrase | --secours`.
 - **Ce qui manque** : un service d'entropie du noyau (une seule source, l'instruction du processeur) ; la rotation par morceaux ; les noms et `home` (étape 2) ; un essai sur matériel réel.
 
+## 13. Ce que livre l'étape 2 (Ardoise 0.21.0)
+
+### 13.1 `home` chiffré
+
+Sur un volume chiffré, **chaque compte est créé chiffré**, y compris le
+compte commun de `home` (genre User), où vivent `home` et les dossiers
+privés des clients `partage` (le bureau). Verrouillé, `home` ne montre
+plus rien : ni noms, ni contenus ; ni créer, ni retirer, ni renommer
+(`Locked`).
+
+### 13.2 Noms chiffrés (construction E d'Onyx)
+
+Un dossier qui porte le drapeau `ENCRYPTED` et un nonce d'objet non nul a
+des **noms scellés**. Tout dossier créé dans un domaine chiffré en reçoit
+un. Un nom stocké :
+
+| Octets | Contenu |
+|---|---|
+| 16 | hachage à clé du nom clair (HKDF-SHA-512, « ardoise.name-hash.v1 ») |
+| 24 | nonce, tiré de l'aléa à chaque scellement |
+| 32 à 256 | nom clair, bourré de zéros au multiple de 32 |
+| 16 | étiquette XChaCha20-Poly1305 |
+
+Soit 88 à 312 octets, par pas de 32 (la place réservée en 0.19.0).
+
+- **Clé** : une par dossier, HKDF-SHA-512 (« ardoise.names-key.v1 ») de la
+  clé du domaine, salée par l'UUID du volume, liée au nonce du dossier.
+- **Données associées** : UUID, domaine, dossier, objet désigné, genre et
+  hachage. Un nom copié vers une autre entrée, un autre dossier ou un
+  autre volume est refusé (`Integrity`), sans panique ; un bourrage non
+  minimal ou un hachage qui ne correspond pas au nom ouvert aussi.
+- **Aucune primitive nouvelle** : HKDF et l'AEAD d'Onyx déjà employés.
+
+**Déverrouillé, rien ne change pour un client** :
+- chercher un nom : une descente vers son hachage, puis l'ouverture des
+  quelques entrées de même hachage ;
+- lister : les noms viennent dans l'**ordre des hachages** (stable tant que
+  la clé ne tourne pas), et un parcours se reprend par le dernier nom
+  clair rendu ; un nom retiré entre deux pages reprend après son hachage ;
+- **trier** (par nom, taille, date) revient au client, comme la
+  **recherche par nom**, qui filtre une liste déjà ouverte ;
+- le client du protocole n'exige plus que les noms croissent, seulement
+  qu'un nom rendu ne soit ni vide ni celui donné.
+
+**Verrouillé, aucun nom n'est rendu** : lister, chercher, créer, retirer et
+renommer dans un dossier aux noms chiffrés rendent `Locked`, avant toute
+lecture des noms. `check` vérifie sans clé la forme de chaque nom stocké,
+leur ordre et leur nombre.
+
+**Déplacements** : un dossier vide qui entre dans un domaine chiffré reçoit
+un nonce ; un dossier vide qui en sort le perd ; un dossier non vide aux
+noms scellés ne sort pas vers un domaine en clair (`CrossDomain`) ; un
+dossier non vide en clair qui entre garde ses noms clairs (rien n'est
+réécrit en route).
+
+**Rotation** : les noms de chaque dossier scellé sont ouverts sous
+l'ancienne clé et rescellés sous la neuve, dans la même génération que le
+contenu.
+
+### 13.3 Ce qui reste visible sans clé
+
+- la **forme** : arborescence, genres, nombre d'entrées de chaque dossier ;
+- les **tailles exactes** des fichiers, et le nombre et la longueur des
+  étendues ;
+- la **longueur approchée de chaque nom** : sa tranche de 32 octets
+  (1 à 32, 33 à 64… 225 à 255) ;
+- les **dates** de création et de modification, **en clair**, choisi pour
+  quatre raisons :
+  1. l'en-tête du nœud n'est pas authentifié (§4.3) : chiffrer les dates
+     sans les lier ne protégerait que leur lecture, pas leur valeur ;
+  2. les sceller demanderait un nouveau format de nœud, alors que les
+     tailles, plus parlantes, restent visibles ;
+  3. `check` et la reprise des volumes d'avant les dates les lisent sans
+     clé ;
+  4. un attaquant qui lit le disque deux fois voit de toute façon quels
+     blocs ont changé.
+- l'usage de chaque domaine (octets, objets) dans la table des domaines ;
+- l'égalité de deux noms n'est **pas** visible : le hachage est lié au
+  dossier, et le nonce change à chaque scellement.
+
+Le **retour arrière** hors ligne reste accepté (§4.3) : une image ancienne
+entière se monte et ses noms s'ouvrent. Un essai l'affirme.
+
+### 13.4 Volumes 0.19 et 0.20
+
+Le chemin soigné est le **volume chiffré neuf** (décision du §11 :
+reformater la partition d'essai). Sur un volume chiffré d'avant, rien
+n'est réécrit :
+
+- `home` y reste un compte en clair (comptes existants gardés tels quels),
+  avec ses noms et contenus en clair ;
+- les dossiers privés `prive/*` déjà créés gardent leurs **noms en clair**
+  (dossiers non vides : pas de réécriture en route) ; leur contenu reste
+  chiffré comme avant ;
+- les **blocs libres** gardent ce qu'on y a écrit en clair avant, jusqu'à
+  leur réemploi.
+
+Pour tout avoir sous clé : **réactiver**, ce qui reformate la partition
+(chaque bloc remis à zéro, §12). Les réseaux sont à ressaisir.
+
+### 13.5 Essais
+
+| Propriété | Essai |
+|---|---|
+| Confidentialité des noms | `noms::confidentiality_no_name_of_a_sealed_dir_reaches_the_image` : noms absents de l'image, témoin clair présent ; scénario Silex `chiffre` : `.reseau` et `grand.bin` absents de la partition |
+| Liaison | `a_name_bound_to_another_object_or_kind_is_refused`, `a_name_copied_into_another_dir_is_refused`, `a_sealed_name_opens_only_for_its_dir_object_and_kind` |
+| Authenticité | `a_flipped_bit_anywhere_in_a_stored_name_is_refused` (chaque bit, aussi après relecture) ; `a_forged_name_is_refused_without_panic` (sous Miri) |
+| Verrouillé | `noms` : aucun nom rendu, `check` sain ; `ardoise-serve` : `home` et `prive` muets (`Locked`) ; `chiffrement` : créer, retirer, renommer refusés, rien en attente |
+| Sans aléa | aucun nom scellé, image identique à l'octet |
+| Usage déverrouillé | 150 fichiers : chercher, renommer, remplacer, déplacer, retirer, pages, relecture, `check` ; 40 noms listés par le client, chacun une fois, y compris en retirant pendant le parcours |
+| Rotation | chaque nom rescellé : la clé neuve les ouvre, l'ancienne phrase n'ouvre plus rien ; l'image d'avant garde ses noms sous l'ancienne clé |
+| Limites | `limits_shape_sizes_and_dates_stay_visible_and_rollback_is_accepted` : taille, dates, forme et nombre d'entrées visibles, retour arrière accepté, l'ancien nom rendu ; `a_sealed_name_shows_only_its_length_bucket` : la tranche de 32 octets visible, deux scellements du même nom distincts hors hachage |
+| Lecteur indépendant | `outils/lire.py` vérifie sans clé la forme des noms scellés et liste le dossier `chiffre`, à l'identique d'Ardoise sur le corpus |

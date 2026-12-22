@@ -1,6 +1,8 @@
 //! Outils communs des tests du cœur.
 #![allow(dead_code)]
 
+pub mod chiffre;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 

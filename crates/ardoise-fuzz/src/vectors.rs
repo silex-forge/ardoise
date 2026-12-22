@@ -120,6 +120,12 @@ fn walk<D: BlockDevice>(
             let path = format!("{prefix}{}", String::from_utf8_lossy(&e.name));
             let st = fs.stat(e.object, b)?;
             if st.kind == ardoise_format::ObjectKind::Directory {
+                // Noms scellés et sans clé (0.21.0) : listé sans ses
+                // entrées.
+                if fs.list(e.object, None, 1, b) == Err(Error::Locked) {
+                    out.push_str(&format!("{path}/\td\t{}\tchiffre\n", st.size));
+                    continue;
+                }
                 out.push_str(&format!("{path}/\td\t{}\t-\n", st.size));
                 walk(fs, &format!("{path}/"), e.object, depth + 1, b, out)?;
             } else {

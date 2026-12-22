@@ -286,5 +286,5 @@ fn copy_is_operation_twenty_three() {
 
 #[test]
 fn an_unknown_operation_is_refused() {
-    assert_eq!(Request::decode([24, 0, 0, 0], &[]), Err(Status::BadRequest));
+    assert_eq!(Request::decode([26, 0, 0, 0], &[]), Err(Status::BadRequest));
 }

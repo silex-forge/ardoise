@@ -285,11 +285,14 @@ fn a_listing_walks_forward_only() {
         ]
     );
 
-    // Un service qui rend le même nom, ou un nom d'avant, ferait tourner
-    // un parcours sans fin : refusé.
+    // Un service qui rend le même nom ferait tourner un parcours sans
+    // fin : refusé. Un nom « d'avant » dans l'ordre des octets est
+    // accepté : un dossier aux noms chiffrés suit l'ordre de leur hachage
+    // (0.21.0).
     let mut c = client(&[([0, 1, 0, 0], b"b"), ([0, 1, 0, 0], b"a")]);
     assert_eq!(c.next_entry(h(2), b"b", &mut name), Err(Error::Malformed));
-    assert_eq!(c.next_entry(h(2), b"b", &mut name), Err(Error::Malformed));
+    let back = c.next_entry(h(2), b"b", &mut name).unwrap().unwrap();
+    assert_eq!(&name[..back.len], b"a");
     // Le nom le plus long tient.
     let long = [b'n'; NAME_MAX];
     let mut c = client(&[([0, 1, 0, 0], &long)]);

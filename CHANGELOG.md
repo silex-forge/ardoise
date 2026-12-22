@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.21.0 — 2026-12-22 · « Les noms sous clé »
+
+**Étape 2 du chiffrement au repos, et deux demandes de l'explorateur. Format : un dossier peut porter le drapeau `ENCRYPTED` (noms scellés), sous le bit incompatible 0 déjà posé. Protocole : demandes 24 et 25, réponse « version ».**
+
+- **`home` chiffré** : sur un volume chiffré, chaque compte qu'`ardoised` crée l'est, y compris le compte commun de `home` (et le dossier privé du bureau). Verrouillé, `home` ne montre ni noms ni contenus, et rien n'y est créé, retiré ni renommé (`Locked`).
+- **Noms chiffrés** (note, §13) :
+  - Un dossier créé dans un domaine chiffré a des noms scellés : hachage à clé de 16 octets du nom clair (recherche), nonce de 24 octets tiré de l'aléa, nom bourré au multiple de 32, étiquette XChaCha20-Poly1305. Soit 88 à 312 octets, la place réservée en 0.19.0.
+  - Clé des noms par dossier (HKDF-SHA-512 de la clé du domaine, liée au nonce du dossier) ; données associées : UUID, domaine, dossier, objet, genre, hachage. Aucune primitive nouvelle.
+  - Un nom recopié ailleurs, un bit changé, un bourrage non minimal ou un hachage qui ne correspond pas : `Integrity`, sans panique.
+  - Déverrouillé : chercher, créer, renommer, remplacer, déplacer et retirer comme dans un dossier en clair. Lister suit l'ordre des hachages, repris par le dernier nom clair rendu ; le tri revient à l'affichage.
+  - Verrouillé : aucun nom rendu ; `check` vérifie sans clé la forme, l'ordre et le nombre des noms stockés.
+  - Rotation : les noms de chaque dossier scellé sont rescellés sous la clé neuve, dans la même génération que le contenu.
+  - Déplacements : un dossier vide reçoit ou perd son nonce en changeant de domaine ; un dossier non vide aux noms scellés ne sort pas vers un domaine en clair (`CrossDomain`).
+- **Ce qui reste visible sans clé**, affirmé par des essais : la forme, le nombre d'entrées, les tailles exactes, les dates (en clair : l'en-tête n'est pas authentifié, les sceller voudrait un nouveau format pour peu de gain tant que les tailles se voient, et `check` les lit sans clé), la longueur de chaque nom à 32 octets près. Le retour arrière hors ligne reste accepté.
+- **Volumes chiffrés d'avant** : rien n'est réécrit. `home` y reste en clair, comme les noms des dossiers privés existants, et les blocs libres gardent ce qui y fut écrit en clair. Réactiver reformate la partition (chemin décidé).
+- **Le client ne vérifie plus que les noms d'un listage croissent**, seulement qu'un nom rendu n'est ni vide ni celui donné : l'ordre d'un dossier aux noms chiffrés est celui des hachages.
+- **Supprimer un arbre** (demande 24, `Client::remove_tree`, demande 7 de l'explorateur) : le dossier est renommé dans son parent sous un nom tu (`.~sfs-<identifiant>`, `TREE_PREFIX`, réservé), en une modification, puis vidé par le service, des feuilles vers lui, en validant en route. Une coupure laisse un reste tu que le listage suivant finit de vider. Un fichier est simplement supprimé.
+- **Version d'un dossier** (demande 25, `Client::version`, demande 8 de l'explorateur) : un nombre en mémoire, qui change à chaque création, suppression, renommage (des deux côtés), écriture, troncature ou copie d'une de ses entrées, et à chaque changement d'état des clés. Un explorateur l'interroge et ne relit le dossier que s'il a changé. Pas de flux d'événements, aucune capacité de Basalte.
+- **Lecteur indépendant** (`outils/lire.py`) : accepte un dossier scellé, vérifie la forme de ses noms et le liste `chiffre`, comme la liste de référence d'Ardoise verrouillé.
+- **Outil** : `ardoise cat` dit « contenu ou noms chiffrés, volume verrouillé ».
+- **Scénario `chiffre`** : les noms `.reseau` et `grand.bin` sont absents de la partition.
+- **Miri** (plafonds inchangés : 720 s par tranche et 180 s par essai en local, 1 080 et 300 en CI) :
+  - Durées par tranche de la porte finale (3 cœurs, charge 6 à 8, d'autres Miri et des mutations sur la machine) : format 35 s, cœur 201 et 182 s, protocole 18 s, service 203, 176 et 168 s, disque 83 s. En 0.20.1, à charge 7 : 34, 191 / 172, 19, 123 / 146 / 178, 76 s.
+  - Les essais neufs du service pesaient trop sous Miri à la première porte : 141 s pour l'arbre sous une borne de mémoire serrée, 91 s pour l'arbre entier, 50 s pour le reste coupé, 45 s pour la table des versions pleine (service : 268, 213 et 185 s). Ils sont allégés sous Miri seulement : moins de fichiers, table de 64 dossiers au lieu de 4 096. Les vérifications restent les mêmes. Résultat : 65 s et 35 s au plus.
+  - 347 essais sous Miri ; les essais de noms qui demandent Argon2id en sont exclus, comme ceux de l'étape 1. Le scellement et l'ouverture des noms, eux, y passent, dont un nom forgé refusé sans panique.
+- **Code** : la lecture de l'écrivain passe dans `write/lecture.rs` (moteur d'écriture : 2 436 lignes, plafond 2 600 inchangé) ; nouveaux `noms.rs` (cœur) et `versions.rs` (service).
+
 ## 0.20.1 — 2026-12-22 · « Miri dans les temps »
 
 **Aucun changement de format, de protocole ni de comportement. La 0.19.0 et la 0.20.0 ne sont pas taguées : la release 0.20.1 reprend les trois entrées.**

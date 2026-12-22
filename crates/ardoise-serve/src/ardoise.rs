@@ -280,15 +280,22 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             lifted = self.record(found)?.limit == u64::MAX;
             found
         } else {
-            // Un compte gardé (`prive`) d'un volume chiffré est chiffré
-            // (étape 1, 0.19.0).
+            // Tout compte d'un volume chiffré est chiffré : le compte gardé
+            // de chaque client `prive` (étape 1, 0.19.0), et le compte
+            // commun de `home` et des dossiers privés des clients `partage`
+            // (étape 2, 0.21.0), noms compris. Un compte déjà fait garde
+            // son état : celui de `home` d'un volume 0.19 ou 0.20 reste en
+            // clair (la note : reformater, pas convertir).
             let encrypted = self.key_state()? != KeyState::Clear;
-            match (guard, encrypted) {
-                (true, true) => self
-                    .fs
-                    .create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config),
-                (true, false) => self.fs.create_domain(u64::MAX, 0, 0, DomainKind::Config),
-                (false, _) => self.fs.create_domain(u64::MAX, 0, 0, DomainKind::User),
+            let kind = if guard {
+                DomainKind::Config
+            } else {
+                DomainKind::User
+            };
+            if encrypted {
+                self.fs.create_encrypted_domain(u64::MAX, 0, 0, kind)
+            } else {
+                self.fs.create_domain(u64::MAX, 0, 0, kind)
             }
             .map_err(status)?
         };

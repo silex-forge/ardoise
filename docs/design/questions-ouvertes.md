@@ -67,10 +67,14 @@ autre client n'atteint par le protocole. Deux limites restent.
 activé par le client des clés (le bureau), les fichiers des dossiers
 privés des clients `prive` sont chiffrés et authentifiés (XChaCha20-
 Poly1305, Onyx), sous une clé maîtresse que seule la phrase (Argon2id) ou
-la clé de secours ouvre ; un voleur du disque n'y lit que la forme (noms,
-tailles, dates). Restent ouverts : `ardoised` les lit en clair une fois
-déverrouillé (il les sert) ; le dossier privé d'un client `partage` et
-`home` sont en clair (étape 2) ; aucune clé par service (Obsidienne) ;
+la clé de secours ouvre. *Étape 2 en 0.21.0* : `home` (avec les dossiers
+privés des clients `partage`) est chiffré lui aussi, et les noms des
+dossiers chiffrés le sont ; un voleur du disque n'y lit que la forme
+(arborescence, nombre d'entrées, tailles, dates, longueur des noms à 32
+octets près). Restent ouverts : `ardoised` les lit en clair une fois
+déverrouillé (il les sert) ; un volume chiffré d'avant 0.21.0 garde
+`home` et les noms existants en clair (réactiver pour tout chiffrer) ;
+aucune clé par service (Obsidienne) ;
 une seule source d'aléa, l'instruction du processeur (pas de service
 d'entropie du noyau). Note : `2026-12-22-chiffrement-au-repos.md`. **La table** vient de
 l'assemblage à la construction (`ARDOISE_CLIENTS`) : elle doit être

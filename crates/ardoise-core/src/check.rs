@@ -37,6 +37,7 @@ use ardoise_format::{
     FIRST_USER_OBJECT, FormatError, KeyTable, MAX_DOMAINS, NodeContent, OBJ_DOMAINS, OBJ_KEYS,
     OBJ_ROOT, ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS, SlotKind,
     blocks_for, check_bitmap, check_domain, check_radix, positions, radix_capacity, radix_entry,
+    validate_stored_name,
 };
 use onyx_crypto::KdfParams;
 
@@ -443,7 +444,9 @@ fn dates_agree<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) {
 }
 
 /// Un fichier est chiffré si et seulement si son domaine chiffre (le
-/// domaine système jamais) ; un dossier ne l'est jamais (noms en clair).
+/// domaine système jamais) ; un dossier n'a de noms chiffrés (0.21.0) que
+/// dans un domaine qui chiffre, et peut y garder des noms clairs (dossier
+/// d'avant 0.21.0, ou rangé plein dans le domaine).
 fn cipher_agrees<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) {
     let Some(list) = c.domains.as_ref() else {
         return;
@@ -453,7 +456,13 @@ fn cipher_agrees<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) {
         .and_then(|i| list.get(i))
         .is_some_and(|d| d.key_version.is_some());
     let file = node.kind == ObjectKind::File && node.id >= FIRST_USER_OBJECT;
-    if node.object_nonce.is_some() != (domain && file) {
+    let sealed = node.object_nonce.is_some();
+    let bad = if file {
+        sealed != domain
+    } else {
+        sealed && !domain
+    };
+    if bad {
         c.error(corrupt(0, node.id)(FormatError::CipherMismatch));
     }
 }
@@ -684,10 +693,11 @@ fn directory<D: BlockDevice>(c: &mut Ctx<'_, D>, d: &DirRec) -> Result<(), Error
     let NodeContent::Directory(root) = node.content else {
         return Ok(());
     };
+    let sealed = node.object_nonce.is_some();
     let mut blocks = 1u64;
     let mut count = 0u64;
     if let Some(root) = root {
-        let r = dir_tree(c, &root, id, node.size, &mut count, &mut blocks);
+        let r = dir_tree(c, (&root, sealed), id, node.size, &mut count, &mut blocks);
         c.soft(r)?;
     }
     if count != node.size {
@@ -702,9 +712,11 @@ fn directory<D: BlockDevice>(c: &mut Ctx<'_, D>, d: &DirRec) -> Result<(), Error
 /// Nœud de dossier à visiter : pointeur, bornes basse et haute, clé exacte.
 type DirTask = (Pointer, Vec<u8>, Option<Vec<u8>>, bool);
 
+/// Sans clé, un nom chiffré ne se vérifie qu'en forme (`sealed`) : longueur
+/// d'un nom chiffré ; un nom clair, en entier.
 fn dir_tree<D: BlockDevice>(
     c: &mut Ctx<'_, D>,
-    root: &Pointer,
+    (root, sealed): (&Pointer, bool),
     id: u64,
     size: u64,
     count: &mut u64,
@@ -738,6 +750,7 @@ fn dir_tree<D: BlockDevice>(
                 let keys: Vec<&[u8]> = list.iter().map(|e| e.name.as_slice()).collect();
                 check_bounds(&keys, lower.as_slice(), upper.as_deref(), exact).map_err(&bad)?;
                 for e in &list {
+                    validate_stored_name(&e.name, sealed).map_err(&bad)?;
                     *count = count.saturating_add(1);
                     if *count > size {
                         // Plus d'entrées que la taille annoncée : on s'arrête

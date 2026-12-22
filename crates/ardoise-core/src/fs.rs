@@ -752,7 +752,8 @@ impl<D: BlockDevice> Filesystem<D> {
         Ok(())
     }
 
-    /// Cherche `name` dans le dossier `dir`.
+    /// Cherche `name` dans le dossier `dir` ; dans un dossier aux noms
+    /// chiffrés, [`Error::Locked`] avant le déverrouillage.
     pub fn lookup(
         &self,
         dir: u64,
@@ -761,19 +762,20 @@ impl<D: BlockDevice> Filesystem<D> {
     ) -> Result<(u64, ObjectKind), Error> {
         validate_name(name).map_err(|_| Error::InvalidName)?;
         let node = self.node(dir, budget)?;
-        let NodeContent::Directory(root) = node.content else {
-            return Err(Error::NotADirectory);
+        let found = match self.names_of(&node)? {
+            Some(names) => crate::noms::find(&names, name, |after, max| {
+                self.list_raw(&node, Some(after), max, budget)
+            })?,
+            None => self.lookup_raw(&node, name, budget)?,
         };
-        let root = root.ok_or(Error::NotFound)?;
-        let (leaf, _) = self.dir_descend(dir, &root, name, budget)?;
-        leaf.iter()
-            .find(|e| e.name == name)
-            .map(|e| (e.object, e.kind))
-            .ok_or(Error::NotFound)
+        found.map(|e| (e.object, e.kind)).ok_or(Error::NotFound)
     }
 
     /// Entrées du dossier `dir` dont le nom suit `after` (toutes si `None`),
-    /// dans l'ordre des octets, au plus `max` (plafonné à [`MAX_LIST`]).
+    /// au plus `max` (plafonné à [`MAX_LIST`]) : dans l'ordre des octets,
+    /// ou, dans un dossier aux noms chiffrés, dans l'ordre de leurs
+    /// hachages ([`Error::Locked`] avant le déverrouillage : aucun nom ne
+    /// sort sans la clé).
     pub fn list(
         &self,
         dir: u64,
@@ -785,9 +787,59 @@ impl<D: BlockDevice> Filesystem<D> {
             validate_name(a).map_err(|_| Error::InvalidName)?;
         }
         let node = self.node(dir, budget)?;
-        let NodeContent::Directory(root) = node.content else {
+        match self.names_of(&node)? {
+            Some(names) => crate::noms::list(&names, after, max, |a, m| {
+                self.list_raw(&node, Some(a), m, budget)
+            }),
+            None => crate::noms::clear(dir, self.list_raw(&node, after, max, budget)?),
+        }
+    }
+
+    /// La clé des noms du dossier `node` s'ils sont chiffrés ;
+    /// [`Error::NotADirectory`], [`Error::Locked`].
+    pub(crate) fn names_of(
+        &self,
+        node: &ObjectNode,
+    ) -> Result<Option<crate::crypt::NameKey>, Error> {
+        if node.kind != ObjectKind::Directory {
+            return Err(Error::NotADirectory);
+        }
+        node.object_nonce
+            .map(|nonce| self.keyring()?.names(node.domain, node.id, &nonce))
+            .transpose()
+    }
+
+    /// L'entrée de nom stocké `name` du dossier `node`.
+    pub(crate) fn lookup_raw(
+        &self,
+        node: &ObjectNode,
+        name: &[u8],
+        budget: &mut Budget,
+    ) -> Result<Option<DirEntry>, Error> {
+        let NodeContent::Directory(root) = &node.content else {
             return Err(Error::NotADirectory);
         };
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let (leaf, _) = self.dir_descend(node.id, root, name, budget)?;
+        Ok(leaf.into_iter().find(|e| e.name == name))
+    }
+
+    /// Entrées stockées du dossier `node` de nom strictement supérieur à
+    /// `after` (toutes si `None` ou vide), au plus `max` (plafonné à
+    /// [`MAX_LIST`]), dans l'ordre des octets.
+    pub(crate) fn list_raw(
+        &self,
+        node: &ObjectNode,
+        after: Option<&[u8]>,
+        max: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<DirEntry>, Error> {
+        let NodeContent::Directory(root) = &node.content else {
+            return Err(Error::NotADirectory);
+        };
+        let after = after.filter(|a| !a.is_empty());
         let max = max.min(MAX_LIST);
         let mut out = Vec::new();
         let Some(root) = root else {
@@ -795,7 +847,7 @@ impl<D: BlockDevice> Filesystem<D> {
         };
         let mut key: Vec<u8> = after.map(<[u8]>::to_vec).unwrap_or_default();
         while out.len() < max {
-            let (leaf, upper) = self.dir_descend(dir, &root, &key, budget)?;
+            let (leaf, upper) = self.dir_descend(node.id, root, &key, budget)?;
             for e in leaf {
                 if out.len() < max && after.is_none_or(|a| e.name.as_slice() > a) {
                     out.push(e);

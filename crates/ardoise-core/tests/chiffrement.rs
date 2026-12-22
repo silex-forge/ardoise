@@ -7,154 +7,22 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation
 )]
 
-use std::cell::Cell;
+mod common;
+
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 use ardoise_core::{
-    BlockDevice, Budget, BuildOptions, CheckLimits, Dir, EntropySource, Error, Filesystem,
-    FsWriter, KeyState, MemDevice, RandomError, Secret, WriteOptions, build, check,
+    BlockDevice, Budget, CheckLimits, Error, Filesystem, FsWriter, KeyState, Secret, WriteOptions,
+    check,
 };
 use ardoise_format::{BLOCK_SIZE, DomainKind, OBJ_ROOT, ObjectKind};
-
-const PHRASE: &[u8] = b"phrase d'essai, publique";
-const OTHER: &[u8] = b"une autre phrase d'essai";
-
-/// Aléa des essais : SplitMix64 à graine fixée ; `alive` à faux, refuse.
-struct Fixed {
-    state: u64,
-    alive: Rc<Cell<bool>>,
-}
-
-impl EntropySource for Fixed {
-    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
-        if !self.alive.get() {
-            return Err(RandomError);
-        }
-        for chunk in out.chunks_mut(8) {
-            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
-        }
-        Ok(())
-    }
-}
-
-fn source(seed: u64) -> (Box<dyn EntropySource>, Rc<Cell<bool>>) {
-    let alive = Rc::new(Cell::new(true));
-    let s = Fixed {
-        state: seed,
-        alive: alive.clone(),
-    };
-    (Box::new(s), alive)
-}
-
-fn budget() -> Budget {
-    Budget::new(1 << 20)
-}
-
-fn blank(blocks: u64) -> MemDevice {
-    let mut dev = MemDevice::new(blocks);
-    let opts = BuildOptions {
-        total_blocks: blocks,
-        uuid: [7; 16],
-        time: 1_000,
-        reserved_blocks: None,
-    };
-    build(&mut dev, &Dir::new(), &opts).unwrap();
-    dev
-}
-
-fn mount(dev: MemDevice, seed: u64) -> FsWriter<MemDevice> {
-    mount_with(dev, seed, WriteOptions::default())
-}
-
-fn mount_with(dev: MemDevice, seed: u64, opts: WriteOptions) -> FsWriter<MemDevice> {
-    let mut w = FsWriter::mount(dev, opts).unwrap();
-    w.set_entropy(source(seed).0).unwrap();
-    w
-}
-
-/// Un volume activé, `prive` (domaine chiffré) et `home` (en clair) ; rend
-/// aussi la clé de secours.
-struct Vol {
-    w: FsWriter<MemDevice>,
-    recovery: [u8; 32],
-    prive: u64,
-    home: u64,
-}
-
-fn activated() -> Vol {
-    let mut w = mount(blank(2048), 1);
-    let recovery = w.activate(PHRASE).unwrap();
-    let b = &mut budget();
-    let prive = w
-        .create(OBJ_ROOT, b"prive", ObjectKind::Directory, b)
-        .unwrap();
-    let home = w
-        .create(OBJ_ROOT, b"home", ObjectKind::Directory, b)
-        .unwrap();
-    let d = w
-        .create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config)
-        .unwrap();
-    w.set_domain(prive, d, b).unwrap();
-    let h = w.create_domain(u64::MAX, 0, 0, DomainKind::User).unwrap();
-    w.set_domain(home, h, b).unwrap();
-    w.sync().unwrap();
-    Vol {
-        w,
-        recovery,
-        prive,
-        home,
-    }
-}
-
-fn put(w: &mut FsWriter<MemDevice>, dir: u64, name: &[u8], data: &[u8]) -> u64 {
-    let b = &mut budget();
-    let id = w.create(dir, name, ObjectKind::File, b).unwrap();
-    w.write_at(id, 0, data, b).unwrap();
-    id
-}
-
-fn read(fs: &Filesystem<MemDevice>, id: u64) -> Result<Vec<u8>, Error> {
-    let size = fs.stat(id, &mut budget())?.size;
-    let mut out = vec![0u8; size as usize];
-    let n = fs.read_at(id, 0, &mut out, &mut budget())?;
-    out.truncate(n);
-    Ok(out)
-}
-
-fn image(dev: &MemDevice) -> Vec<u8> {
-    dev.to_bytes()
-}
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
-/// Octets « aléatoires » publics, propres à un essai.
-fn witness(seed: u64, len: usize) -> Vec<u8> {
-    let mut out = vec![0u8; len];
-    Fixed {
-        state: seed,
-        alive: Rc::new(Cell::new(true)),
-    }
-    .fill(&mut out)
-    .unwrap();
-    out
-}
-
-fn reopen(w: FsWriter<MemDevice>) -> Filesystem<MemDevice> {
-    Filesystem::mount(w.into_device()).unwrap()
-}
+use common::chiffre::*;
 
 #[test]
 #[cfg_attr(
@@ -205,14 +73,14 @@ fn locked_volume_serves_the_clear_part_and_refuses_encrypted_content() {
     v.w.sync().unwrap();
     let mut fs = reopen(v.w);
     assert_eq!(fs.key_state().unwrap(), KeyState::Locked);
-    // Domaine en clair servi, forme du chiffré visible, contenu refusé.
+    // Domaine en clair servi, forme du chiffré visible, contenu refusé ;
+    // aucun nom ne sort d'un dossier aux noms chiffrés (0.21.0).
     assert_eq!(read(&fs, clear).unwrap(), b"lisible");
     assert_eq!(fs.stat(id, &mut budget()).unwrap().size, 5000);
-    assert!(
-        fs.list(v.prive, None, 8, &mut budget())
-            .unwrap()
-            .iter()
-            .any(|e| e.name == b"secret")
+    assert_eq!(fs.list(v.prive, None, 8, &mut budget()), Err(Error::Locked));
+    assert_eq!(
+        fs.lookup(v.prive, b"secret", &mut budget()),
+        Err(Error::Locked)
     );
     assert_eq!(read(&fs, id), Err(Error::Locked));
     // `check` vérifie tout sans clé.
@@ -224,6 +92,10 @@ fn locked_volume_serves_the_clear_part_and_refuses_encrypted_content() {
     fs.unlock(Secret::Passphrase(PHRASE)).unwrap();
     assert_eq!(fs.key_state().unwrap(), KeyState::Unlocked);
     assert_eq!(read(&fs, id).unwrap(), secret);
+    assert_eq!(
+        fs.lookup(v.prive, b"secret", &mut budget()),
+        Ok((id, ObjectKind::File))
+    );
     fs.lock();
     assert_eq!(read(&fs, id), Err(Error::Locked));
     fs.unlock(Secret::Recovery(&v.recovery)).unwrap();
@@ -259,7 +131,7 @@ fn locked_reading_stops_before_the_extent_tree() {
     miri,
     ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
 )]
-fn locked_writer_refuses_writes_but_removes_and_gives_the_quota_back() {
+fn locked_writer_refuses_everything_by_name_then_removes_once_unlocked() {
     let mut v = activated();
     let id = put(&mut v.w, v.prive, b"secret", &witness(31, 3 * BLOCK_SIZE));
     let inline = put(&mut v.w, v.prive, b"court", b"en ligne");
@@ -274,15 +146,26 @@ fn locked_writer_refuses_writes_but_removes_and_gives_the_quota_back() {
         Err(Error::Locked)
     );
     assert_eq!(w.read_at(id, 0, &mut [0; 4], b), Err(Error::Locked));
-    // Un dossier se crée (noms en clair à l'étape 1).
-    w.create(v.prive, b"sous", ObjectKind::Directory, b)
-        .unwrap();
+    // Noms chiffrés (0.21.0) : verrouillé, rien ne se crée, ne se retire
+    // ni ne se renomme, faute de pouvoir nommer.
+    assert_eq!(
+        w.create(v.prive, b"sous", ObjectKind::Directory, b),
+        Err(Error::Locked)
+    );
+    assert_eq!(w.remove(v.prive, b"secret", b), Err(Error::Locked));
+    assert_eq!(
+        w.rename((v.prive, b"secret"), (v.prive, b"autre"), false, b),
+        Err(Error::Locked)
+    );
+    assert!(!w.pending(), "aucun refus ne laisse de trace");
+    w.unlock(Secret::Passphrase(PHRASE)).unwrap();
     let before = w.domains()[domain as usize].usage;
     w.remove(v.prive, b"secret", b).unwrap();
     w.remove(v.prive, b"court", b).unwrap();
     w.sync().unwrap();
     let after = w.domains()[domain as usize].usage;
-    assert_eq!(before - after, 4 + 1, "quota rendu");
+    // Les deux fichiers (4 + 1 blocs) et la feuille du dossier, vidé.
+    assert_eq!(before - after, 4 + 1 + 1, "quota rendu");
     let _ = inline;
     let fs = reopen(w);
     assert!(check(&fs, &CheckLimits::default()).errors.is_empty());

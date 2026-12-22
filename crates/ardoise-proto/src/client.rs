@@ -9,6 +9,10 @@ use crate::{
 /// Ce que [`Client::replace`] ajoute au chemin pour nommer le fichier d'à
 /// côté où il écrit le nouveau contenu.
 pub const REPLACE_SUFFIX: &[u8] = b".~sfs";
+/// Début du nom tu sous lequel le service vide un dossier supprimé par
+/// [`Client::remove_tree`] (suivi de l'identifiant du dossier en
+/// hexadécimal) : un nom réservé, comme le suffixe du remplacement.
+pub const TREE_PREFIX: &[u8] = b".~sfs-";
 /// Plus long chemin que [`Client::replace`] accepte : lui et le chemin du
 /// fichier d'à côté tiennent ensemble dans les 256 octets d'un renommage.
 pub const REPLACE_PATH_MAX: usize = 125;
@@ -282,9 +286,16 @@ impl<L: Link> Client<L> {
     }
 
     /// L'entrée du dossier `dir` qui suit `after` (vide : la première),
-    /// son nom écrit dans `name` ; `None` après la dernière. Les entrées
-    /// viennent dans l'ordre des octets de leur nom : en repassant le nom
-    /// reçu, un parcours avance toujours, quoi que réponde le service.
+    /// son nom écrit dans `name` ; `None` après la dernière. En repassant
+    /// le nom reçu, un parcours rend chaque entrée une fois.
+    ///
+    /// L'ordre est celui des octets du nom dans un dossier en clair ; dans
+    /// un dossier aux noms chiffrés (0.21.0), celui de leur hachage à clé,
+    /// stable tant que la clé ne tourne pas. Le client ne vérifie donc plus
+    /// que les noms croissent, seulement qu'un nom rendu n'est ni vide ni
+    /// celui donné ; trier pour l'affichage revient à l'appelant, et un
+    /// parcours qui se méfie du service s'arrête au nombre d'entrées du
+    /// dossier (sa taille), avec une marge pour les ajouts concurrents.
     ///
     /// # Errors
     /// [`Status::BadHandle`], [`Status::NotADirectory`]…
@@ -301,7 +312,7 @@ impl<L: Link> Client<L> {
         };
         match self.exchange(&request)? {
             Reply::End => Ok(None),
-            Reply::DatedEntry { name: found, meta } if found > after => {
+            Reply::DatedEntry { name: found, meta } if !found.is_empty() && found != after => {
                 name.get_mut(..found.len())
                     .ok_or(Error::Malformed)?
                     .copy_from_slice(found);
@@ -515,6 +526,33 @@ impl<L: Link> Client<L> {
     /// [`Status::NotFound`], [`Status::NotEmpty`]…
     pub fn remove(&mut self, path: &[u8]) -> Result<(), Error<L::Error>> {
         self.perform(&Request::Remove { path })
+    }
+
+    /// Supprime `path` et tout ce qu'il contient (0.21.0) : pour les autres
+    /// clients, l'arbre disparaît d'un coup (renommé sous un nom tu, dans
+    /// la même génération), puis le service le vide par morceaux. Une
+    /// coupure en route laisse un reste tu, que le service finit de vider
+    /// au prochain listage du dossier. Un fichier est simplement supprimé.
+    ///
+    /// # Errors
+    /// [`Status::NotFound`], [`Status::Locked`]…
+    pub fn remove_tree(&mut self, path: &[u8]) -> Result<(), Error<L::Error>> {
+        self.perform(&Request::RemoveTree { path })
+    }
+
+    /// Numéro de version du dossier ouvert `dir` (0.21.0) : il change dès
+    /// qu'une de ses entrées est créée, retirée, renommée ou écrite. Un
+    /// explorateur le demande à intervalles et ne relit le dossier que s'il
+    /// a changé. Le numéro n'a pas d'autre sens : il ne se compare qu'à
+    /// lui-même, et peut changer sans modification (service redémarré).
+    ///
+    /// # Errors
+    /// [`Status::NotADirectory`], [`Status::BadHandle`]…
+    pub fn version(&mut self, dir: Handle) -> Result<u64, Error<L::Error>> {
+        match self.exchange(&Request::Version { handle: dir })? {
+            Reply::Version(v) => Ok(v),
+            _ => Err(Error::Malformed),
+        }
     }
 
     /// Écrit dans `buf` la cible du lien symbolique `path` ; rend sa

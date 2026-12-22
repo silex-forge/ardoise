@@ -708,6 +708,10 @@ def encrypted(esp: pathlib.Path, work: pathlib.Path) -> int:
     volume.write_bytes(data[PARTITION_FIRST * 512:(PARTITION_FIRST + PARTITION_SECTORS) * 512])
     if b"Bienvenue dans Silex" in volume.read_bytes():
         raise SystemExit("l'accueil du volume d'avant le chiffrement survit sur la partition")
+    # Noms chiffrés (0.21.0) : le dossier privé ne montre aucun nom.
+    for name, _, _ in CHIFFRE_FILES:
+        if name.encode() in volume.read_bytes():
+            raise SystemExit(f"le nom {name} en clair sur la partition")
     tool = ardoise_tool()
     checked = subprocess.run([tool, "check", volume], capture_output=True, text=True)
     if checked.returncode not in (0, 3):
@@ -727,7 +731,7 @@ def encrypted(esp: pathlib.Path, work: pathlib.Path) -> int:
                              f"{got.stderr.decode()})")
     lines.append("sur l'hôte : ardoise check "
                  + ("sain" if checked.returncode == 0 else "sain, superblocs dégradés")
-                 + ", ni fichiers ni phrases ni accueil d'avant dans l'image, fichiers refusés "
+                 + ", ni fichiers ni noms ni phrases ni accueil d'avant dans l'image, fichiers refusés "
                  "sans phrase et relus avec la nouvelle ; hors de la partition, "
                  f"{len(outside(before))} octets inchangés")
     print("essai-fichiers (chiffre) : " + " ; ".join(lines))

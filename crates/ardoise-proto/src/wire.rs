@@ -35,6 +35,8 @@ const ROTATE: u64 = 20;
 const LOCK: u64 = 21;
 const SPACE: u64 = 22;
 const COPY: u64 = 23;
+const REMOVE_TREE: u64 = 24;
+const VERSION: u64 = 25;
 
 /// Décalage de la taille dans le mot 1 d'une réponse datée : genre dans
 /// l'octet bas, taille au-dessus (moins de 2⁵⁶ octets ; le format d'Ardoise
@@ -253,6 +255,19 @@ pub enum Request<'a> {
         /// Octets, 1 à [`COPY_MAX`].
         len: u32,
     },
+    /// Supprime `path` et tout ce qu'il contient (0.21.0) : le dossier
+    /// disparaît d'un coup, puis le service le vide.
+    RemoveTree {
+        /// Chemin, relatif à la racine de l'appelant.
+        path: &'a [u8],
+    },
+    /// Numéro de version du dossier ouvert `handle` (0.21.0) : il change à
+    /// chaque modification d'une de ses entrées (créée, retirée, renommée,
+    /// écrite) ; égal, rien n'a changé depuis.
+    Version {
+        /// Poignée d'un dossier.
+        handle: Handle,
+    },
 }
 
 /// Forme de la réponse qu'une demande attend.
@@ -280,6 +295,8 @@ pub enum Expect {
     Copied,
     /// [`Reply::Synced`].
     Synced,
+    /// [`Reply::Version`] (0.21.0).
+    Version,
     /// [`Reply::Derived`].
     Derived,
 }
@@ -385,6 +402,7 @@ impl<'a> Request<'a> {
             Self::Space => Expect::Space,
             Self::Copy { .. } => Expect::Copied,
             Self::Sync => Expect::Synced,
+            Self::Version { .. } => Expect::Version,
             Self::Derive { .. } | Self::Private { .. } => Expect::Derived,
             Self::Release
             | Self::Unlock { .. }
@@ -394,7 +412,8 @@ impl<'a> Request<'a> {
             | Self::Truncate { .. }
             | Self::MakeDir { .. }
             | Self::Rename { .. }
-            | Self::Remove { .. } => Expect::Done,
+            | Self::Remove { .. }
+            | Self::RemoveTree { .. } => Expect::Done,
         }
     }
 
@@ -451,6 +470,8 @@ impl<'a> Request<'a> {
             ),
             Self::Remove { path } => ([REMOVE, 0, 0, 0], fill(out, &[path])?),
             Self::Sync => ([SYNC, 0, 0, 0], 0),
+            Self::RemoveTree { path } => ([REMOVE_TREE, 0, 0, 0], fill(out, &[path])?),
+            Self::Version { handle } => ([VERSION, raw(handle), 0, 0], 0),
             Self::ReadLink { path } => ([READ_LINK, 0, 0, 0], fill(out, &[path])?),
             Self::Derive { path, write } => {
                 ([DERIVE, u64::from(*write), 0, 0], fill(out, &[path])?)
@@ -709,6 +730,15 @@ impl<'a> Request<'a> {
                     len,
                 })
             }
+            REMOVE_TREE => {
+                zero(&[a, b, c])?;
+                Ok(Self::RemoveTree { path: named(data)? })
+            }
+            VERSION => {
+                zero(&[b, c])?;
+                empty(data)?;
+                Ok(Self::Version { handle: handle(a)? })
+            }
             _ => Err(Status::BadRequest),
         }
     }
@@ -765,6 +795,8 @@ pub enum Reply<'a> {
     },
     /// Poignée dérivée : le message en porte une, du noyau.
     Derived,
+    /// Numéro de version d'un dossier (0.21.0).
+    Version(u64),
 }
 
 impl<'a> Reply<'a> {
@@ -816,6 +848,7 @@ impl<'a> Reply<'a> {
             Self::Copied(count) => (Expect::Copied, [0, u64::from(*count), 0, 0], 0),
             Self::Synced { generation } => (Expect::Synced, [0, *generation, 0, 0], 0),
             Self::Derived => (Expect::Derived, [0, 1, 0, 0], 0),
+            Self::Version(v) => (Expect::Version, [0, *v, 0, 0], 0),
         })
     }
 
@@ -890,6 +923,7 @@ impl<'a> Reply<'a> {
             }
             Expect::Synced => (b == 0 && c == 0 && bare).then_some(Self::Synced { generation: a }),
             Expect::Derived => (a == 1 && b == 0 && c == 0 && bare).then_some(Self::Derived),
+            Expect::Version => (b == 0 && c == 0 && bare).then_some(Self::Version(a)),
         }
     }
 }

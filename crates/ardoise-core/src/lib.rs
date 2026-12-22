@@ -23,6 +23,7 @@ mod device;
 mod error;
 mod floor;
 mod fs;
+mod noms;
 mod scrub;
 mod tree;
 mod write;

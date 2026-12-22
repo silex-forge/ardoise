@@ -123,6 +123,34 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         crypt::object_nonce(rng).map(Some)
     }
 
+    /// Le nom stocké de `name` dans le dossier `dir` pour l'objet `object`
+    /// de genre `kind` : lui-même dans un dossier en clair, scellé sous un
+    /// nonce neuf dans un dossier aux noms chiffrés (0.21.0).
+    pub(crate) fn store_name(
+        &mut self,
+        dir: u64,
+        name: &[u8],
+        object: u64,
+        kind: ObjectKind,
+        budget: &mut Budget,
+    ) -> Result<Vec<u8>, Error> {
+        match self.dir_names(dir, budget)? {
+            None => Ok(name.to_vec()),
+            Some(names) => {
+                let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+                names.seal(rng, name, object, kind)
+            }
+        }
+    }
+
+    /// Nonce d'un dossier vide qui entre dans un domaine chiffré : ses noms
+    /// seront chiffrés. L'aléa suffit, sans clé : un compte se fait au
+    /// démarrage, volume verrouillé.
+    pub(crate) fn fresh_nonce(&mut self) -> Result<[u8; OBJECT_NONCE_LEN], Error> {
+        let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        crypt::object_nonce(rng)
+    }
+
     /// État du chiffrement du volume.
     ///
     /// # Errors
@@ -374,6 +402,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// valide.
     fn rekey(&mut self, version: u32, vmk: Key32, table: &KeyTable) -> Result<(), Error> {
         let budget = &mut Budget::new(u64::MAX);
+        // Les noms des dossiers chiffrés sortent en clair sous les anciennes
+        // clés, puis se rescellent sous les neuves (hachages compris).
+        let mut names: Vec<(u64, Vec<DirEntry>)> = Vec::new();
         self.atomically(|w| {
             for id in FIRST_USER_OBJECT..w.next_object {
                 let node = match w.fs.node_any(id, budget) {
@@ -381,8 +412,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                     Err(Error::NotFound) => continue,
                     Err(e) => return Err(e),
                 };
-                if node.object_nonce.is_some() {
-                    w.edit(id, Class::Grow, budget, unseal_all)?;
+                match (node.object_nonce, node.kind) {
+                    (None, _) => {}
+                    (Some(_), ObjectKind::Directory) => {
+                        names.push((id, w.unseal_names(id, budget)?))
+                    }
+                    (Some(_), _) => w.edit(id, Class::Grow, budget, unseal_all)?,
                 }
             }
             Ok(())
@@ -396,8 +431,39 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let mut ring = Keyring::new(self.fs.sb.uuid, version, vmk);
         self.derive(&mut ring)?;
         self.fs.keys = Some(ring);
+        self.atomically(|w| {
+            for (dir, list) in &names {
+                for e in list {
+                    let stored = w.store_name(*dir, &e.name, e.object, e.kind, budget)?;
+                    w.dir_set(*dir, &stored, Some((e.object, e.kind)), budget)?;
+                }
+            }
+            Ok(())
+        })?;
         self.put_table(table, false)?;
         self.sync().map(|_| ())
+    }
+
+    /// Retire du dossier `dir` toutes ses entrées et les rend, noms
+    /// ouverts.
+    fn unseal_names(&mut self, dir: u64, budget: &mut Budget) -> Result<Vec<DirEntry>, Error> {
+        let names = self.dir_names(dir, budget)?.ok_or(Error::NotFound)?;
+        let mut stored: Vec<DirEntry> = Vec::new();
+        loop {
+            let after = stored.last().map(|e| e.name.clone()).unwrap_or_default();
+            let page = self.list_from(dir, &after, false, crate::MAX_LIST, budget)?;
+            if page.is_empty() {
+                break;
+            }
+            stored.extend(page);
+        }
+        let mut out = Vec::with_capacity(stored.len());
+        for e in stored {
+            let name = names.open(&e.name, e.object, e.kind)?;
+            self.dir_set(dir, &e.name, None, budget)?;
+            out.push(DirEntry { name, ..e });
+        }
+        Ok(out)
     }
 
     /// Table neuve : la phrase en 0, la clé de secours en 1.

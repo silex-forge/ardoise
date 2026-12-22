@@ -93,3 +93,14 @@ pub const EXTENT_LEAF_MAX: usize = 127;
 pub const EXTENT_INNER_MAX: usize = 101;
 /// Taille d'une entrée interne d'arbre d'étendues.
 pub const EXTENT_INNER_SIZE: usize = 40;
+
+/// Hachage à clé d'un nom chiffré (0.21.0), en tête du nom stocké : la clé
+/// de l'arbre du dossier commence par lui.
+pub const NAME_HASH_LEN: usize = 16;
+/// Pas de remplissage d'un nom chiffré : sa longueur ne se lit qu'à 32
+/// octets près.
+pub const NAME_PAD: usize = 32;
+/// Ce qu'un nom chiffré ajoute au nom rempli : hachage, nonce, étiquette.
+pub const SEALED_NAME_OVERHEAD: usize = NAME_HASH_LEN + SEAL_LEN;
+/// Plus long nom stocké chiffré : 255 octets remplis à 256.
+pub const MAX_SEALED_NAME_LEN: usize = SEALED_NAME_OVERHEAD + 256;

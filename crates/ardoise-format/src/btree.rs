@@ -9,7 +9,7 @@ use crate::node::check_extent_order;
 use crate::{
     BLOCK_SIZE, Block, BlockKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, EXTENT_LEAF_MAX_SEALED,
     Extent, FIRST_USER_OBJECT, FormatError, HEADER_SIZE, MAX_TREE_DEPTH, NodeHeader,
-    OBJECT_ID_LIMIT, ObjectKind, POINTER_SIZE, Pointer, validate_name,
+    OBJECT_ID_LIMIT, ObjectKind, POINTER_SIZE, Pointer, validate_any_name,
 };
 
 /// Nœud d'arbre d'étendues.
@@ -234,7 +234,7 @@ fn check_keys<'a>(keys: impl Iterator<Item = (&'a [u8], usize)>) -> Result<(), F
     let mut used = 0usize;
     let mut prev: Option<&[u8]> = None;
     for (name, size) in keys {
-        validate_name(name)?;
+        validate_any_name(name)?;
         if prev.is_some_and(|p| p >= name) {
             return Err(FormatError::KeysOutOfOrder);
         }

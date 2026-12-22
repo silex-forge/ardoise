@@ -37,7 +37,9 @@ pub use header::NodeHeader;
 pub use keys::{KeySlot, KeyTable, SLOT_SALT_LEN, SlotKind, WRAPPED_KEY_LEN};
 pub use kinds::{BlockKind, DomainKind, ObjectKind};
 pub use limits::*;
-pub use name::validate_name;
+pub use name::{
+    sealed_name_len, validate_any_name, validate_name, validate_sealed_name, validate_stored_name,
+};
 pub use node::{
     Dates, NodeContent, ObjectNode, blocks_for, check_extent_order, max_inline, max_node_extents,
 };

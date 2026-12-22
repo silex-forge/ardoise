@@ -25,10 +25,11 @@ use ardoise_format::{
 use crate::floor::{Shape, dir_allowance, floor, growth};
 use crate::fs::{check_bounds, copy_range, corrupt, public_id};
 use crate::tree::{dir_inner_nodes, extent_tree_nodes};
-use crate::{BlockDevice, BlockDeviceMut, Budget, Error, Filesystem, MAX_LIST, MAX_PATH_LEN, Stat};
+use crate::{BlockDevice, BlockDeviceMut, Budget, Error, Filesystem, Stat};
 
 pub(crate) mod cles;
 mod domaines;
+mod lecture;
 
 /// Opérations d'un lot [`FsWriter::apply`], au plus.
 pub const MAX_BATCH_OPS: usize = 64;
@@ -1235,10 +1236,8 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     ) -> Result<u64, Error> {
         validate_name(name).map_err(|_| Error::InvalidName)?;
         let dir = self.expect_dir(parent, budget)?;
-        match self.lookup(parent, name, budget) {
-            Ok(_) => return Err(Error::Exists),
-            Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
+        if self.find_stored(parent, name, budget)?.is_some() {
+            return Err(Error::Exists);
         }
         let id = self.next_object;
         if id >= OBJECT_ID_LIMIT {
@@ -1251,12 +1250,10 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             Ok(taken) => return Err(corrupt(taken.block, id)(FormatError::BadObjectId)),
             Err(e) => return Err(e),
         }
-        // Un fichier d'un domaine chiffré naît avec son nonce, déverrouillé.
-        let object_nonce = if kind == ObjectKind::File {
-            self.new_object_nonce(dir.domain)?
-        } else {
-            None
-        };
+        // Un fichier ou un dossier d'un domaine chiffré naît avec son nonce
+        // (noms chiffrés pour un dossier, 0.21.0), déverrouillé.
+        let object_nonce = self.new_object_nonce(dir.domain)?;
+        let stored = self.store_name(parent, name, id, kind, budget)?;
         self.next_object = id.saturating_add(1);
         self.count(dir.domain, true)?;
         let (content, body) = match kind {
@@ -1293,14 +1290,16 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             },
         );
         self.admit(id, Counts::default(), Class::Grow)?;
-        self.dir_set(parent, name, Some((id, kind)), budget)?;
+        self.dir_set(parent, &stored, Some((id, kind)), budget)?;
         Ok(id)
     }
 
     fn remove_raw(&mut self, dir: u64, name: &[u8], budget: &mut Budget) -> Result<(), Error> {
-        let (id, _) = self.lookup(dir, name, budget)?;
-        self.drop_object(id, budget)?;
-        self.dir_set(dir, name, None, budget)?;
+        let e = self
+            .find_stored(dir, name, budget)?
+            .ok_or(Error::NotFound)?;
+        self.drop_object(e.object, budget)?;
+        self.dir_set(dir, &e.name, None, budget)?;
         Ok(())
     }
 
@@ -1312,7 +1311,10 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         budget: &mut Budget,
     ) -> Result<(), Error> {
         validate_name(to.1).map_err(|_| Error::InvalidName)?;
-        let (id, kind) = self.lookup(from.0, from.1, budget)?;
+        let from_entry = self.find_stored(from.0, from.1, budget)?;
+        let DirEntry {
+            object: id, kind, ..
+        } = from_entry.clone().ok_or(Error::NotFound)?;
         let source = self.expect_dir(from.0, budget)?;
         let target = self.expect_dir(to.0, budget)?;
         if from == to {
@@ -1340,7 +1342,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 cur = self.stat(cur, budget)?.parent;
             }
         }
-        match self.lookup(to.0, to.1, budget) {
+        let target_entry = self.find_stored(to.0, to.1, budget)?;
+        match target_entry
+            .as_ref()
+            .map(|e| (e.object, e.kind))
+            .ok_or(Error::NotFound)
+        {
             Ok((other, other_kind)) => {
                 if !replace {
                     return Err(Error::Exists);
@@ -1357,8 +1364,14 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             Err(Error::NotFound) => {}
             Err(e) => return Err(e),
         }
-        self.dir_set(from.0, from.1, None, budget)?;
-        self.dir_set(to.0, to.1, Some((id, kind)), budget)?;
+        let stored = self.store_name(to.0, to.1, id, kind, budget)?;
+        let old = from_entry.map(|e| e.name).unwrap_or_default();
+        self.dir_set(from.0, &old, None, budget)?;
+        // Un nom chiffré remplacé a un autre nom stocké : il part d'abord.
+        if let Some(e) = target_entry.filter(|e| e.name != stored) {
+            self.dir_set(to.0, &e.name, None, budget)?;
+        }
+        self.dir_set(to.0, &stored, Some((id, kind)), budget)?;
         if from.0 != to.0 {
             let o = self.obj_mut(id, budget)?;
             o.node.parent = to.0;
@@ -1504,168 +1517,6 @@ fn measure_clean(node: &ObjectNode) -> Counts {
         gross: 1,
         mem: OBJECT_MEMORY,
         inner: 0,
-    }
-}
-
-impl<D: BlockDevice> FsWriter<D> {
-    /// Métadonnées d'un objet, modifications en attente comprises.
-    ///
-    /// # Errors
-    /// [`Error::NotFound`]…
-    pub fn stat(&self, id: u64, budget: &mut Budget) -> Result<Stat, Error> {
-        let Some(o) = self.dirty.get(&id) else {
-            return self.fs.stat(id, budget);
-        };
-        public_id(id)?;
-        if o.removed {
-            return Err(Error::NotFound);
-        }
-        let dates = o.node.dates();
-        Ok(Stat {
-            id,
-            kind: o.node.kind,
-            size: o.node.size,
-            created: dates.created,
-            modified: dates.modified,
-            parent: o.node.parent,
-            domain: o.node.domain,
-            blocks: measure(o).blocks,
-        })
-    }
-
-    /// Cherche `name` dans le dossier `dir`, modifications en attente
-    /// comprises.
-    ///
-    /// # Errors
-    /// [`Error::NotFound`], [`Error::NotADirectory`]…
-    pub fn lookup(
-        &self,
-        dir: u64,
-        name: &[u8],
-        budget: &mut Budget,
-    ) -> Result<(u64, ObjectKind), Error> {
-        validate_name(name).map_err(|_| Error::InvalidName)?;
-        self.list_from(dir, name, true, 1, budget)?
-            .into_iter()
-            .find(|e| e.name == name)
-            .map(|e| (e.object, e.kind))
-            .ok_or(Error::NotFound)
-    }
-
-    /// Entrées du dossier `dir` après `after`, au plus `max` (plafonné à
-    /// [`MAX_LIST`]), modifications en attente comprises.
-    ///
-    /// # Errors
-    /// [`Error::NotADirectory`]…
-    pub fn list(
-        &self,
-        dir: u64,
-        after: Option<&[u8]>,
-        max: usize,
-        budget: &mut Budget,
-    ) -> Result<Vec<DirEntry>, Error> {
-        if let Some(a) = after {
-            validate_name(a).map_err(|_| Error::InvalidName)?;
-        }
-        self.list_from(dir, after.unwrap_or(&[]), false, max, budget)
-    }
-
-    /// Entrées de nom > `key` (≥ si `inclusive`).
-    fn list_from(
-        &self,
-        dir: u64,
-        key: &[u8],
-        inclusive: bool,
-        max: usize,
-        budget: &mut Budget,
-    ) -> Result<Vec<DirEntry>, Error> {
-        public_id(dir)?;
-        let leaves = match self.dirty.get(&dir) {
-            Some(o) if o.removed => return Err(Error::NotFound),
-            Some(Obj {
-                body: Body::Dir(leaves),
-                ..
-            }) => leaves,
-            Some(o) if o.node.kind != ObjectKind::Directory => return Err(Error::NotADirectory),
-            _ if inclusive => {
-                return self.fs.lookup(dir, key, budget).map(|(object, kind)| {
-                    vec![DirEntry {
-                        name: key.to_vec(),
-                        object,
-                        kind,
-                    }]
-                });
-            }
-            _ => {
-                let after = (!key.is_empty()).then_some(key);
-                return self.fs.list(dir, after, max, budget);
-            }
-        };
-        let max = max.min(MAX_LIST);
-        let mut out = Vec::new();
-        let first = leaves
-            .partition_point(|l| l.key.as_slice() <= key)
-            .saturating_sub(1);
-        for i in first..leaves.len() {
-            for e in read_leaf(&self.fs, dir, leaves, i, budget)?.iter() {
-                if out.len() < max && (e.name.as_slice() > key || (inclusive && e.name == key)) {
-                    out.push(e.clone());
-                }
-            }
-            if out.len() >= max {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Lit jusqu'à `buf.len()` octets du fichier `id` à `offset`,
-    /// modifications en attente comprises.
-    ///
-    /// # Errors
-    /// [`Error::NotAFile`]…
-    pub fn read_at(
-        &self,
-        id: u64,
-        offset: u64,
-        buf: &mut [u8],
-        budget: &mut Budget,
-    ) -> Result<usize, Error> {
-        public_id(id)?;
-        let (node, f) = match self.dirty.get(&id) {
-            Some(o) if o.removed => return Err(Error::NotFound),
-            Some(Obj {
-                node,
-                body: Body::File(f),
-                ..
-            }) => (node, f),
-            Some(o) if o.node.kind != ObjectKind::File => return Err(Error::NotAFile),
-            _ => return self.fs.read_at(id, offset, buf, budget),
-        };
-        let avail = usize::try_from(node.size.saturating_sub(offset)).unwrap_or(usize::MAX);
-        let len = avail.min(buf.len());
-        let out = buf.get_mut(..len).ok_or(Error::TooLarge)?;
-        read_exts(&self.fs, node, &f.exts, offset, out, budget)?;
-        Ok(len)
-    }
-
-    /// Résout un chemin depuis la racine, modifications en attente
-    /// comprises.
-    ///
-    /// # Errors
-    /// [`Error::NotFound`], [`Error::InvalidName`]…
-    pub fn resolve(&self, path: &[u8], budget: &mut Budget) -> Result<(u64, ObjectKind), Error> {
-        if path.len() > MAX_PATH_LEN {
-            return Err(Error::InvalidName);
-        }
-        let mut cur = (OBJ_ROOT, ObjectKind::Directory);
-        for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
-            if cur.1 != ObjectKind::Directory {
-                return Err(Error::NotADirectory);
-            }
-            cur = self.lookup(cur.0, comp, budget)?;
-        }
-        Ok(cur)
     }
 }
 

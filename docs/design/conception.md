@@ -363,14 +363,14 @@ rangement 1, sinon 0), puis :
 |---|---|---|
 | 32 | genre d'objet | 1 fichier, 2 dossier, 3 table des domaines, 4 table des clés (0.19.0) |
 | 33 | rangement | 0 en ligne, 1 liste d'étendues, 2 arbre d'étendues, 3 arbre de dossier |
-| 34..36 | drapeaux | 0 ; bit 0 (`ENCRYPTED`, 0.19.0) : contenu chiffré, fichier seulement, sous `ENCRYPTION` (5.13) ; un dossier aux noms chiffrés reste refusé ; bit 1 (`DATED`, 0.20.0) : création et modification sont des heures UTC, sous `DATES` seulement (5.9.1) ; tout autre bit refusé |
+| 34..36 | drapeaux | 0 ; bit 0 (`ENCRYPTED`, 0.19.0) : contenu chiffré pour un fichier, sous `ENCRYPTION` (5.13) ; noms chiffrés pour un dossier ordinaire (0.21.0) ; bit 1 (`DATED`, 0.20.0) : création et modification sont des heures UTC, sous `DATES` seulement (5.9.1) ; tout autre bit refusé |
 | 36..40 | domaine | indice dans la table des domaines |
 | 40..48 | taille | octets (fichier, table) ; entrées (dossier) |
 | 48..56 | création | `DATED` : ns UTC, 0 = inconnue ; sinon heure d'avant 0.20.0, rendue inconnue (5.9.1) |
 | 56..64 | modification | `DATED` : ns UTC, 0 = inconnue, sans ordre imposé ; sinon ≥ création, rendue inconnue |
 | 64..72 | parent | identifiant du dossier parent ; 0 pour la racine et les objets 1 et 3 |
 | 72..80 | blocs comptés | blocs dont l'objet est le père : nœud, données, nœuds d'arbre |
-| 80..96 | nonce de l'objet | 0 en clair ; non nul et aléatoire pour un objet `ENCRYPTED` (dérivation de la clé du fichier, 5.13) |
+| 80..96 | nonce de l'objet | 0 en clair ; non nul et aléatoire pour un objet `ENCRYPTED` (dérivation de la clé du fichier, ou de la clé des noms du dossier, 5.13) |
 | 96..3168 | charge | 3 072 octets, selon le rangement |
 | 3168..4096 | réservé | 0 |
 
@@ -443,7 +443,9 @@ est à zéro. Feuille : `{objet u64, genre u8, longueur du nom u16, nom}`
 (11 + longueur octets). Interne : `{longueur du nom u16, nom, pointeur}`
 (34 + longueur octets). La longueur tient sur 16 bits pour qu'un nom
 chiffré et rempli (jusqu'à 312 octets, 5.13) entre dans une entrée sans
-nouveau format ; en v2, toute longueur au-delà de 255 est refusée. La clé est le **nom**, ordonné octet par octet. Le
+nouveau format ; toute longueur au-delà de 255 est refusée, sauf un nom
+scellé (88 à 312 octets par pas de 32) dans un dossier `ENCRYPTED`
+(0.21.0). La clé est le **nom**, ordonné octet par octet. Le
 genre d'une entrée (1 fichier, 2 dossier) égale celui du nœud désigné ;
 l'objet est ≥ 16. Le nombre total d'entrées d'un dossier égale sa taille.
 
@@ -590,7 +592,7 @@ antérieure à 0.4.2 et déjà plein.
 | Entrées d'un dossier | 65 536 | `MAX_DIR_ENTRIES` |
 | Domaines | 32 768 (table de 4 Mio) | `MAX_DOMAINS` |
 
-### 5.13 Chiffrement authentifié (étape 1 en 0.19.0)
+### 5.13 Chiffrement authentifié (étape 1 en 0.19.0, étape 2 en 0.21.0)
 
 **Depuis 0.19.0**, le contenu des fichiers des domaines chiffrés l'est
 (note de conception [`2026-12-22-chiffrement-au-repos.md`](2026-12-22-chiffrement-au-repos.md),
@@ -607,7 +609,13 @@ la version de clé, l'objet, le bloc logique et la longueur ; celles des
 données en ligne, « ardoise.inline.v1 » et la position 0. Sans clé,
 `check` vérifie la forme et les sommes du chiffré ; la lecture d'un
 fichier chiffré est refusée (`Locked`) avant toute lecture au-delà de son
-nœud. Les noms chiffrés restent réservés (ci-dessous), refusés.
+nœud.
+
+**Depuis 0.21.0**, les noms des dossiers créés dans un domaine chiffré le
+sont aussi (note, §13), et le compte commun de `home` est chiffré sur un
+volume chiffré. La construction est celle du paragraphe « Noms chiffrés »
+ci-dessous, tranchée avec Onyx : hachage à clé puis XChaCha20-Poly1305 à
+nonce rangé.
 
 Ce que réservait le v2 avant 0.19.0 :
 
@@ -656,8 +664,8 @@ plus court les étendues des fichiers réécrits au hasard (le format permet
 1 à 16 blocs). Les nœuds internes des arbres d'étendues ne changent pas
 (ils désignent des métadonnées, non chiffrées par l'étendue).
 
-**Noms chiffrés — réservé le 2026-12-11, construction choisie plus tard
-avec Onyx (défini sous le bit `ENCRYPTION`).** Un dossier dont le nœud
+**Noms chiffrés — réservé le 2026-12-11, livré en 0.21.0 (défini sous le
+bit `ENCRYPTION`).** Un dossier dont le nœud
 porte le drapeau `ENCRYPTED` a des noms chiffrés : le drapeau d'objet
 vaut, pour un dossier, « noms chiffrés », pour un fichier, « contenu
 chiffré ». Un seul bit suffit : un dossier chiffré aux noms en clair, ou
@@ -674,9 +682,12 @@ Ce qui est fixé dès le v2, quelle que soit la construction :
   (16 octets) sous une clé de noms dérivée de la clé de domaine et le
   nonce du dossier : la recherche par nom reste en `O(log n)` sans révéler
   le nom, et l'égalité de deux noms dans deux dossiers ne fuit pas.
-  Candidats, à trancher avec Onyx : SIV fait de HMAC-SHA-512 et XChaCha20
-  (Rogaway et Shrimpton, 2006 ; RFC 5297), ou hachage à clé suivi d'un
-  XChaCha20-Poly1305 à nonce aléatoire (l'option rangée des étendues).
+  **Choisi (0.21.0)** : hachage à clé (HKDF-SHA-512, « ardoise.name-hash.v1 »)
+  suivi d'un XChaCha20-Poly1305 à nonce aléatoire rangé, l'option des
+  étendues ; clé des noms : HKDF-SHA-512 (« ardoise.names-key.v1 ») de la
+  clé du domaine, salée par l'UUID, liée au nonce du dossier ; données
+  associées : UUID, domaine, dossier, objet désigné, genre, hachage. SIV
+  (RFC 5297) écarté : il aurait demandé une primitive de plus.
 - **Validité sans clé** : longueur conforme à la construction, ordre et
   unicité des noms stockés ; avec la clé, l'étiquette authentifie le nom et
   le nom clair suit les règles de 5.10.
@@ -686,7 +697,10 @@ Ce qui est fixé dès le v2, quelle que soit la construction :
   des dossiers ; il peut **parcourir, vérifier et supprimer** (une
   suppression désigne l'entrée par son nom stocké ; l'espace et le quota
   reviennent au domaine) ; il ne peut **jamais lire** un contenu, ni
-  créer, ni renommer.
+  créer, ni renommer. **En 0.21.0**, Ardoise verrouillé ne parcourt ni ne
+  supprime par nom dans un dossier aux noms chiffrés (`Locked`) : un
+  client ne désigne une entrée que par son nom clair ; `check` vérifie
+  sans clé la forme, l'ordre et le nombre des noms stockés.
 - **Coûts, en octets** : la longueur sur 16 bits coûte 1 octet par entrée
   à tout dossier, chiffré ou non (une feuille de noms de 12 octets passe de
   184 à 176 entrées) ; un nom chiffré de 12 octets prend une entrée de

@@ -201,7 +201,7 @@ fn activation_reformats_then_private_folders_are_encrypted() {
     miri,
     ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
 )]
-fn a_locked_volume_serves_home_and_refuses_private_content() {
+fn a_locked_volume_shows_no_name_and_no_content_of_home_or_private_folders() {
     let (server, key) = activated();
     write(&mut client(&server, RESEAU), b".reseau", b"maison:essai");
     write(&mut client(&server, BUREAU), b"lisible.txt", b"oui");
@@ -210,29 +210,86 @@ fn a_locked_volume_serves_home_and_refuses_private_content() {
     let mut bureau = client(&server, BUREAU);
     let mut reseau = client(&server, RESEAU);
     assert_eq!(bureau.key_state().unwrap(), KeyState::Locked);
-    assert_eq!(content(&mut bureau, b"lisible.txt"), b"oui");
-    assert_eq!(names(&mut reseau, b""), [".reseau"]);
-    let h = reseau.open(b".reseau", ardoise_proto::OpenFlags::READ);
-    let h = h.unwrap().handle;
-    refused(reseau.read(h, 0, &mut [0; 16]), Status::Locked);
-    reseau.close(h).unwrap();
-    refused(reseau.open(b"neuf", NEW), Status::Locked);
+    // `home` et les dossiers privés sont chiffrés, noms compris (0.21.0) :
+    // ni lister, ni ouvrir, ni créer, ni retirer.
+    for c in [&mut bureau, &mut reseau] {
+        let dir = c.open(b"", ardoise_proto::OpenFlags::DIRECTORY).unwrap();
+        refused(
+            c.next_entry(dir.handle, b"", &mut [0; ardoise_proto::NAME_MAX]),
+            Status::Locked,
+        );
+        c.close(dir.handle).unwrap();
+        refused(c.open(b"neuf", NEW), Status::Locked);
+    }
+    refused(
+        bureau.open(b"lisible.txt", ardoise_proto::OpenFlags::READ),
+        Status::Locked,
+    );
+    refused(
+        reseau.open(b".reseau", ardoise_proto::OpenFlags::READ),
+        Status::Locked,
+    );
+    refused(bureau.remove(b"lisible.txt"), Status::Locked);
     // Mauvais secrets, puis la phrase.
     refused(bureau.unlock(false, OTHER), Status::BadSecret);
     refused(bureau.unlock(true, &[0; RECOVERY_LEN]), Status::BadSecret);
     bureau.unlock(false, PHRASE).unwrap();
     assert_eq!(bureau.key_state().unwrap(), KeyState::Unlocked);
     assert_eq!(content(&mut reseau, b".reseau"), b"maison:essai");
+    assert_eq!(content(&mut bureau, b"lisible.txt"), b"oui");
+    assert_eq!(names(&mut reseau, b""), [".reseau"]);
     // Reverrouillé, puis ouvert par la clé de secours.
     bureau.lock().unwrap();
     assert_eq!(bureau.key_state().unwrap(), KeyState::Locked);
-    let h = reseau.open(b".reseau", ardoise_proto::OpenFlags::READ);
     refused(
-        reseau.read(h.unwrap().handle, 0, &mut [0; 4]),
+        reseau.open(b".reseau", ardoise_proto::OpenFlags::READ),
         Status::Locked,
     );
     bureau.unlock(true, &key).unwrap();
     assert_eq!(content(&mut reseau, b".reseau"), b"maison:essai");
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_folder_with_encrypted_names_lists_every_name_once_through_the_client() {
+    let (server, _) = activated();
+    let mut bureau = client(&server, BUREAU);
+    bureau.make_dir(b"photos").unwrap();
+    let mut want: Vec<String> = (0..40).map(|i| format!("img-{i:03}.jpg")).collect();
+    for name in &want {
+        write(&mut bureau, format!("photos/{name}").as_bytes(), b"x");
+    }
+    // L'ordre est celui des hachages, pas celui des octets : le client
+    // l'accepte, chaque nom vient une fois, et le tri revient à
+    // l'affichage.
+    let mut got = names(&mut bureau, b"photos");
+    assert_eq!(got.len(), want.len());
+    assert_ne!(got, want, "l'ordre des hachages n'est pas celui des noms");
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    // Retirer pendant un parcours : il continue sans rien rendre deux fois.
+    let dir = bureau
+        .open(b"photos", ardoise_proto::OpenFlags::DIRECTORY)
+        .unwrap();
+    let mut buf = [0; ardoise_proto::NAME_MAX];
+    let e = bureau
+        .next_entry(dir.handle, b"", &mut buf)
+        .unwrap()
+        .unwrap();
+    let first = buf[..e.len].to_vec();
+    bureau.remove(&[&b"photos/"[..], &first].concat()).unwrap();
+    let mut seen = vec![first.clone()];
+    let mut after = first;
+    while let Some(e) = bureau.next_entry(dir.handle, &after, &mut buf).unwrap() {
+        after = buf[..e.len].to_vec();
+        assert!(!seen.contains(&after));
+        seen.push(after.clone());
+    }
+    assert_eq!(seen.len(), want.len());
 }
 
 #[test]

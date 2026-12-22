@@ -169,7 +169,9 @@ fn describe(e: Error) -> String {
         Error::BatchTooLarge => "lot trop grand".into(),
         Error::UnknownDomain => "domaine de quota inconnu".into(),
         Error::PendingLimit => "trop de modifications en attente".into(),
-        Error::Locked => "contenu chiffré, volume verrouillé (--phrase ou --secours)".into(),
+        Error::Locked => {
+            "contenu ou noms chiffrés, volume verrouillé (--phrase ou --secours)".into()
+        }
         Error::NoEntropy => "aucun aléa : rien de chiffré ne s'écrit".into(),
         Error::Integrity { object } => {
             format!("contenu chiffré refusé (objet {object}) : modifié ou déplacé")

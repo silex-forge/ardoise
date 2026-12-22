@@ -43,12 +43,13 @@ extern crate alloc;
 mod ardoise;
 mod clients;
 mod ext4;
+mod versions;
 
 use alloc::vec::Vec;
 
 use ardoise_proto::{
     DATA_MAX, HANDLES_MAX, Handle, KeyState, Kind, Metadata, NAME_MAX, OpenFlags, RECOVERY_LEN,
-    REPLACE_SUFFIX, Reply, Request, Status, Words, components, split_last, valid_name,
+    REPLACE_SUFFIX, Reply, Request, Status, TREE_PREFIX, Words, components, split_last, valid_name,
 };
 
 /// Octets d'un pas de la copie par défaut ([`Volume::copy`]).
@@ -376,6 +377,10 @@ struct Open {
     id: u64,
     kind: Kind,
     write: bool,
+    /// Le dossier où l'objet a été ouvert (0 pour la racine de
+    /// l'appelant) : celui dont le numéro de version change quand il est
+    /// écrit.
+    dir: u64,
 }
 
 /// Les poignées d'un client. N'existe que tant qu'il en tient.
@@ -408,6 +413,8 @@ pub struct Server<V> {
     keys: Option<u64>,
     /// Le volume vient d'être reformaté : l'admission est à refaire.
     reformatted: bool,
+    /// Numéros de version des dossiers (0.21.0).
+    versions: versions::Versions,
 }
 
 /// Numéros d'ouverture : 24 bits, jamais 0.
@@ -431,6 +438,7 @@ impl<V: Volume> Server<V> {
             revoked: Vec::new(),
             keys: None,
             reformatted: false,
+            versions: versions::Versions::new(),
         }
     }
 
@@ -465,6 +473,11 @@ impl<V: Volume> Server<V> {
     ) -> Result<Reply<'b>, Status> {
         if caller & DERIVED != 0 || self.keys != Some(caller) {
             return Err(Status::Denied);
+        }
+        // Verrouiller, déverrouiller ou reformater change ce que chaque
+        // dossier montre : tous les numéros de version changent.
+        if !matches!(request, Request::KeyState) {
+            self.versions.touch_all(now);
         }
         let recovery = |scratch: &'b mut [u8; DATA_MAX], key: [u8; RECOVERY_LEN]| {
             let out = scratch.get_mut(..RECOVERY_LEN).ok_or(Status::Io)?;
@@ -957,6 +970,7 @@ impl<V: Volume> Server<V> {
                 let open = self.opened(caller, handle)?;
                 writer(open.write)?;
                 self.volume.write(open.id, offset, data, now)?;
+                self.versions.touch(open.dir, now);
                 Ok(Reply::Written(
                     u16::try_from(data.len()).map_err(|_| Status::BadRequest)?,
                 ))
@@ -965,6 +979,7 @@ impl<V: Volume> Server<V> {
                 let open = self.opened(caller, handle)?;
                 writer(open.write)?;
                 self.volume.truncate(open.id, size, now)?;
+                self.versions.touch(open.dir, now);
                 Ok(Reply::Done)
             }
             Request::List {
@@ -1001,9 +1016,14 @@ impl<V: Volume> Server<V> {
                         });
                     }
                     // Plus personne ne le tient : c'est un reste, retiré
-                    // (au mieux ; tu de toute façon).
+                    // (au mieux ; tu de toute façon), ou un dossier en
+                    // cours de vidage, fini de vider.
                     if !self.held(id) {
-                        let _ = self.volume.remove(open.id, found, now);
+                        let _ = if meta.kind == Kind::Directory {
+                            self.empty_tree(open.id, found, id, now)
+                        } else {
+                            self.volume.remove(open.id, found, now)
+                        };
                     }
                     last.get_mut(..len)
                         .ok_or(Status::Corrupted)?
@@ -1054,12 +1074,14 @@ impl<V: Volume> Server<V> {
                 let count =
                     self.volume
                         .copy((source.id, from_offset), (target.id, to_offset), len, now)?;
+                self.versions.touch(target.dir, now);
                 Ok(Reply::Copied(count))
             }
             Request::MakeDir { path } => {
                 writer(grant.write)?;
                 let (dir, name) = parent(&mut self.volume, grant.root, path)?;
                 self.volume.create(dir, name, Kind::Directory, now)?;
+                self.versions.touch(dir, now);
                 Ok(Reply::Done)
             }
             Request::Rename { from, to, replace } => {
@@ -1067,13 +1089,29 @@ impl<V: Volume> Server<V> {
                 let from = parent(&mut self.volume, grant.root, from)?;
                 let to = parent(&mut self.volume, grant.root, to)?;
                 self.volume.rename(from, to, replace, now)?;
+                self.versions.touch(from.0, now);
+                self.versions.touch(to.0, now);
                 Ok(Reply::Done)
             }
             Request::Remove { path } => {
                 writer(grant.write)?;
                 let (dir, name) = parent(&mut self.volume, grant.root, path)?;
                 self.volume.remove(dir, name, now)?;
+                self.versions.touch(dir, now);
                 Ok(Reply::Done)
+            }
+            Request::RemoveTree { path } => {
+                writer(grant.write)?;
+                let (dir, name) = parent(&mut self.volume, grant.root, path)?;
+                self.remove_tree(dir, name, now)?;
+                Ok(Reply::Done)
+            }
+            Request::Version { handle } => {
+                let open = self.opened(caller, handle)?;
+                if open.kind != Kind::Directory {
+                    return Err(Status::NotADirectory);
+                }
+                Ok(Reply::Version(self.versions.of(open.id, now)))
             }
             Request::Sync => Ok(Reply::Synced {
                 generation: self.volume.sync()?,
@@ -1130,6 +1168,10 @@ impl<V: Volume> Server<V> {
         } else {
             Kind::File
         };
+        let dir = match components(path).next() {
+            Some(_) => parent(&mut self.volume, grant.root, path)?.0,
+            None => 0,
+        };
         let id = match walk(&mut self.volume, grant.root, path) {
             Ok(_) if flags.contains(OpenFlags::EXCLUSIVE) => return Err(Status::Exists),
             Ok((_, Kind::File)) if wanted == Kind::Directory => {
@@ -1147,12 +1189,15 @@ impl<V: Volume> Server<V> {
             Ok((id, _)) => {
                 if flags.contains(OpenFlags::TRUNCATE) {
                     self.volume.truncate(id, 0, now)?;
+                    self.versions.touch(dir, now);
                 }
                 id
             }
             Err(Status::NotFound) if flags.contains(OpenFlags::CREATE) => {
                 let (dir, name) = parent(&mut self.volume, grant.root, path)?;
-                self.volume.create(dir, name, Kind::File, now)?
+                let id = self.volume.create(dir, name, Kind::File, now)?;
+                self.versions.touch(dir, now);
+                id
             }
             Err(status) => return Err(status),
         };
@@ -1166,6 +1211,7 @@ impl<V: Volume> Server<V> {
             id,
             kind: wanted,
             write,
+            dir,
         };
         let handle = u32::try_from(slot)
             .ok()
@@ -1226,11 +1272,63 @@ impl<V: Volume> Server<V> {
     }
 
     /// `name` est-il le fichier d'à côté d'un remplacement (voir
-    /// `Client::replace`), sur un volume où ce nom est réservé ?
+    /// `Client::replace`) ou un dossier en cours de vidage (voir
+    /// `Client::remove_tree`), sur un volume où ces noms sont réservés ?
     fn is_replacement(&self, name: &[u8], meta: &Metadata) -> bool {
         self.volume.sweeps_replacements()
-            && meta.kind == Kind::File
-            && name.ends_with(REPLACE_SUFFIX)
+            && ((meta.kind == Kind::File && name.ends_with(REPLACE_SUFFIX))
+                || (meta.kind == Kind::Directory && name.starts_with(TREE_PREFIX)))
+    }
+
+    /// Supprime `name` de `dir` et tout ce qu'il contient (demande 7 de
+    /// l'explorateur, 0.21.0). Un dossier est d'abord renommé sous un nom
+    /// tu (`TREE_PREFIX` et son identifiant), en une opération : les
+    /// clients ne le voient plus, entier, dès cet instant, et une
+    /// validation le garde entier ou disparu. Puis il est vidé, des
+    /// feuilles vers lui, par des suppressions ordinaires que le volume
+    /// valide en route quand sa mémoire en attente est pleine : une
+    /// coupure laisse un reste tu, que le prochain listage du dossier
+    /// finit de vider.
+    fn remove_tree(&mut self, dir: u64, name: &[u8], now: u64) -> Result<(), Status> {
+        let (id, kind) = self.volume.lookup(dir, name)?;
+        if kind != Kind::Directory {
+            self.volume.remove(dir, name, now)?;
+            self.versions.touch(dir, now);
+            return Ok(());
+        }
+        let mut grave = TREE_PREFIX.to_vec();
+        let hex = |n: u8| b"0123456789abcdef".get(usize::from(n & 0xF)).copied();
+        for byte in id.to_be_bytes() {
+            grave.extend(hex(byte.wrapping_shr(4)).into_iter().chain(hex(byte)));
+        }
+        if name != grave.as_slice() {
+            self.volume.rename((dir, name), (dir, &grave), false, now)?;
+        }
+        self.versions.touch(dir, now);
+        self.empty_tree(dir, &grave, id, now)
+    }
+
+    /// Vide puis retire le dossier `id`, nommé `name` dans `dir`.
+    fn empty_tree(&mut self, dir: u64, name: &[u8], id: u64, now: u64) -> Result<(), Status> {
+        let mut stack: Vec<(u64, u64, Vec<u8>)> = alloc::vec![(id, dir, name.to_vec())];
+        let mut buf = [0u8; NAME_MAX];
+        while let Some((top, up, top_name)) = stack.last().cloned() {
+            match self.volume.next(top, b"", &mut buf)? {
+                None => {
+                    self.volume.remove(up, &top_name, now)?;
+                    stack.pop();
+                }
+                Some((len, child)) => {
+                    let child_name = buf.get(..len).ok_or(Status::Corrupted)?.to_vec();
+                    if self.volume.stat(child)?.kind == Kind::Directory {
+                        stack.push((child, top, child_name));
+                    } else {
+                        self.volume.remove(top, &child_name, now)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Un client tient-il une poignée sur l'objet `id` ?

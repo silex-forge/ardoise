@@ -1,0 +1,367 @@
+//! Lecture à travers l'écrivain : modifications en attente comprises, et
+//! noms des dossiers chiffrés traduits (0.21.0, module `noms`).
+
+use alloc::vec::Vec;
+
+use ardoise_format::{DirEntry, OBJ_ROOT, ObjectKind, ObjectNode, validate_name};
+
+use super::{Body, FsWriter, Obj, measure, read_exts, read_leaf};
+use crate::crypt::NameKey;
+use crate::fs::public_id;
+use crate::{BlockDevice, Budget, Error, MAX_LIST, MAX_PATH_LEN, Stat};
+
+impl<D: BlockDevice> FsWriter<D> {
+    /// Métadonnées d'un objet, modifications en attente comprises.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`]…
+    pub fn stat(&self, id: u64, budget: &mut Budget) -> Result<Stat, Error> {
+        let Some(o) = self.dirty.get(&id) else {
+            return self.fs.stat(id, budget);
+        };
+        public_id(id)?;
+        if o.removed {
+            return Err(Error::NotFound);
+        }
+        let dates = o.node.dates();
+        Ok(Stat {
+            id,
+            kind: o.node.kind,
+            size: o.node.size,
+            created: dates.created,
+            modified: dates.modified,
+            parent: o.node.parent,
+            domain: o.node.domain,
+            blocks: measure(o).blocks,
+        })
+    }
+
+    /// Cherche `name` dans le dossier `dir`, modifications en attente
+    /// comprises.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`], [`Error::NotADirectory`], [`Error::Locked`]
+    /// (dossier aux noms chiffrés, volume verrouillé)…
+    pub fn lookup(
+        &self,
+        dir: u64,
+        name: &[u8],
+        budget: &mut Budget,
+    ) -> Result<(u64, ObjectKind), Error> {
+        self.find_stored(dir, name, budget)?
+            .map(|e| (e.object, e.kind))
+            .ok_or(Error::NotFound)
+    }
+
+    /// Entrées du dossier `dir` après `after`, au plus `max` (plafonné à
+    /// [`MAX_LIST`]), modifications en attente comprises ; dans un dossier
+    /// aux noms chiffrés, dans l'ordre de leurs hachages.
+    ///
+    /// # Errors
+    /// [`Error::NotADirectory`], [`Error::Locked`]…
+    pub fn list(
+        &self,
+        dir: u64,
+        after: Option<&[u8]>,
+        max: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<DirEntry>, Error> {
+        if let Some(a) = after {
+            validate_name(a).map_err(|_| Error::InvalidName)?;
+        }
+        match self.dir_names(dir, budget)? {
+            Some(names) => crate::noms::list(&names, after, max, |a, m| {
+                self.list_from(dir, a, false, m, budget)
+            }),
+            None => crate::noms::clear(
+                dir,
+                self.list_from(dir, after.unwrap_or(&[]), false, max, budget)?,
+            ),
+        }
+    }
+
+    /// L'entrée stockée du nom clair `name` dans `dir`, s'il y est.
+    pub(crate) fn find_stored(
+        &self,
+        dir: u64,
+        name: &[u8],
+        budget: &mut Budget,
+    ) -> Result<Option<DirEntry>, Error> {
+        validate_name(name).map_err(|_| Error::InvalidName)?;
+        match self.dir_names(dir, budget)? {
+            Some(names) => crate::noms::find(&names, name, |a, m| {
+                self.list_from(dir, a, false, m, budget)
+            }),
+            None => Ok(self
+                .list_from(dir, name, true, 1, budget)?
+                .into_iter()
+                .find(|e| e.name == name)),
+        }
+    }
+
+    /// Le nœud du dossier `dir`, modifications en attente comprises.
+    fn dir_node(&self, dir: u64, budget: &mut Budget) -> Result<ObjectNode, Error> {
+        public_id(dir)?;
+        let node = match self.dirty.get(&dir) {
+            Some(o) if o.removed => return Err(Error::NotFound),
+            Some(o) => o.node.clone(),
+            None => self.fs.node_any(dir, budget)?,
+        };
+        if node.kind == ObjectKind::Directory {
+            Ok(node)
+        } else {
+            Err(Error::NotADirectory)
+        }
+    }
+
+    /// La clé des noms de `dir` s'ils sont chiffrés.
+    pub(crate) fn dir_names(
+        &self,
+        dir: u64,
+        budget: &mut Budget,
+    ) -> Result<Option<NameKey>, Error> {
+        let node = self.dir_node(dir, budget)?;
+        self.fs.names_of(&node)
+    }
+
+    /// Entrées stockées de nom > `key` (≥ si `inclusive`).
+    pub(crate) fn list_from(
+        &self,
+        dir: u64,
+        key: &[u8],
+        inclusive: bool,
+        max: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<DirEntry>, Error> {
+        public_id(dir)?;
+        let leaves = match self.dirty.get(&dir) {
+            Some(o) if o.removed => return Err(Error::NotFound),
+            Some(Obj {
+                body: Body::Dir(leaves),
+                ..
+            }) => leaves,
+            Some(o) if o.node.kind != ObjectKind::Directory => return Err(Error::NotADirectory),
+            _ => {
+                let node = self.dir_node(dir, budget)?;
+                return if inclusive {
+                    Ok(self
+                        .fs
+                        .lookup_raw(&node, key, budget)?
+                        .into_iter()
+                        .collect())
+                } else {
+                    self.fs.list_raw(&node, Some(key), max, budget)
+                };
+            }
+        };
+        let max = max.min(MAX_LIST);
+        let mut out = Vec::new();
+        let first = leaves
+            .partition_point(|l| l.key.as_slice() <= key)
+            .saturating_sub(1);
+        for i in first..leaves.len() {
+            for e in read_leaf(&self.fs, dir, leaves, i, budget)?.iter() {
+                if out.len() < max && (e.name.as_slice() > key || (inclusive && e.name == key)) {
+                    out.push(e.clone());
+                }
+            }
+            if out.len() >= max {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lit jusqu'à `buf.len()` octets du fichier `id` à `offset`,
+    /// modifications en attente comprises.
+    ///
+    /// # Errors
+    /// [`Error::NotAFile`]…
+    pub fn read_at(
+        &self,
+        id: u64,
+        offset: u64,
+        buf: &mut [u8],
+        budget: &mut Budget,
+    ) -> Result<usize, Error> {
+        public_id(id)?;
+        let (node, f) = match self.dirty.get(&id) {
+            Some(o) if o.removed => return Err(Error::NotFound),
+            Some(Obj {
+                node,
+                body: Body::File(f),
+                ..
+            }) => (node, f),
+            Some(o) if o.node.kind != ObjectKind::File => return Err(Error::NotAFile),
+            _ => return self.fs.read_at(id, offset, buf, budget),
+        };
+        let avail = usize::try_from(node.size.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let len = avail.min(buf.len());
+        let out = buf.get_mut(..len).ok_or(Error::TooLarge)?;
+        read_exts(&self.fs, node, &f.exts, offset, out, budget)?;
+        Ok(len)
+    }
+
+    /// Résout un chemin depuis la racine, modifications en attente
+    /// comprises.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`], [`Error::InvalidName`]…
+    pub fn resolve(&self, path: &[u8], budget: &mut Budget) -> Result<(u64, ObjectKind), Error> {
+        if path.len() > MAX_PATH_LEN {
+            return Err(Error::InvalidName);
+        }
+        let mut cur = (OBJ_ROOT, ObjectKind::Directory);
+        for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            if cur.1 != ObjectKind::Directory {
+                return Err(Error::NotADirectory);
+            }
+            cur = self.lookup(cur.0, comp, budget)?;
+        }
+        Ok(cur)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Authenticité des noms chiffrés : des entrées falsifiées posées
+    //! directement dans l'arbre d'un dossier (ce qu'un attaquant hors ligne
+    //! ferait au disque) ne s'ouvrent pas.
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
+    use ardoise_format::{DomainKind, OBJ_ROOT, ObjectKind};
+    use onyx_crypto::{EntropySource, RandomError};
+
+    use crate::build::{BuildOptions, Dir, build};
+    use crate::{Budget, Error, Filesystem, FsWriter, MemDevice, WriteOptions};
+
+    /// Aléa des essais : un compteur mêlé (jamais une vraie clé).
+    struct Counter(u64);
+
+    impl EntropySource for Counter {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+            for b in out.iter_mut() {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *b = self.0.to_le_bytes()[4];
+            }
+            Ok(())
+        }
+    }
+
+    struct Setup {
+        w: FsWriter<MemDevice>,
+        prive: u64,
+        other: u64,
+        a: u64,
+        b: u64,
+    }
+
+    fn setup() -> Setup {
+        let mut dev = MemDevice::new(1024);
+        let opts = BuildOptions {
+            total_blocks: 1024,
+            uuid: [3; 16],
+            time: 1,
+            reserved_blocks: None,
+        };
+        build(&mut dev, &Dir::new(), &opts).unwrap();
+        let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+        w.set_entropy(Box::new(Counter(5))).unwrap();
+        w.activate(b"phrase d'essai").unwrap();
+        let bu = &mut Budget::new(1 << 20);
+        let prive = w
+            .create(OBJ_ROOT, b"prive", ObjectKind::Directory, bu)
+            .unwrap();
+        let d = w
+            .create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config)
+            .unwrap();
+        w.set_domain(prive, d, bu).unwrap();
+        let other = w
+            .create(prive, b"autre", ObjectKind::Directory, bu)
+            .unwrap();
+        let a = w.create(prive, b"a", ObjectKind::File, bu).unwrap();
+        let b = w.create(prive, b"b", ObjectKind::File, bu).unwrap();
+        Setup {
+            w,
+            prive,
+            other,
+            a,
+            b,
+        }
+    }
+
+    fn stored(w: &FsWriter<MemDevice>, dir: u64, name: &[u8]) -> Vec<u8> {
+        let bu = &mut Budget::new(1 << 20);
+        w.find_stored(dir, name, bu).unwrap().unwrap().name
+    }
+
+    fn refused<T: core::fmt::Debug>(r: Result<T, Error>) {
+        assert!(matches!(r, Err(Error::Integrity { .. })), "{r:?}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Argon2id de 64 Mio : hors de portée de Miri")]
+    fn a_name_bound_to_another_object_or_kind_is_refused() {
+        let mut s = setup();
+        let bu = &mut Budget::new(1 << 20);
+        let (sa, sb) = (stored(&s.w, s.prive, b"a"), stored(&s.w, s.prive, b"b"));
+        // Deux entrées qui échangent leurs objets.
+        s.w.dir_set(s.prive, &sa, Some((s.b, ObjectKind::File)), bu)
+            .unwrap();
+        s.w.dir_set(s.prive, &sb, Some((s.a, ObjectKind::File)), bu)
+            .unwrap();
+        refused(s.w.lookup(s.prive, b"a", bu));
+        refused(s.w.list(s.prive, None, 8, bu));
+        // Le genre changé.
+        let mut s = setup();
+        let sa = stored(&s.w, s.prive, b"a");
+        s.w.dir_set(s.prive, &sa, Some((s.a, ObjectKind::Directory)), bu)
+            .unwrap();
+        refused(s.w.lookup(s.prive, b"a", bu));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Argon2id de 64 Mio : hors de portée de Miri")]
+    fn a_name_copied_into_another_dir_is_refused() {
+        let mut s = setup();
+        let bu = &mut Budget::new(1 << 20);
+        let sa = stored(&s.w, s.prive, b"a");
+        s.w.dir_set(s.other, &sa, Some((s.a, ObjectKind::File)), bu)
+            .unwrap();
+        // Le hachage ne mène même pas au nom (il dépend du dossier) ; le
+        // listage ouvre l'entrée et la refuse.
+        assert_eq!(s.w.lookup(s.other, b"a", bu), Err(Error::NotFound));
+        refused(s.w.list(s.other, None, 8, bu));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Argon2id de 64 Mio : hors de portée de Miri")]
+    fn a_flipped_bit_anywhere_in_a_stored_name_is_refused() {
+        let s0 = setup();
+        let len = stored(&s0.w, s0.prive, b"a").len();
+        drop(s0);
+        for bit in [0usize, 130, 17 * 8, 41 * 8 + 3, (len - 1) * 8 + 7] {
+            let mut s = setup();
+            let bu = &mut Budget::new(1 << 20);
+            let sa = stored(&s.w, s.prive, b"a");
+            let mut forged = sa.clone();
+            forged[bit / 8] ^= 1 << (bit % 8);
+            s.w.dir_set(s.prive, &sa, None, bu).unwrap();
+            s.w.dir_set(s.prive, &forged, Some((s.a, ObjectKind::File)), bu)
+                .unwrap();
+            refused(s.w.list(s.prive, None, 8, bu));
+            // Validé puis relu par un lecteur déverrouillé : refusé aussi.
+            s.w.sync().unwrap();
+            let mut fs = Filesystem::mount(s.w.into_device()).unwrap();
+            fs.unlock(crate::Secret::Passphrase(b"phrase d'essai"))
+                .unwrap();
+            refused(fs.list(s.prive, None, 8, bu));
+        }
+    }
+}

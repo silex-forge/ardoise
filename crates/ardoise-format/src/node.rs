@@ -190,11 +190,13 @@ impl ObjectNode {
         if self.blocks == 0 {
             return Err(FormatError::BadSize);
         }
-        // Seul un fichier ordinaire se chiffre, sous un nonce non nul.
+        // Seuls un fichier (contenu chiffré) ou un dossier ordinaire (noms
+        // chiffrés, 0.21.0) se chiffrent, sous un nonce non nul.
         let encrypted = self.object_nonce.is_some();
+        let sealable = matches!(self.kind, ObjectKind::File | ObjectKind::Directory) && ordinary;
         if self
             .object_nonce
-            .is_some_and(|n| self.kind != ObjectKind::File || n == [0; OBJECT_NONCE_LEN])
+            .is_some_and(|n| !sealable || n == [0; OBJECT_NONCE_LEN])
         {
             return Err(FormatError::BadFlags);
         }

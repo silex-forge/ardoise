@@ -151,12 +151,76 @@ fn an_encrypted_node_needs_a_nonce_and_a_file() {
         ..n.clone()
     };
     assert_eq!(zero.encode(), Err(FormatError::BadFlags));
+    // Un dossier aux noms chiffrés (0.21.0) porte un nonce non nul.
     let dir = ObjectNode {
         kind: ObjectKind::Directory,
         content: NodeContent::Directory(None),
+        ..n.clone()
+    };
+    let b = dir.encode().unwrap();
+    assert_eq!(ObjectNode::decode(&b).unwrap(), dir);
+    let zero_dir = ObjectNode {
+        object_nonce: Some([0; OBJECT_NONCE_LEN]),
+        ..dir
+    };
+    assert_eq!(zero_dir.encode(), Err(FormatError::BadFlags));
+    // Ni la table des domaines ni celle des clés ne se chiffrent.
+    let table = ObjectNode {
+        id: 1,
+        kind: ObjectKind::DomainTable,
+        parent: 0,
+        domain: 0,
+        size: 128,
+        content: NodeContent::Inline(vec![0; 128 + SEAL_LEN]),
         ..n
     };
-    assert_eq!(dir.encode(), Err(FormatError::BadFlags));
+    assert_eq!(table.encode(), Err(FormatError::BadFlags));
+}
+
+/// Nom chiffré (0.21.0) : hachage (16) ‖ nonce (24) ‖ nom rempli à 32
+/// octets près ‖ étiquette (16), soit 88 à 312 octets.
+#[test]
+fn sealed_names_are_88_to_312_bytes_in_steps_of_32() {
+    assert_eq!(sealed_name_len(1), 88);
+    assert_eq!(sealed_name_len(32), 88);
+    assert_eq!(sealed_name_len(33), 120);
+    assert_eq!(sealed_name_len(255), 312);
+    assert_eq!(MAX_SEALED_NAME_LEN, 312);
+    for len in 1..=MAX_NAME_LEN {
+        let stored = vec![0xA5; sealed_name_len(len)];
+        assert_eq!(validate_sealed_name(&stored), Ok(()), "{len}");
+        assert_eq!(validate_stored_name(&stored, true), Ok(()));
+    }
+    for len in [0usize, 56, 87, 89, 100, 119, 313, 344] {
+        assert_eq!(
+            validate_sealed_name(&vec![0xA5; len]),
+            Err(FormatError::BadName),
+            "{len}"
+        );
+    }
+    // Un dossier en clair n'accepte que des noms clairs ; un dossier aux
+    // noms chiffrés, que des noms chiffrés.
+    assert_eq!(validate_stored_name(b"a", true), Err(FormatError::BadName));
+    assert_eq!(
+        validate_stored_name(&[0xA5; 88], false),
+        Err(FormatError::BadName)
+    );
+    // Un nœud de dossier, qui ne connaît pas son dossier, accepte l'un et
+    // l'autre, triés octet par octet.
+    let leaf = DirNode::Leaf(vec![
+        DirEntry {
+            name: vec![0x10; 88],
+            object: 16,
+            kind: ObjectKind::File,
+        },
+        DirEntry {
+            name: vec![0xF0; 312],
+            object: 17,
+            kind: ObjectKind::Directory,
+        },
+    ]);
+    let b = leaf.encode(20, 3, 0).unwrap();
+    assert_eq!(DirNode::decode(&b).unwrap().1, leaf);
 }
 
 #[test]

@@ -21,6 +21,11 @@ sommes du chiffré, et liste le fichier avec `chiffre` à la place de la
 somme du contenu ; comme Ardoise verrouillé, il ne lit rien au-delà de
 leur nœud.
 
+Noms chiffrés (0.21.0) : un dossier peut aussi porter le drapeau et son
+nonce ; ses entrées portent alors des noms scellés (88 à 312 octets, par
+pas de 32). Sans clé, ce lecteur vérifie leur forme, leur ordre et leur
+nombre, liste le dossier avec `chiffre` et ne descend pas dedans.
+
 Usage : outils/lire.py IMAGE | outils/lire.py --corpus DOSSIER
 Sortie : 0 liste imprimée ; 1 volume refusé (règle enfreinte) ; 3 format
 non pris en charge (version ou fonction incompatible inconnue) ; 4 lecture
@@ -149,6 +154,12 @@ def extent(raw, sealed=False):
     need(1 <= length <= 16 and flags == (1 if sealed else 0), "étendue mal formée")
     need(len(raw) == ext_size(sealed), "étendue : taille")
     return logical, length, phys, birth, s
+
+
+def valid_sealed_name(name):
+    # Empreinte (16), nonce (24), nom bourré à un multiple de 32 (32 à
+    # 256), étiquette (16).
+    return 88 <= len(name) <= 312 and (len(name) - 56) % 32 == 0
 
 
 def valid_name(name):
@@ -337,8 +348,9 @@ class Volume:
         domain, size = u32(b, 36), u64(b, 40)
         created, modified, parent, blocks = u64(b, 48), u64(b, 56), u64(b, 64), u64(b, 72)
         if sealed:
-            # Seul un fichier se chiffre, sous un nonce d'objet non nul.
-            need(kind == O_FILE and any(b[80:96]), "drapeaux")
+            # Fichier (contenu) ou dossier (noms), sous un nonce d'objet
+            # non nul (0.21.0 pour le dossier).
+            need(kind in (O_FILE, O_DIR) and any(b[80:96]), "drapeaux")
         else:
             zeros(b, 80, 96, "réservé (nonce)")
         zeros(b, 3168, BS, "réservé")
@@ -452,7 +464,7 @@ class Volume:
             up = keys[i + 1] if i + 1 < len(keys) else upper
             self.extents(child, level - 1, oid, (k, up, True), limit, out, sealed)
 
-    def entries(self, p, level, oid, bounds, out):
+    def entries(self, p, level, oid, bounds, out, sealed=False):
         lower, upper, exact = bounds
         b, birth, count = self.tree_node(p, K_DIR, level, oid)
         at = 32
@@ -479,7 +491,8 @@ class Volume:
                 at += 34 + ln
         zeros(b, at, BS, "nœud de dossier : reste non nul")
         need(level == 0 or count >= 2, "nœud interne de dossier : nombre")
-        need(all(valid_name(n) for n, _, _ in items), "nom invalide")
+        valid = valid_sealed_name if sealed else valid_name
+        need(all(valid(n) for n, _, _ in items), "nom invalide")
         keys = [n for n, _, _ in items]
         self.check_keys(keys, lower, upper, exact)
         if level == 0:
@@ -487,7 +500,7 @@ class Volume:
             return
         for i, (k, sub, _) in enumerate(items):
             up = keys[i + 1] if i + 1 < len(keys) else upper
-            self.entries(sub, level - 1, oid, (k, up, True), out)
+            self.entries(sub, level - 1, oid, (k, up, True), out, sealed)
 
     # -- Contenus ----------------------------------------------------------
 
@@ -529,7 +542,7 @@ class Volume:
             if root is None:
                 return
             items = []
-            self.entries(root, root[4], oid, (b"", None, False), items)
+            self.entries(root, root[4], oid, (b"", None, False), items, n["sealed"])
             need(len(items) == n["size"], "dossier : nombre d'entrées")
             for name, child, kind in items:
                 path = prefix + name.decode("utf-8")
@@ -538,7 +551,17 @@ class Volume:
                 # Le parent de l'objet est le dossier qui le désigne (5.15) :
                 # aucun cycle, aucun objet atteint deux fois.
                 need(cn["parent"] == oid, f"parent de {child}")
-                if kind == O_DIR:
+                if kind == O_DIR and cn["sealed"]:
+                    # Noms scellés et sans clé : la forme, l'ordre et le
+                    # nombre se vérifient, le dossier se liste sans ses
+                    # entrées, comme Ardoise verrouillé.
+                    sub = cn["content"][1]
+                    seen = []
+                    if sub is not None:
+                        self.entries(sub, sub[4], child, (b"", None, False), seen, True)
+                    need(len(seen) == cn["size"], "dossier : nombre d'entrées")
+                    lines.append(f"{path}/\td\t{cn['size']}\tchiffre")
+                elif kind == O_DIR:
                     lines.append(f"{path}/\td\t{cn['size']}\t-")
                     walk(path + "/", child, cn)
                 else:

@@ -6,6 +6,7 @@
 //! secret ──(Argon2id | HKDF)──▶ clé d'emplacement ──enveloppe──▶ clé maîtresse (VMK)
 //! VMK ──HKDF « ardoise.domain-key.v1 » (UUID, domaine, utilisateur, application, version)──▶ clé de domaine
 //! clé de domaine ──HKDF « ardoise.file-key.v1 » (nonce d'objet)──▶ clé du fichier
+//! clé de domaine ──HKDF « ardoise.names-key.v1 » (nonce du dossier)──▶ clé des noms (0.21.0)
 //! ```
 //!
 //! La clé maîtresse ne s'écrit qu'enveloppée ; les clés de domaine et de
@@ -18,8 +19,9 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use ardoise_format::{
-    Domain, KeySlot, KeyTable, OBJECT_NONCE_LEN, SEAL_LEN, SEAL_NONCE_LEN, SEAL_TAG_LEN,
-    SLOT_SALT_LEN, Seal, SlotKind, WRAPPED_KEY_LEN,
+    Domain, KeySlot, KeyTable, NAME_HASH_LEN, OBJECT_NONCE_LEN, ObjectKind, SEAL_LEN,
+    SEAL_NONCE_LEN, SEAL_TAG_LEN, SLOT_SALT_LEN, Seal, SlotKind, WRAPPED_KEY_LEN, sealed_name_len,
+    validate_name, validate_sealed_name,
 };
 use onyx_crypto::{
     CryptoError, Domain as Label, EntropySource, Generator, KdfParams, Key32, RandomError, aead,
@@ -33,6 +35,9 @@ const FILE_KEY: Label = Label::new(b"ardoise.file-key.v1");
 const RECOVERY_KEY: Label = Label::new(b"ardoise.recovery-key.v1");
 const EXTENT_AD: &[u8] = b"ardoise.extent.v1";
 const INLINE_AD: &[u8] = b"ardoise.inline.v1";
+const NAMES_KEY: Label = Label::new(b"ardoise.names-key.v1");
+const NAME_HASH: Label = Label::new(b"ardoise.name-hash.v1");
+const NAME_AD: &[u8] = b"ardoise.name.v1";
 const SLOT_AD: &[u8] = b"ardoise.keyslot.v1";
 
 /// Longueur d'une clé de secours.
@@ -161,6 +166,24 @@ impl Keyring {
     fn file_key(&self, index: u32, nonce: &[u8; OBJECT_NONCE_LEN]) -> Result<Key32, Error> {
         let domain = self.domains.get(&index).ok_or(Error::Locked)?;
         hkdf_sha512(&FILE_KEY, &self.uuid, &[domain.expose()], &[nonce]).map_err(bug)
+    }
+
+    /// Clé des noms du dossier `dir` (nonce `nonce`) du domaine `index` ;
+    /// [`Error::Locked`] si le domaine n'a pas de clé.
+    pub(crate) fn names(
+        &self,
+        index: u32,
+        dir: u64,
+        nonce: &[u8; OBJECT_NONCE_LEN],
+    ) -> Result<NameKey, Error> {
+        let domain = self.domains.get(&index).ok_or(Error::Locked)?;
+        let key = hkdf_sha512(&NAMES_KEY, &self.uuid, &[domain.expose()], &[nonce]).map_err(bug)?;
+        Ok(NameKey {
+            key,
+            uuid: self.uuid,
+            domain: index,
+            dir,
+        })
     }
 
     /// Ce qui lie un contenu à sa place : volume, domaine, version de clé,
@@ -381,6 +404,118 @@ pub(crate) fn object_nonce(rng: &mut Rng) -> Result<[u8; OBJECT_NONCE_LEN], Erro
         if n != [0; OBJECT_NONCE_LEN] {
             return Ok(n);
         }
+    }
+}
+
+/// Clé des noms d'un dossier chiffré (0.21.0). Un nom stocké est
+/// `hachage (16) ‖ nonce (24) ‖ nom rempli de zéros à 32 octets près ‖
+/// étiquette (16)` : le hachage à clé, en tête, garde la recherche par nom
+/// en `O(log n)` sans dire le nom ; il dépend du dossier (sa clé vient du
+/// nonce du dossier), deux dossiers ne montrent donc pas qu'ils tiennent un
+/// même nom. Le nom est scellé sous un nonce tiré de l'aléa, et ses données
+/// associées le lient à son volume, son domaine, son dossier, l'objet qu'il
+/// désigne et son genre : une entrée copiée ailleurs, ou qui désignerait un
+/// autre objet, ne s'ouvre pas.
+pub(crate) struct NameKey {
+    key: Key32,
+    uuid: [u8; 16],
+    domain: u32,
+    dir: u64,
+}
+
+impl core::fmt::Debug for NameKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "NameKey(domaine {}, dossier {})", self.domain, self.dir)
+    }
+}
+
+impl NameKey {
+    /// Hachage à clé du nom clair `name`.
+    pub(crate) fn hash(&self, name: &[u8]) -> Result<[u8; NAME_HASH_LEN], Error> {
+        let full =
+            hkdf_sha512(&NAME_HASH, &self.uuid, &[self.key.expose()], &[name]).map_err(bug)?;
+        let mut out = [0u8; NAME_HASH_LEN];
+        out.copy_from_slice(full.expose().get(..NAME_HASH_LEN).ok_or(Error::TooLarge)?);
+        Ok(out)
+    }
+
+    fn ad(&self, object: u64, kind: ObjectKind, hash: &[u8]) -> Vec<u8> {
+        let mut ad = Vec::with_capacity(NAME_AD.len().saturating_add(48));
+        ad.extend_from_slice(NAME_AD);
+        ad.extend_from_slice(&self.uuid);
+        ad.extend_from_slice(&self.domain.to_le_bytes());
+        ad.extend_from_slice(&self.dir.to_le_bytes());
+        ad.extend_from_slice(&object.to_le_bytes());
+        ad.push(kind as u8);
+        ad.extend_from_slice(hash);
+        ad
+    }
+
+    /// Le nom stocké du nom clair `name` (valide) qui désigne `object`, de
+    /// genre `kind`.
+    pub(crate) fn seal(
+        &self,
+        rng: &mut Rng,
+        name: &[u8],
+        object: u64,
+        kind: ObjectKind,
+    ) -> Result<Vec<u8>, Error> {
+        validate_name(name).map_err(|_| Error::InvalidName)?;
+        let hash = self.hash(name)?;
+        let mut body = name.to_vec();
+        body.resize(
+            sealed_name_len(name.len()).saturating_sub(NAME_HASH_LEN + SEAL_LEN),
+            0,
+        );
+        let s = seal(&self.key, rng, &self.ad(object, kind, &hash), &mut body)?;
+        let mut out = Vec::with_capacity(sealed_name_len(name.len()));
+        out.extend_from_slice(&hash);
+        out.extend_from_slice(&s.nonce);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&s.tag);
+        Ok(out)
+    }
+
+    /// Le nom clair d'un nom stocké qui désigne `object` (genre `kind`) ;
+    /// [`Error::Integrity`] s'il ne s'authentifie pas, n'a pas la forme
+    /// d'un nom chiffré, ou ne donne pas un nom valide de ce hachage.
+    pub(crate) fn open(
+        &self,
+        stored: &[u8],
+        object: u64,
+        kind: ObjectKind,
+    ) -> Result<Vec<u8>, Error> {
+        let bad = Error::Integrity { object: self.dir };
+        validate_sealed_name(stored).map_err(|_| bad)?;
+        let (hash, rest) = stored.split_at(NAME_HASH_LEN);
+        let (nonce, rest) = rest.split_at(SEAL_NONCE_LEN);
+        let (body, tag) = rest.split_at(rest.len().saturating_sub(SEAL_TAG_LEN));
+        let nonce: &[u8; SEAL_NONCE_LEN] = nonce.try_into().map_err(|_| bad)?;
+        let tag: &[u8; SEAL_TAG_LEN] = tag.try_into().map_err(|_| bad)?;
+        let mut plain = body.to_vec();
+        aead::open_detached(
+            &self.key,
+            nonce,
+            &self.ad(object, kind, hash),
+            &mut plain,
+            tag,
+        )
+        .map_err(|_| bad)?;
+        // Rempli de zéros : un nom n'en contient jamais.
+        let len = plain
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| i.saturating_add(1));
+        plain.truncate(len);
+        // Le remplissage est le plus court possible, et le hachage est le
+        // bon : sinon, un écrivain fautif.
+        if validate_name(&plain).is_err()
+            || sealed_name_len(plain.len()) != stored.len()
+            || self.hash(&plain)? != *hash
+        {
+            return Err(bad);
+        }
+        Ok(plain)
     }
 }
 
@@ -623,5 +758,132 @@ mod tests {
             !shown.contains(&format!("{:?}", keys.vmk.expose())),
             "{shown}"
         );
+    }
+
+    /// Noms chiffrés (0.21.0), sans Argon2id : sous Miri aussi.
+    #[test]
+    fn a_sealed_name_opens_only_for_its_dir_object_and_kind() {
+        let mut rng = generator(3);
+        let keys = keyring(&mut rng);
+        let names = |domain, dir, n| keys.names(domain, dir, &[n; OBJECT_NONCE_LEN]);
+        let k = names(1, 30, 9).unwrap_or_else(|_| panic!("clé"));
+        for name in [
+            &b"a"[..],
+            b"fichier.txt",
+            &[b'z'; 32],
+            &[b'y'; 33],
+            &[b'x'; 255],
+        ] {
+            let s = k
+                .seal(&mut rng, name, 40, ObjectKind::File)
+                .unwrap_or_else(|_| panic!("scellement"));
+            assert_eq!(s.len(), sealed_name_len(name.len()));
+            assert!(
+                !s.windows(name.len().min(8))
+                    .any(|w| w == &name[..name.len().min(8)])
+            );
+            assert_eq!(k.open(&s, 40, ObjectKind::File).ok().as_deref(), Some(name));
+            // Un autre objet, un autre genre, un autre dossier, un autre
+            // domaine : refusé.
+            for (key, object, kind) in [(&k, 41, ObjectKind::File), (&k, 40, ObjectKind::Directory)]
+            {
+                assert!(matches!(
+                    key.open(&s, object, kind),
+                    Err(Error::Integrity { .. })
+                ));
+            }
+            for other in [names(1, 31, 9), names(1, 30, 8), names(2, 30, 9)] {
+                let other = other.unwrap_or_else(|_| panic!("clé"));
+                assert!(matches!(
+                    other.open(&s, 40, ObjectKind::File),
+                    Err(Error::Integrity { .. })
+                ));
+            }
+        }
+        // Le même nom scellé deux fois : deux nonces, même hachage.
+        let one = k
+            .seal(&mut rng, b"n", 40, ObjectKind::File)
+            .unwrap_or_default();
+        let two = k
+            .seal(&mut rng, b"n", 40, ObjectKind::File)
+            .unwrap_or_default();
+        assert_ne!(one, two);
+        assert_eq!(one.get(..16), two.get(..16));
+        // Deux dossiers ne montrent pas qu'ils tiennent le même nom.
+        let other = names(1, 30, 10).unwrap_or_else(|_| panic!("clé"));
+        assert_ne!(k.hash(b"n").ok(), other.hash(b"n").ok());
+        // Verrouillé : pas de clé de noms.
+        assert!(matches!(names(3, 30, 9), Err(Error::Locked)));
+    }
+
+    /// La limite, écrite : un nom scellé montre la tranche de 32 octets de
+    /// sa longueur, pas davantage ; deux noms égaux ne se reconnaissent pas
+    /// (nonce neuf à chaque scellement), sauf par leur hachage dans un
+    /// même dossier.
+    #[test]
+    fn a_sealed_name_shows_only_its_length_bucket() {
+        let mut rng = generator(5);
+        let keys = keyring(&mut rng);
+        let k = keys
+            .names(1, 30, &[9; OBJECT_NONCE_LEN])
+            .unwrap_or_else(|_| panic!("clé"));
+        let len = |rng: &mut _, n: usize| {
+            k.seal(rng, &alloc::vec![b'q'; n], 40, ObjectKind::File)
+                .unwrap_or_else(|_| panic!("scellement"))
+                .len()
+        };
+        for (lo, hi, stored) in [(1, 32, 88), (33, 64, 120), (225, 255, 312)] {
+            assert_eq!((len(&mut rng, lo), len(&mut rng, hi)), (stored, stored));
+        }
+        let a = k.seal(&mut rng, b"meme", 40, ObjectKind::File);
+        let b = k.seal(&mut rng, b"meme", 40, ObjectKind::File);
+        let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+        assert_eq!(a.get(..16), b.get(..16), "même hachage dans le dossier");
+        assert_ne!(a.get(16..), b.get(16..), "nonce et chiffré neufs");
+    }
+
+    #[test]
+    fn a_forged_name_is_refused_without_panic() {
+        let mut rng = generator(4);
+        let keys = keyring(&mut rng);
+        let k = keys
+            .names(1, 30, &[9; OBJECT_NONCE_LEN])
+            .unwrap_or_else(|_| panic!("clé"));
+        let s = k
+            .seal(&mut rng, b"secret", 40, ObjectKind::File)
+            .unwrap_or_default();
+        // Chaque octet retourné (sous Miri, un sur sept).
+        let step = if cfg!(miri) { 7 } else { 1 };
+        for at in (0..s.len()).step_by(step) {
+            let mut f = s.clone();
+            if let Some(b) = f.get_mut(at) {
+                *b ^= 0x10;
+            }
+            assert!(matches!(
+                k.open(&f, 40, ObjectKind::File),
+                Err(Error::Integrity { .. })
+            ));
+        }
+        // Tronqué ou allongé : n'a plus la forme d'un nom chiffré.
+        for len in [0, 87, s.len() - 1] {
+            let f = s.get(..len).unwrap_or_default();
+            assert!(matches!(
+                k.open(f, 40, ObjectKind::File),
+                Err(Error::Integrity { .. })
+            ));
+        }
+        let mut long = s.clone();
+        long.extend_from_slice(&[0; 32]);
+        assert!(matches!(
+            k.open(&long, 40, ObjectKind::File),
+            Err(Error::Integrity { .. })
+        ));
+        // Un nom invalide ne se scelle pas.
+        for bad in [&b""[..], b".", b"..", b"a/b", b"a\0"] {
+            assert!(matches!(
+                k.seal(&mut rng, bad, 40, ObjectKind::File),
+                Err(Error::InvalidName)
+            ));
+        }
     }
 }

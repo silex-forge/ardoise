@@ -200,11 +200,25 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             }
             // Un fichier chiffré est lié à la clé de son domaine (0.19.0).
             let file = o.node.kind == ObjectKind::File;
-            let old = o.node.domain;
+            let dir = o.node.kind == ObjectKind::Directory;
+            let (old, empty) = (o.node.domain, o.node.size == 0);
+            let sealed = o.node.object_nonce.is_some();
             if file && (w.encrypted_domain(old) || w.encrypted_domain(domain)) {
                 return Err(Error::CrossDomain);
             }
+            // Un dossier vide prend les noms de son domaine (chiffrés ou
+            // non, 0.21.0) ; plein, il garde les siens, sauf à sortir d'un
+            // domaine chiffré, refusé.
+            let nonce = match (dir, w.encrypted_domain(domain), sealed, empty) {
+                (true, true, false, true) => Some(Some(w.fresh_nonce()?)),
+                (true, false, true, true) => Some(None),
+                (true, false, true, false) => return Err(Error::CrossDomain),
+                _ => None,
+            };
             let o = w.obj_mut(id, budget)?;
+            if let Some(n) = nonce {
+                o.node.object_nonce = n;
+            }
             let (old, blocks) = (o.node.domain, measure(o).blocks);
             o.node.domain = domain;
             w.usage(old, blocks, 0)?;

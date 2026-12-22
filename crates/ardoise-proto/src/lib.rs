@@ -31,7 +31,9 @@ mod path;
 mod secours;
 mod wire;
 
-pub use client::{Client, Entry, Error, Link, Opened, REPLACE_PATH_MAX, REPLACE_SUFFIX, Staged};
+pub use client::{
+    Client, Entry, Error, Link, Opened, REPLACE_PATH_MAX, REPLACE_SUFFIX, Staged, TREE_PREFIX,
+};
 pub use path::{components, split_last, valid_name, valid_path};
 pub use secours::{RECOVERY_TEXT_LEN, parse_recovery, recovery_text};
 pub use wire::{Expect, Hidden, KeyState, Reply, Request};
