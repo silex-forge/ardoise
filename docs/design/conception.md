@@ -214,7 +214,7 @@ peut être bien formé qu'à un seul endroit.
 | 13 | copies des métadonnées | 1 (Q-A3 ; 2 réservé) |
 | 14..16 | réservé | 0 |
 | 16..20 | taille de bloc | 4 096 |
-| 20..24 | fonctions **incompatibles** | bit 0 (`ENCRYPTION`, 0.19.0) : le volume chiffre des domaines et porte la table des clés (objet 4, 5.13) ; tout autre bit : volume refusé |
+| 20..24 | fonctions **incompatibles** | bit 0 (`ENCRYPTION`, 0.19.0) : le volume chiffre des domaines et porte la table des clés (objet 4, 5.13) ; bit 1 (`DATES`, 0.20.0) : des nœuds portent des dates UTC (drapeau `DATED`, 5.9), posé à chaque validation par un écrivain 0.20.0 ; tout autre bit : volume refusé |
 | 24..28 | fonctions **compatibles en lecture seule** | bit 0 (`RO_COMPAT_OBJECT_COUNTS`, 0.18.0) : chaque domaine autre que le système compte ses objets (5.11) ; posé par toute validation d'un écrivain 0.18.0 |
 | 28..32 | fonctions **compatibles** | bits connus : aucun en v2 |
 | 32..40 | `total_blocks` | 64 ≤ N ≤ 2⁴⁰, N ≤ taille de la partition |
@@ -363,11 +363,11 @@ rangement 1, sinon 0), puis :
 |---|---|---|
 | 32 | genre d'objet | 1 fichier, 2 dossier, 3 table des domaines, 4 table des clés (0.19.0) |
 | 33 | rangement | 0 en ligne, 1 liste d'étendues, 2 arbre d'étendues, 3 arbre de dossier |
-| 34..36 | drapeaux | 0 ; bit 0 (`ENCRYPTED`, 0.19.0) : contenu chiffré, fichier seulement, sous `ENCRYPTION` (5.13) ; un dossier aux noms chiffrés reste refusé |
+| 34..36 | drapeaux | 0 ; bit 0 (`ENCRYPTED`, 0.19.0) : contenu chiffré, fichier seulement, sous `ENCRYPTION` (5.13) ; un dossier aux noms chiffrés reste refusé ; bit 1 (`DATED`, 0.20.0) : création et modification sont des heures UTC, sous `DATES` seulement (5.9.1) ; tout autre bit refusé |
 | 36..40 | domaine | indice dans la table des domaines |
 | 40..48 | taille | octets (fichier, table) ; entrées (dossier) |
-| 48..56 | création | ns UTC |
-| 56..64 | modification | ns UTC, ≥ création |
+| 48..56 | création | `DATED` : ns UTC, 0 = inconnue ; sinon heure d'avant 0.20.0, rendue inconnue (5.9.1) |
+| 56..64 | modification | `DATED` : ns UTC, 0 = inconnue, sans ordre imposé ; sinon ≥ création, rendue inconnue |
 | 64..72 | parent | identifiant du dossier parent ; 0 pour la racine et les objets 1 et 3 |
 | 72..80 | blocs comptés | blocs dont l'objet est le père : nœud, données, nœuds d'arbre |
 | 80..96 | nonce de l'objet | 0 en clair ; non nul et aléatoire pour un objet `ENCRYPTED` (dérivation de la clé du fichier, 5.13) |
@@ -391,6 +391,34 @@ dossier prend 3. Taille d'un fichier ≤ 2³² × 4 096 octets (au plus 2³²
 blocs, cohérent avec le bloc logique de 32 bits des étendues) ; d'un
 dossier ≤ 65 536. Pointeurs et étendues de la charge sont nés au plus tard
 à la génération d'écriture du nœud.
+
+#### 5.9.1 Dates (0.20.0)
+
+Chaque fichier et chaque dossier portent une date de **création** et une
+date de **modification** (contenu ou entrées), en nanosecondes UTC depuis
+1970. Pas de date d'accès : la tenir ferait de chaque lecture une
+écriture.
+
+- **Source de l'heure** : l'horloge UTC de Basalte (`clock_now(1)`), que le
+  chargeur transmet au noyau. Sans elle (Basalte rend `NotSupported`),
+  `ardoised` le dit au journal (« no UTC time, dates written are
+  unknown ») et écrit 0 : **inconnue**, jamais une date inventée (ni
+  l'heure depuis le démarrage, ni « la précédente + 1 »). L'outil `ardoise`
+  prend l'heure UTC de l'hôte ; `mkfs` date le volume construit de
+  `BuildOptions::time` (0 : inconnue).
+- **Ordre** : aucun sous `DATED`. Une horloge remise en arrière (fuseau,
+  réglage, pile de l'horloge vide) est suivie telle quelle : la
+  modification peut précéder la création, ce n'est pas une corruption.
+- **Format versionné** : drapeau `DATED` du nœud (bit 1) sous la fonction
+  incompatible `DATES` (bit 1). Un nœud `DATED` sur un volume sans `DATES`
+  est refusé (`DatesWithoutFeature`) ; un lecteur d'avant 0.20.0 refuse un
+  volume `DATES` au lieu de lire comme des dates ce qui n'en serait pas.
+- **Migration paresseuse** : un volume d'avant 0.20.0 se monte tel quel ;
+  l'écrivain y pose `DATES` à sa première validation. Un nœud d'avant
+  (sans `DATED`) garde sa règle (modification ≥ création) et ses heures
+  sont rendues **inconnues** : les écrivains d'avant y mettaient l'heure
+  monotone depuis le démarrage, pas une date. Modifié, il devient `DATED` :
+  création inconnue (0), modification = l'heure du moment.
 
 ### 5.10 Arbres B+ (genres 4 et 5)
 
@@ -550,7 +578,7 @@ antérieure à 0.4.2 et déjà plein.
 |---|---|---|
 | Volume | 64 à 2⁴⁰ blocs (4 Pio) | `MIN_VOLUME_BLOCKS`, `MAX_VOLUME_BLOCKS` |
 | Objets créés sur la vie du volume | 2⁴⁸ − 16 (890 ans à 10 000 créations par seconde ; le v1 en permettait 2⁴⁰, 3,5 ans) | `OBJECT_ID_LIMIT` |
-| Fichier | 2³² blocs (16 Tio) | `MAX_FILE_BLOCKS` |
+| Fichier | 2³² blocs (16 Tio) ; en pratique, la mémoire en attente de l'écrivain borne la retouche d'un gros fichier (6.1.1) | `MAX_FILE_BLOCKS` |
 | Étendue | 16 blocs | `MAX_EXTENT_BLOCKS` |
 | Données en ligne | 3 072 octets | `MAX_INLINE` |
 | Étendues dans le nœud | 96 | `MAX_NODE_EXTENTS` |
@@ -834,8 +862,9 @@ travers lui rend l'état en attente. Rien ne touche le disque avant `sync`.
   les modifications en attente : la génération précédente reste la dernière.
   Un périphérique qui répond `durable() == false` est monté en lecture
   seule, sauf option explicite `allow_volatile`.
-- **Heure de modification** : `max(horloge, précédente + 1 ns)`, strictement
-  croissante même si l'horloge recule.
+- **Heure de modification** (0.20.0) : l'horloge, telle quelle — 0 quand
+  l'heure UTC manque (inconnue), et suivie si elle recule (5.9.1). Avant
+  0.20.0 : `max(horloge, précédente + 1 ns)`, une heure inventée.
 
 Limites connues, assumées à ce jalon : modifier un fichier charge toute sa
 liste d'étendues et réécrit son arbre d'étendues en entier ; un dossier
@@ -848,6 +877,50 @@ beaucoup d'objets modifiés à la fois sur un volume réduit à son plancher
 (la table des objets se réécrit par chemins) — les modifications restent
 en attente, en retirer ou les valider par parts ; une suppression lit
 l'arbre d'étendues deux fois, à l'opération puis à la validation.
+
+#### 6.1.1 Gros fichiers (0.20.0)
+
+Un fichier bien plus grand que la mémoire du client s'écrit par morceaux à
+un décalage, validés en route : ce que l'écrivain tient après une
+validation ne grandit pas avec le fichier (essai `ardoise-core`
+`tests/gros.rs` : 16 Mio sous 256 Kio de mémoire en attente). Charger les
+étendues d'un fichier lit chaque nœud de son arbre **une fois** (parcours
+dans l'ordre, mêmes vérifications que la recherche) ; avant 0.20.0, chaque
+étendue relisait la descente entière, et le chargement d'un fichier de
+quelques dizaines de Mio dépassait la borne de lecture d'`ardoised`.
+
+**Limite réelle** : le format admet 2³² blocs par fichier (16 Tio). Ce qui
+borne en pratique la retouche d'un gros fichier est la liste d'étendues
+chargée, 48 octets par étendue (64 Kio de données au plus) contre la
+mémoire en attente : avec les 4 Mio d'`ardoised`, un fichier se modifie
+jusqu'à environ **5 Gio** (87 000 étendues pleines ; moins si ses
+étendues sont courtes, un fichier écrit en désordre) ; avec les 64 Mio par
+défaut de l'outil `ardoise`, environ 85 Gio. Au-delà, l'écriture est
+refusée `PendingLimit`, sans effet ; lire, copier vers un autre fichier
+et supprimer restent possibles. Mesuré sur l'hôte (outil `ardoise`) :
+4 Gio écrits par `put` en 39 s (130 validations), volume sain à `check`
+(7 s), relus à l'octet par `cat` (31 s).
+
+**Écrire sans trace à moitié** : écriture sous le nom d'à côté
+`<nom>.~sfs` (tu dans les listages), puis renommage remplaçant, atomique
+dans une validation (`Client::stage`, `Client::install`,
+`Client::abandon`) — plutôt qu'une transaction : le mécanisme existait
+déjà (`Client::replace`), un renommage est une seule validation quelle que
+soit la taille, et le fichier provisoire peut être validé par parts sans
+rien exposer. Après une coupure, le nom final est l'ancien contenu entier
+ou le nouveau entier (essai `ardoise-sim` `tests/gros.rs`, par le vrai
+client et le vrai service, toutes les coupures). Le nom d'à côté laissé
+par un client mort est retiré au listage suivant de son dossier quand
+plus personne ne le tient ; son espace et son quota restent pris
+jusque-là.
+
+**Copie côté service** (opération 23) : par pas de 4 Kio lus puis écrits
+dans le service, au plus 1 Mio par appel ; deux messages pour 1 Mio au
+lieu de 8 192 (4 096 lectures et 4 096 écritures de 256 octets). Pas de
+partage d'étendues (reflink) : le format n'a pas de compte de références
+(règle 1 de 5.15, chaque bloc atteint au plus une fois). L'avancement est
+le décalage que tient le client entre deux appels ; annuler, c'est cesser
+d'appeler (puis `abandon`).
 
 ### 6.2 Vérification de surface (`scrub`)
 

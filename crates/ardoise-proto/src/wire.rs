@@ -7,7 +7,10 @@
 //! donnée inattendue est un refus : un message n'a qu'une écriture.
 
 use crate::path::{valid_name, valid_path};
-use crate::{DATA_MAX, Handle, Kind, Metadata, OpenFlags, PHRASE_MAX, RECOVERY_LEN, Status, Words};
+use crate::{
+    COPY_MAX, DATA_MAX, Handle, Kind, Metadata, OpenFlags, PHRASE_MAX, RECOVERY_LEN, Space, Status,
+    Words, time_word, word_time,
+};
 
 const OPEN: u64 = 1;
 const CLOSE: u64 = 2;
@@ -30,6 +33,18 @@ const UNLOCK: u64 = 18;
 const CHANGE_PASSPHRASE: u64 = 19;
 const ROTATE: u64 = 20;
 const LOCK: u64 = 21;
+const SPACE: u64 = 22;
+const COPY: u64 = 23;
+
+/// Décalage de la taille dans le mot 1 d'une réponse datée : genre dans
+/// l'octet bas, taille au-dessus (moins de 2⁵⁶ octets ; le format d'Ardoise
+/// borne un fichier à 2⁴⁴).
+const SIZE_SHIFT: u32 = 8;
+/// Octets de l'espace dans les données de sa réponse : quota, usage, quota
+/// d'objets, objets.
+const SPACE_LEN: usize = 32;
+/// Octets des deux décalages d'une copie.
+const OFFSETS_LEN: usize = 16;
 
 /// Octets secrets d'une demande (phrase, clé de secours) : ils ne
 /// s'affichent jamais, même au débogage (`{:?}` rend `Hidden(…)`).
@@ -124,16 +139,22 @@ pub enum Request<'a> {
         handle: Handle,
         /// Nom de l'entrée précédente ; vide : la première.
         after: &'a [u8],
+        /// Avec la date de création (mot 2 = 1, 0.20.0).
+        dated: bool,
     },
     /// Métadonnées d'un objet ouvert.
     Stat {
         /// Poignée.
         handle: Handle,
+        /// Avec la date de création (mot 2 = 1, 0.20.0).
+        dated: bool,
     },
     /// Métadonnées d'un objet nommé.
     StatPath {
         /// Chemin ; vide : le sous-arbre du client.
         path: &'a [u8],
+        /// Avec la date de création (mot 2 = 1, 0.20.0).
+        dated: bool,
     },
     /// Crée un dossier (création exclusive).
     MakeDir {
@@ -215,6 +236,23 @@ pub enum Request<'a> {
     },
     /// Reverrouille le volume : les clés sont effacées.
     Lock,
+    /// L'espace du volume vu par l'appelant (0.20.0).
+    Space,
+    /// Copie côté service (0.20.0) : jusqu'à [`COPY_MAX`] octets de `from`
+    /// à `to`, sans passer par le client. Rend les octets copiés ; moins
+    /// que demandé : la source était finie.
+    Copy {
+        /// Poignée d'un fichier, à lire.
+        from: Handle,
+        /// Premier octet lu.
+        from_offset: u64,
+        /// Poignée d'un fichier ouvert en écriture.
+        to: Handle,
+        /// Premier octet écrit.
+        to_offset: u64,
+        /// Octets, 1 à [`COPY_MAX`].
+        len: u32,
+    },
 }
 
 /// Forme de la réponse qu'une demande attend.
@@ -232,6 +270,14 @@ pub enum Expect {
     Entry,
     /// [`Reply::Meta`].
     Meta,
+    /// [`Reply::DatedEntry`] ou [`Reply::End`] (0.20.0).
+    DatedEntry,
+    /// [`Reply::DatedMeta`] (0.20.0).
+    DatedMeta,
+    /// [`Reply::Space`] (0.20.0).
+    Space,
+    /// [`Reply::Copied`] (0.20.0).
+    Copied,
     /// [`Reply::Synced`].
     Synced,
     /// [`Reply::Derived`].
@@ -286,6 +332,20 @@ fn named(data: &[u8]) -> Result<&[u8], Status> {
     }
 }
 
+/// Le mot 2 d'une demande qui peut être datée : 0 ou 1.
+fn dated(word: u64) -> Result<bool, Status> {
+    match word {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Status::BadRequest),
+    }
+}
+
+/// Un mot de 64 bits, petit-boutiste, en tête de `data`.
+fn le_word(data: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(..8)?.try_into().ok()?))
+}
+
 /// Une phrase : 1 à [`PHRASE_MAX`] octets, quels qu'ils soient.
 fn phrase(data: &[u8]) -> Result<Hidden<'_>, Status> {
     if data.is_empty() || data.len() > PHRASE_MAX {
@@ -316,8 +376,14 @@ impl<'a> Request<'a> {
             | Self::Activate { .. }
             | Self::Rotate { .. } => Expect::Data,
             Self::Write { .. } => Expect::Written,
-            Self::List { .. } => Expect::Entry,
-            Self::Stat { .. } | Self::StatPath { .. } => Expect::Meta,
+            Self::List { dated: false, .. } => Expect::Entry,
+            Self::List { dated: true, .. } => Expect::DatedEntry,
+            Self::Stat { dated: false, .. } | Self::StatPath { dated: false, .. } => Expect::Meta,
+            Self::Stat { dated: true, .. } | Self::StatPath { dated: true, .. } => {
+                Expect::DatedMeta
+            }
+            Self::Space => Expect::Space,
+            Self::Copy { .. } => Expect::Copied,
             Self::Sync => Expect::Synced,
             Self::Derive { .. } | Self::Private { .. } => Expect::Derived,
             Self::Release
@@ -361,9 +427,18 @@ impl<'a> Request<'a> {
                 data,
             } => ([WRITE, raw(handle), *offset, 0], fill(out, &[data])?),
             Self::Truncate { handle, size } => ([TRUNCATE, raw(handle), *size, 0], 0),
-            Self::List { handle, after } => ([LIST, raw(handle), 0, 0], fill(out, &[after])?),
-            Self::Stat { handle } => ([STAT, raw(handle), 0, 0], 0),
-            Self::StatPath { path } => ([STAT, 0, 0, 0], fill(out, &[path])?),
+            Self::List {
+                handle,
+                after,
+                dated,
+            } => (
+                [LIST, raw(handle), u64::from(*dated), 0],
+                fill(out, &[after])?,
+            ),
+            Self::Stat { handle, dated } => ([STAT, raw(handle), u64::from(*dated), 0], 0),
+            Self::StatPath { path, dated } => {
+                ([STAT, 0, u64::from(*dated), 0], fill(out, &[path])?)
+            }
             Self::MakeDir { path } => ([MAKE_DIR, 0, 0, 0], fill(out, &[path])?),
             Self::Rename { from, to, replace } => (
                 [
@@ -402,6 +477,17 @@ impl<'a> Request<'a> {
                 fill(out, &[current.0, new.0])?,
             ),
             Self::Lock => ([LOCK, 0, 0, 0], 0),
+            Self::Space => ([SPACE, 0, 0, 0], 0),
+            Self::Copy {
+                from,
+                from_offset,
+                to,
+                to_offset,
+                len,
+            } => (
+                [COPY, raw(from), raw(to), u64::from(*len)],
+                fill(out, &[&from_offset.to_le_bytes(), &to_offset.to_le_bytes()])?,
+            ),
         })
     }
 
@@ -465,7 +551,8 @@ impl<'a> Request<'a> {
                 })
             }
             LIST => {
-                zero(&[b, c])?;
+                zero(&[c])?;
+                let dated = dated(b)?;
                 let handle = handle(a)?;
                 if !data.is_empty() && !valid_name(data) {
                     return Err(Status::InvalidName);
@@ -473,15 +560,23 @@ impl<'a> Request<'a> {
                 Ok(Self::List {
                     handle,
                     after: data,
+                    dated,
                 })
             }
             STAT => {
-                zero(&[b, c])?;
+                zero(&[c])?;
+                let dated = dated(b)?;
                 if a == 0 {
-                    return Ok(Self::StatPath { path: path(data)? });
+                    return Ok(Self::StatPath {
+                        path: path(data)?,
+                        dated,
+                    });
                 }
                 empty(data)?;
-                Ok(Self::Stat { handle: handle(a)? })
+                Ok(Self::Stat {
+                    handle: handle(a)?,
+                    dated,
+                })
             }
             MAKE_DIR => {
                 zero(&[a, b, c])?;
@@ -587,6 +682,33 @@ impl<'a> Request<'a> {
                     Self::ChangePassphrase { current, new }
                 })
             }
+            SPACE => {
+                zero(&[a, b, c])?;
+                empty(data)?;
+                Ok(Self::Space)
+            }
+            COPY => {
+                let len = u32::try_from(c)
+                    .ok()
+                    .filter(|&len| len != 0 && len <= COPY_MAX)
+                    .ok_or(Status::BadRequest)?;
+                if data.len() != OFFSETS_LEN {
+                    return Err(Status::BadRequest);
+                }
+                let (from, to) = (handle(a)?, handle(b)?);
+                let from_offset = le_word(data).ok_or(Status::BadRequest)?;
+                let to_offset = data.get(8..).and_then(le_word).ok_or(Status::BadRequest)?;
+                let n = usize::try_from(len).map_err(|_| Status::BadRequest)?;
+                span(from_offset, n)?;
+                span(to_offset, n)?;
+                Ok(Self::Copy {
+                    from,
+                    from_offset,
+                    to,
+                    to_offset,
+                    len,
+                })
+            }
             _ => Err(Status::BadRequest),
         }
     }
@@ -621,8 +743,21 @@ pub enum Reply<'a> {
     },
     /// Plus d'entrée.
     End,
-    /// Métadonnées.
+    /// Métadonnées, sans la création.
     Meta(Metadata),
+    /// Une entrée de dossier, datée (0.20.0).
+    DatedEntry {
+        /// Nom.
+        name: &'a [u8],
+        /// Métadonnées, création comprise.
+        meta: Metadata,
+    },
+    /// Métadonnées, création comprise (0.20.0).
+    DatedMeta(Metadata),
+    /// L'espace du volume vu par le client (0.20.0).
+    Space(Space),
+    /// Octets copiés par le service, au plus [`COPY_MAX`] (0.20.0).
+    Copied(u32),
     /// Tout est validé.
     Synced {
         /// Génération du volume.
@@ -658,17 +793,27 @@ impl<'a> Reply<'a> {
                 fill(out, &[data])?,
             ),
             Self::Written(count) => (Expect::Written, [0, u64::from(*count), 0, 0], 0),
-            Self::Entry { name, meta } => (
-                Expect::Entry,
-                [0, meta.kind.code(), meta.size, meta.modified],
-                fill(out, &[name])?,
-            ),
+            Self::Entry { name, meta } => (Expect::Entry, meta_words(meta), fill(out, &[name])?),
             Self::End => (Expect::Entry, [0; 4], 0),
-            Self::Meta(meta) => (
-                Expect::Meta,
-                [0, meta.kind.code(), meta.size, meta.modified],
-                0,
+            Self::Meta(meta) => (Expect::Meta, meta_words(meta), 0),
+            Self::DatedEntry { name, meta } => {
+                (Expect::DatedEntry, dated_words(meta)?, fill(out, &[name])?)
+            }
+            Self::DatedMeta(meta) => (Expect::DatedMeta, dated_words(meta)?, 0),
+            Self::Space(space) => (
+                Expect::Space,
+                [0, space.total, space.free, 0],
+                fill(
+                    out,
+                    &[
+                        &space.limit.to_le_bytes(),
+                        &space.used.to_le_bytes(),
+                        &space.objects_limit.to_le_bytes(),
+                        &space.objects.to_le_bytes(),
+                    ],
+                )?,
             ),
+            Self::Copied(count) => (Expect::Copied, [0, u64::from(*count), 0, 0], 0),
             Self::Synced { generation } => (Expect::Synced, [0, *generation, 0, 0], 0),
             Self::Derived => (Expect::Derived, [0, 1, 0, 0], 0),
         })
@@ -706,30 +851,81 @@ impl<'a> Reply<'a> {
                     .filter(|&count| count != 0 && usize::from(count) <= DATA_MAX)?;
                 (b == 0 && c == 0 && bare).then_some(Self::Written(count))
             }
-            Expect::Entry => {
+            Expect::Entry | Expect::DatedEntry => {
                 if a == 0 {
                     return (b == 0 && c == 0 && bare).then_some(Self::End);
                 }
-                let kind = Kind::from_code(a)?;
-                valid_name(data).then_some(Self::Entry {
-                    name: data,
-                    meta: Metadata {
-                        kind,
-                        size: b,
-                        modified: c,
-                    },
-                })
+                if expect == Expect::Entry {
+                    let kind = Kind::from_code(a)?;
+                    return valid_name(data).then_some(Self::Entry {
+                        name: data,
+                        meta: meta(kind, b, c, None),
+                    });
+                }
+                let meta = dated_meta(a, b, c)?;
+                valid_name(data).then_some(Self::DatedEntry { name: data, meta })
             }
             Expect::Meta => {
                 let kind = Kind::from_code(a)?;
-                bare.then_some(Self::Meta(Metadata {
-                    kind,
-                    size: b,
-                    modified: c,
+                bare.then_some(Self::Meta(meta(kind, b, c, None)))
+            }
+            Expect::DatedMeta => bare.then_some(Self::DatedMeta(dated_meta(a, b, c)?)),
+            Expect::Space => {
+                if c != 0 || data.len() != SPACE_LEN {
+                    return None;
+                }
+                let at = |from: usize| data.get(from..).and_then(le_word);
+                Some(Self::Space(Space {
+                    total: a,
+                    free: b,
+                    limit: at(0)?,
+                    used: at(8)?,
+                    objects_limit: at(16)?,
+                    objects: at(24)?,
                 }))
+            }
+            Expect::Copied => {
+                let count = u32::try_from(a).ok().filter(|&n| n <= COPY_MAX)?;
+                (b == 0 && c == 0 && bare).then_some(Self::Copied(count))
             }
             Expect::Synced => (b == 0 && c == 0 && bare).then_some(Self::Synced { generation: a }),
             Expect::Derived => (a == 1 && b == 0 && c == 0 && bare).then_some(Self::Derived),
         }
     }
+}
+
+/// Mots 1 à 3 de métadonnées : genre, taille, modification (0 : inconnue).
+const fn meta_words(meta: &Metadata) -> Words {
+    [0, meta.kind.code(), meta.size, time_word(meta.modified)]
+}
+
+/// Métadonnées d'une réponse.
+const fn meta(kind: Kind, size: u64, modified: u64, created: Option<u64>) -> Metadata {
+    Metadata {
+        kind,
+        size,
+        created,
+        modified: word_time(modified),
+    }
+}
+
+/// Mots 1 à 3 d'une réponse datée : genre et taille, création,
+/// modification ; `None` pour une taille de 2⁵⁶ octets ou plus.
+fn dated_words(meta: &Metadata) -> Option<Words> {
+    (meta.size >> (64 - SIZE_SHIFT) == 0).then_some([
+        0,
+        meta.kind.code() | (meta.size << SIZE_SHIFT),
+        time_word(meta.created),
+        time_word(meta.modified),
+    ])
+}
+
+/// Métadonnées d'une réponse datée.
+fn dated_meta(packed: u64, created: u64, modified: u64) -> Option<Metadata> {
+    Some(Metadata {
+        kind: Kind::from_code(packed & 0xFF)?,
+        size: packed >> SIZE_SHIFT,
+        created: word_time(created),
+        modified: word_time(modified),
+    })
 }

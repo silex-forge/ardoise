@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DirNode, Extent, FormatError, HEADER_SIZE,
-    NodeContent, OBJ_DOMAINS, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS, Superblock,
-    bitmap_get, bitmap_set, check_radix, encode_radix, max_inline, max_node_extents,
+    INCOMPAT_DATES, NodeContent, OBJ_DOMAINS, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS,
+    Superblock, bitmap_get, bitmap_set, check_radix, encode_radix, max_inline, max_node_extents,
     radix_capacity, radix_digit, radix_entry, radix_height_for, seal_bitmap,
 };
 
@@ -807,8 +807,10 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             // Les domaines comptent leurs objets (0.18.0) : dit dès la
             // première validation, un volume d'avant compris.
             ro_compat: sb.ro_compat | RO_COMPAT_OBJECT_COUNTS,
-            // Le chiffrement, posé par `activate` (0.19.0).
-            incompat: sb.incompat | self.incompat,
+            // Le chiffrement, posé par `activate` (0.19.0) ; les dates
+            // (0.20.0), dès la première validation : tout nœud écrit
+            // depuis peut être daté.
+            incompat: sb.incompat | self.incompat | INCOMPAT_DATES,
             generation,
             object_table,
             space_map,

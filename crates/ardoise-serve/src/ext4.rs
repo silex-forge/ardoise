@@ -84,8 +84,13 @@ impl<D: BlockDevice> Volume for Ext4Volume<D> {
         Ok(Metadata {
             kind: kind(inode.kind),
             size: if directory { 0 } else { inode.size },
-            // Secondes d'ext4, nanosecondes du protocole.
-            modified: u64::from(inode.mtime).saturating_mul(1_000_000_000),
+            // La création d'ext4 (`i_crtime`) n'est pas lue : inconnue.
+            created: None,
+            // Secondes d'ext4, nanosecondes du protocole ; 0 : inconnue.
+            modified: match inode.mtime {
+                0 => None,
+                secs => Some(u64::from(secs).saturating_mul(1_000_000_000)),
+            },
         })
     }
 

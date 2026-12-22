@@ -8,11 +8,12 @@ use alloc::vec::Vec;
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, CIPHER_NONE, DirEntry, DirNode,
-    Domain, DomainKind, Extent, FIRST_USER_OBJECT, FormatError, MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS,
-    MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS, MIN_VOLUME_BLOCKS,
-    NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode, Pointer,
-    RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for, dir_leaf_entry_size,
-    encode_radix, radix_capacity, radix_height_for, seal_bitmap, validate_name,
+    Domain, DomainKind, Extent, FIRST_USER_OBJECT, FormatError, INCOMPAT_DATES, MAX_DIR_ENTRIES,
+    MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS,
+    MIN_VOLUME_BLOCKS, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode,
+    Pointer, RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for,
+    dir_leaf_entry_size, encode_radix, radix_capacity, radix_height_for, seal_bitmap,
+    validate_name,
 };
 
 use crate::floor::{Shape, floor};
@@ -387,6 +388,7 @@ pub fn build_with<D: BlockDeviceMut>(
             modified: opts.time,
             parent: p.parent,
             blocks,
+            dated: true,
             object_nonce: None,
             content,
         };
@@ -434,8 +436,9 @@ pub fn build_with<D: BlockDeviceMut>(
         // comptes sont justes sans le dire ; la première validation le dit
         // (0.18.0). L'image construite reste celle des vecteurs figés.
         // Elle est en clair : le chiffrement s'active par l'écrivain
-        // (`FsWriter::activate`, 0.19.0).
-        incompat: 0,
+        // (`FsWriter::activate`, 0.19.0). Ses nœuds sont datés de
+        // `opts.time` (0.20.0 ; 0 : inconnue).
+        incompat: INCOMPAT_DATES,
         ro_compat: 0,
         compat: 0,
         total_blocks: total,

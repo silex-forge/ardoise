@@ -86,7 +86,8 @@ fn h(raw: u32) -> Handle {
 const FILE: Metadata = Metadata {
     kind: Kind::File,
     size: 5,
-    modified: 9,
+    created: None,
+    modified: Some(9),
 };
 
 #[test]
@@ -261,8 +262,9 @@ fn a_partial_write_is_refused() {
 
 #[test]
 fn a_listing_walks_forward_only() {
+    // Réponses datées : genre et taille, création (inconnue), modification.
     let mut c = client(&[
-        ([0, 1, 5, 9], b"b"),
+        ([0, 1 | (5 << 8), 0, 9], b"b"),
         ([0, 2, 0, 9], b"c"),
         ([0, 0, 0, 0], b""),
     ]);
@@ -277,9 +279,9 @@ fn a_listing_walks_forward_only() {
     assert_eq!(
         sent(&mut c),
         [
-            ([6, 2, 0, 0], vec![]),
-            ([6, 2, 0, 0], b"b".to_vec()),
-            ([6, 2, 0, 0], b"c".to_vec()),
+            ([6, 2, 1, 0], vec![]),
+            ([6, 2, 1, 0], b"b".to_vec()),
+            ([6, 2, 1, 0], b"c".to_vec()),
         ]
     );
 
@@ -305,8 +307,8 @@ fn the_small_operations_send_exactly_their_message() {
         done,
         done,
         done,
-        ([0, 1, 5, 9], b""),
-        ([0, 1, 5, 9], b""),
+        ([0, 1 | (5 << 8), 0, 9], b""),
+        ([0, 1 | (5 << 8), 0, 9], b""),
         ([0, 77, 0, 0], b""),
     ]);
     assert_eq!(c.close(h(3)), Ok(()));
@@ -325,8 +327,8 @@ fn the_small_operations_send_exactly_their_message() {
             ([8, 0, 0, 0], b"d/e".to_vec()),
             ([9, 2, 1, 0], b"abc/d".to_vec()),
             ([10, 0, 0, 0], b"c/d".to_vec()),
-            ([7, 3, 0, 0], vec![]),
-            ([7, 0, 0, 0], b"c".to_vec()),
+            ([7, 3, 1, 0], vec![]),
+            ([7, 0, 1, 0], b"c".to_vec()),
             ([11, 0, 0, 0], vec![]),
         ]
     );

@@ -17,9 +17,13 @@ pub const VERSION: u16 = 2;
 /// lirait du chiffré comme du clair, ou écrirait sans sceller : il ne
 /// monte pas.
 pub const INCOMPAT_ENCRYPTION: u32 = 1;
+/// Fonction incompatible 1 (0.20.0) : des nœuds portent le drapeau
+/// `DATED` (heures UTC, 0 = inconnue). Un lecteur d'avant refuserait ce
+/// drapeau comme une corruption : il ne monte pas.
+pub const INCOMPAT_DATES: u32 = 2;
 /// Fonctions incompatibles connues de ce lecteur : un bit inconnu interdit
 /// de monter le volume.
-pub const KNOWN_INCOMPAT: u32 = INCOMPAT_ENCRYPTION;
+pub const KNOWN_INCOMPAT: u32 = INCOMPAT_ENCRYPTION | INCOMPAT_DATES;
 /// Fonction « lecture seule compatible » 0 (0.18.0) : chaque domaine
 /// autre que le système compte ses objets (fichiers et dossiers) dans son
 /// enregistrement, octets 40..56. Un écrivain qui l'ignore ne les tiendrait
@@ -78,6 +82,12 @@ impl Superblock {
     #[must_use]
     pub const fn encrypted(&self) -> bool {
         self.incompat & INCOMPAT_ENCRYPTION != 0
+    }
+
+    /// Des nœuds du volume peuvent être datés (drapeau `DATED`).
+    #[must_use]
+    pub const fn dated(&self) -> bool {
+        self.incompat & INCOMPAT_DATES != 0
     }
 
     /// Le volume porte une fonction que ce lecteur ne sait pas écrire.

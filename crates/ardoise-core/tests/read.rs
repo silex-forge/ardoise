@@ -357,9 +357,9 @@ fn a_newer_format_or_unknown_incompatible_feature_refuses_the_volume() {
     for (pos, off, val) in [
         (1u64, 8usize, 3u8),
         (127, 8, 3),
-        // Le bit 0, le chiffrement, est connu depuis 0.19.0 : le bit 1 ne
-        // l'est pas.
-        (1, 20, 2),
+        // Le bit 0, le chiffrement, est connu depuis 0.19.0, le bit 1, les
+        // dates, depuis 0.20.0 : le bit 2 ne l'est pas.
+        (1, 20, 2 | 4),
         (127, 23, 0x80),
     ] {
         let mut d = dev.clone();

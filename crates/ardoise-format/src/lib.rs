@@ -39,7 +39,7 @@ pub use kinds::{BlockKind, DomainKind, ObjectKind};
 pub use limits::*;
 pub use name::validate_name;
 pub use node::{
-    NodeContent, ObjectNode, blocks_for, check_extent_order, max_inline, max_node_extents,
+    Dates, NodeContent, ObjectNode, blocks_for, check_extent_order, max_inline, max_node_extents,
 };
 pub use pointer::Pointer;
 pub use radix::{
@@ -47,7 +47,7 @@ pub use radix::{
     encode_radix, radix_capacity, radix_digit, radix_entry, radix_height_for, seal_bitmap,
 };
 pub use superblock::{
-    CHECKSUM_CRC32C, INCOMPAT_ENCRYPTION, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MAGIC,
+    CHECKSUM_CRC32C, INCOMPAT_DATES, INCOMPAT_ENCRYPTION, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MAGIC,
     RO_COMPAT_OBJECT_COUNTS, Superblock, VERSION, claimed_generation, position, positions,
 };
 pub use volume::Volume;

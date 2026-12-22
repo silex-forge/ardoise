@@ -170,6 +170,7 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
         Ok(Metadata {
             kind: kind(stat.kind)?,
             size: stat.size,
+            created: stat.created,
             modified: stat.modified,
         })
     }
@@ -222,6 +223,34 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
         now: u64,
     ) -> Result<(), Status> {
         self.mutate(now, |fs, budget| fs.rename(from, to, replace, budget))
+    }
+
+    fn space(&mut self, dir: u64) -> Result<ardoise_proto::Space, Status> {
+        let domain = self.fs.stat(dir, &mut budget()).map_err(status)?.domain;
+        let record = self.record(domain)?;
+        let bytes = |blocks: u64| blocks.saturating_mul(BLOCK_SIZE_U64);
+        // Le système n'a ni quota ni compte de ses objets (`u64::MAX`, 0).
+        let (limit, objects_limit) = if domain == 0 {
+            (u64::MAX, u64::MAX)
+        } else {
+            (
+                if record.limit == u64::MAX {
+                    u64::MAX
+                } else {
+                    bytes(record.limit)
+                },
+                record.objects_limit,
+            )
+        };
+        let sb = self.fs.committed().superblock();
+        Ok(ardoise_proto::Space {
+            total: bytes(sb.total_blocks),
+            free: bytes(self.fs.available_blocks(domain)),
+            limit,
+            used: bytes(record.usage),
+            objects_limit,
+            objects: record.objects,
+        })
     }
 
     fn sync(&mut self) -> Result<u64, Status> {

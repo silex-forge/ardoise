@@ -122,9 +122,10 @@ fn feature_flags() {
     let d = Superblock::decode(&r.encode().unwrap(), 0, TOTAL).unwrap();
     assert_eq!(d.ro_compat, 4);
     assert!(d.read_only_features());
-    // Seule connue : le chiffrement (0.19.0).
-    assert_eq!(KNOWN_INCOMPAT, INCOMPAT_ENCRYPTION);
+    // Connues : le chiffrement (0.19.0) et les dates (0.20.0).
+    assert_eq!(KNOWN_INCOMPAT, INCOMPAT_ENCRYPTION | INCOMPAT_DATES);
     assert_eq!(INCOMPAT_ENCRYPTION, 1);
+    assert_eq!(INCOMPAT_DATES, 2);
     // Seule connue : les objets comptés par domaine (0.18.0).
     assert_eq!(KNOWN_RO_COMPAT, RO_COMPAT_OBJECT_COUNTS);
     assert_eq!(RO_COMPAT_OBJECT_COUNTS, 1);
@@ -191,7 +192,7 @@ fn superblock_refuses_each_rule() {
         dec(&set(16, &512u32.to_le_bytes())),
         Err(FormatError::BadBlockSize)
     );
-    for bit in 1..32 {
+    for bit in 2..32 {
         assert_eq!(
             dec(&set(20, &(1u32 << bit).to_le_bytes())),
             Err(FormatError::UnknownFeatures),
@@ -318,6 +319,7 @@ fn header_round_trip_and_pointer_agreement() {
 
 fn file_node(size: u64, content: NodeContent) -> ObjectNode {
     ObjectNode {
+        dated: false,
         object_nonce: None,
         id: 20,
         generation: 3,
@@ -834,10 +836,10 @@ fn dir_tree_nodes() {
 /// chiffré exige un nonce non nul, un nonce sans drapeau est refusé.
 #[test]
 fn encryption_fields_are_checked() {
-    // Superbloc : fonction incompatible 0 = ENCRYPTION, connue ; 1 ne
-    // l'est pas.
+    // Superbloc : fonction incompatible 0 = ENCRYPTION, connue ; 2 ne
+    // l'est pas (1 : les dates, 0.20.0).
     let mut b = sb().encode().unwrap();
-    for (byte, ok) in [(1u8, true), (2, false)] {
+    for (byte, ok) in [(1u8, true), (4, false)] {
         b[20] = byte;
         let sum = crc32c(&b[..4088]);
         b[4088..4096].copy_from_slice(&u64::from(sum).to_le_bytes());

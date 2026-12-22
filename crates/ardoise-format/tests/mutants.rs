@@ -10,6 +10,7 @@ use ardoise_format::*;
 
 fn file_node() -> ObjectNode {
     ObjectNode {
+        dated: false,
         object_nonce: None,
         id: 20,
         generation: 3,

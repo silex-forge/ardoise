@@ -230,8 +230,8 @@ absente, sinon `BadRequest`.
 | 3 | lire | poignée | décalage | longueur, 1 à 256 | | octets |
 | 4 | écrire | poignée | décalage | | 1 à 256 octets | nombre écrit |
 | 5 | tailler | poignée | taille | | | fait |
-| 6 | lister | poignée | | | nom précédent, ou rien | une entrée, ou fin |
-| 7 | métadonnées | poignée, ou 0 | | | chemin si le mot 1 vaut 0 | genre, taille, date |
+| 6 | lister | poignée | 1 : daté (0.20.0) | | nom précédent, ou rien | une entrée (datée), ou fin |
+| 7 | métadonnées | poignée, ou 0 | 1 : daté (0.20.0) | | chemin si le mot 1 vaut 0 | genre, taille, date (ou dates) |
 | 8 | créer un dossier | | | | chemin non vide | fait |
 | 9 | renommer | longueur du départ | 1 : remplacer | | départ puis arrivée, accolés | fait |
 | 10 | supprimer | | | | chemin non vide | fait |
@@ -246,6 +246,8 @@ absente, sinon `BadRequest`.
 | 19 | changer la phrase | longueur de l'actuelle | | | actuelle puis nouvelle, accolées, chacune non vide | fait |
 | 20 | tourner la clé maîtresse | longueur de la phrase actuelle | | | actuelle puis nouvelle | octets : la clé de secours neuve (32) |
 | 21 | verrouiller | | | | | fait |
+| 22 | espace (0.20.0) | | | | | espace |
+| 23 | copier (0.20.0) | poignée source | poignée destination | longueur, 1 à 1 Mio | décalage source, décalage destination (16 octets LE) | copié |
 
 Drapeaux d'ouverture : `CREATE` 1, `EXCLUSIVE` 2, `TRUNCATE` 4,
 `DIRECTORY` 8, `WRITE` 16. `DIRECTORY` s'emploie seul (ouvrir un dossier
@@ -262,6 +264,35 @@ donné : le client repasse le dernier nom reçu. Le parcours n'a donc pas
 d'état chez le service, survit aux créations et suppressions faites entre
 deux appels, et avance toujours (le client refuse un nom qui ne suit pas
 le précédent).
+
+Lister et métadonnées **datés** (mot 2 = 1, 0.20.0) : la réponse porte la
+création et la modification (§ 4) ; mot 2 = 0 garde la forme d'avant, que
+les clients d'avant 0.20.0 envoient encore. Toute autre valeur :
+`BadRequest`.
+
+**Espace** (0.20.0) : ce que le client peut encore écrire. Le volume
+(taille et libre) et le compte de son domaine (limite et usage, octets et
+objets). Ce qu'il peut écrire est le moindre du libre et de `limite −
+usage` (`Space::available`). Le libre est déjà diminué de ce que le
+domaine doit laisser aux autres (plancher des libérations, réserve,
+réserves des autres domaines, 5.11 de la conception) : c'est ce qu'une
+écriture prendra avant `NoSpace`, à quelques blocs de métadonnées près. Un
+volume en lecture seule annonce 0 libre. Volume étranger (ext4) :
+`Unsupported`.
+
+**Copier** (0.20.0) : le service copie `longueur` octets de la source, à son
+décalage, vers la destination, au sien, sans que les octets passent par le
+client. Vérifié comme une lecture et une écriture : deux poignées du
+client, deux fichiers (`NotAFile`), destination ouverte en écriture
+(`Denied`) ; dans un même fichier, deux plages qui se chevauchent sont
+refusées (`BadRequest`) ; `décalage + longueur` tient dans 64 bits
+(`TooLarge`). Rend le nombre copié : moins que demandé quand la source
+finit (0 : déjà finie ; jamais plus que la source n'avait au début de
+l'appel, même copiée sur elle-même plus loin), ou quand un refus survient
+en cours de route — ce qui est copié l'est, et le refus revient, sans
+effet, à l'appel suivant. Chaque pas de 4 Kio est tout ou rien et compte
+au quota comme une écriture. L'avancement est le décalage que tient le
+client ; annuler, c'est cesser d'appeler.
 
 Renommer déplace dans le sous-arbre du client ; les deux chemins tiennent
 ensemble dans 256 octets. Supprimer retire un fichier, ou un dossier vide.
@@ -291,8 +322,12 @@ aucune donnée ; **un refus est sans effet**.
 | octets | longueur | | | les octets |
 | écrit | nombre, 1 à 256 | | | |
 | entrée | genre | taille | date | nom |
+| entrée datée (0.20.0) | genre + taille × 256 | création | modification | nom |
 | fin | 0 | | | |
 | métadonnées | genre | taille | date | |
+| métadonnées datées (0.20.0) | genre + taille × 256 | création | modification | |
+| espace (0.20.0) | taille du volume (octets) | libre (octets) | | limite, usage, limite d'objets, objets (4 × 8 octets LE) |
+| copié (0.20.0) | nombre, 0 à 1 Mio | | | |
 | synchronisé | génération | | | |
 | dérivé | 1 (une poignée jointe) | | | |
 
@@ -300,6 +335,13 @@ Genre : 1 fichier, 2 dossier, 3 lien symbolique, 4 autre (périphérique,
 tube, prise : listé, jamais ouvert). Les genres 3 et 4 ne viennent que
 d'un volume étranger. Taille : octets d'un fichier, entrées d'un
 dossier. Date : dernière modification, à l'horloge du service (ns).
+Réponse datée : genre et taille partagent le mot 1 (genre dans l'octet
+bas, taille au-dessus : une taille de 2⁵⁶ octets ou plus n'est pas
+encodable, le service refuse `TooLarge`) ; création et modification en
+nanosecondes UTC, **0 = inconnue** (pas d'heure UTC quand elle a été
+écrite, nœud d'avant 0.20.0, ou volume étranger qui ne la garde pas : ext4
+sans `i_crtime` lu). Aucune date n'est inventée ; la modification peut
+précéder la création si l'horloge a reculé. Pas de date d'accès.
 
 | Code | Refus | Sens |
 |---:|---|---|
@@ -371,6 +413,35 @@ Ce qu'il n'y trouve pas : une écriture de plus de 256 octets en un message
 (le client coupe : 100 Kio font 400 appels, et un refus en cours de route
 laisse le début écrit) ; un verrou entre deux clients du même fichier ; une
 synchronisation d'un seul fichier (elle valide tout).
+
+Depuis 0.20.0, `stat`, `stat_path` et `next_entry` envoient toujours la
+forme datée : `Metadata { kind, size, created, modified }`, les dates en
+`Option<u64>` (`None` : inconnue). `space()` et `copy_range(from,
+from_offset, to, to_offset, len)` portent les opérations 22 et 23.
+
+### 5.1.1 Gros fichiers et copies : `stage`, `install`, `abandon` (0.20.0)
+
+```rust
+let staged = client.stage(b"Documents/film.mkv")?;     // ouvre `film.mkv.~sfs`
+for (at, piece) in source_pieces() {                   // barre d'avancement : `at`
+    client.write(staged.handle, at, piece)?;            // ou `copy_range` côté service
+    if at % (32 << 20) == 0 { client.sync()?; }         // valider en route
+}
+client.install(&staged, replace)?;                      // renommage atomique, puis fermeture
+client.sync()?;
+// Annuler : client.abandon(staged) — ferme et supprime le fichier d'à côté.
+```
+
+Le fichier s'écrit sous le nom d'à côté (§ 5.2), tu dans les listages ;
+`install` le renomme sous le nom final en une validation (`replace` :
+remplacer un fichier existant, sinon `Exists`) puis le ferme. Un refus
+d'`install` ne change rien et laisse `staged` ouvert. Un nom d'à côté
+resté d'une copie morte est retiré par `stage` (création exclusive refusée
+`Exists`, puis suppression et réouverture) ou par le premier listage de son
+dossier où plus personne ne le tient. Après une coupure de courant, le nom
+final est l'ancien contenu entier ou le nouveau entier, jamais un début
+(essai `ardoise-sim` `tests/gros.rs`, toutes les coupures). Limite réelle
+d'un fichier : conception, 6.1.1.
 
 ### 5.2 Remplacer un contenu entier : `Client::replace`
 

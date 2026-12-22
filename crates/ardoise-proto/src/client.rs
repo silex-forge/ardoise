@@ -2,7 +2,8 @@
 
 use crate::wire::{Expect, Hidden, KeyState, Reply, Request};
 use crate::{
-    DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, RECOVERY_LEN, Status, Words,
+    COPY_MAX, DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, RECOVERY_LEN, Space,
+    Status, Words,
 };
 
 /// Ce que [`Client::replace`] ajoute au chemin pour nommer le fichier d'à
@@ -91,6 +92,36 @@ pub struct Entry {
     pub len: usize,
     /// Métadonnées.
     pub meta: Metadata,
+}
+
+/// Un fichier en cours d'écriture sous un nom d'à côté ([`Client::stage`]) :
+/// invisible sous son nom final tant qu'il n'est pas installé
+/// ([`Client::install`]) ou abandonné ([`Client::abandon`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Staged {
+    /// Poignée du fichier d'à côté, ouvert en écriture : y écrire par
+    /// [`Client::write`] à tout décalage, le tailler, y copier.
+    pub handle: Handle,
+    /// Chemin final puis suffixe, accolés.
+    path: [u8; PATH_MAX],
+    /// Longueur du chemin final.
+    len: usize,
+}
+
+impl Staged {
+    /// Le chemin final.
+    #[must_use]
+    pub fn path(&self) -> &[u8] {
+        self.path.get(..self.len).unwrap_or_default()
+    }
+
+    /// Le chemin du fichier d'à côté.
+    #[must_use]
+    pub fn temp(&self) -> &[u8] {
+        self.path
+            .get(..self.len.saturating_add(REPLACE_SUFFIX.len()))
+            .unwrap_or_default()
+    }
 }
 
 /// Client du service de fichiers. Aucune allocation : deux tampons d'un
@@ -263,10 +294,14 @@ impl<L: Link> Client<L> {
         after: &[u8],
         name: &mut [u8; NAME_MAX],
     ) -> Result<Option<Entry>, Error<L::Error>> {
-        let request = Request::List { handle: dir, after };
+        let request = Request::List {
+            handle: dir,
+            after,
+            dated: true,
+        };
         match self.exchange(&request)? {
             Reply::End => Ok(None),
-            Reply::Entry { name: found, meta } if found > after => {
+            Reply::DatedEntry { name: found, meta } if found > after => {
                 name.get_mut(..found.len())
                     .ok_or(Error::Malformed)?
                     .copy_from_slice(found);
@@ -279,26 +314,144 @@ impl<L: Link> Client<L> {
         }
     }
 
-    /// Métadonnées de l'objet ouvert `handle`.
+    /// Métadonnées de l'objet ouvert `handle`, dates comprises (un
+    /// service d'avant 0.20.0 refuse : [`Status::BadRequest`]).
     ///
     /// # Errors
     /// [`Status::BadHandle`], [`Status::NotFound`] s'il a été supprimé…
     pub fn stat(&mut self, handle: Handle) -> Result<Metadata, Error<L::Error>> {
-        match self.exchange(&Request::Stat { handle })? {
-            Reply::Meta(meta) => Ok(meta),
+        match self.exchange(&Request::Stat {
+            handle,
+            dated: true,
+        })? {
+            Reply::DatedMeta(meta) => Ok(meta),
             _ => Err(Error::Malformed),
         }
     }
 
-    /// Métadonnées de l'objet nommé `path`.
+    /// Métadonnées de l'objet nommé `path`, dates comprises.
     ///
     /// # Errors
     /// [`Status::NotFound`]…
     pub fn stat_path(&mut self, path: &[u8]) -> Result<Metadata, Error<L::Error>> {
-        match self.exchange(&Request::StatPath { path })? {
-            Reply::Meta(meta) => Ok(meta),
+        match self.exchange(&Request::StatPath { path, dated: true })? {
+            Reply::DatedMeta(meta) => Ok(meta),
             _ => Err(Error::Malformed),
         }
+    }
+
+    /// L'espace du volume vu par ce client : taille, place, quota.
+    ///
+    /// # Errors
+    /// [`Status::BadRequest`] d'un service d'avant 0.20.0…
+    pub fn space(&mut self) -> Result<Space, Error<L::Error>> {
+        match self.exchange(&Request::Space)? {
+            Reply::Space(space) if space.free <= space.total => Ok(space),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// Copie, côté service, jusqu'à [`COPY_MAX`] octets du fichier `from`
+    /// (à `from_offset`) dans le fichier `to` ouvert en écriture (à
+    /// `to_offset`), sans que les octets passent par le client ; rend les
+    /// octets copiés, moins que `len` quand la source est finie. Une
+    /// grande copie est une suite d'appels : le client compte l'avancement
+    /// et s'arrête quand il veut (annuler).
+    ///
+    /// # Errors
+    /// [`Status::Denied`] (`to` en lecture), [`Status::QuotaExceeded`],
+    /// [`Status::NoSpace`], [`Status::BadRequest`] (même fichier, plages
+    /// qui se chevauchent)… Un refus laisse écrit ce que les appels
+    /// précédents ont copié ; celui-ci est sans effet.
+    pub fn copy_range(
+        &mut self,
+        from: Handle,
+        from_offset: u64,
+        to: Handle,
+        to_offset: u64,
+        len: u32,
+    ) -> Result<u32, Error<L::Error>> {
+        let request = Request::Copy {
+            from,
+            from_offset,
+            to,
+            to_offset,
+            len: len.min(COPY_MAX),
+        };
+        match self.exchange(&request)? {
+            Reply::Copied(count) if count <= len => Ok(count),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// Commence l'écriture de `path` sous un nom d'à côté (`path` suivi de
+    /// [`REPLACE_SUFFIX`]) : un fichier vide, ouvert en écriture, que les
+    /// listes taisent. Rien n'apparaît sous `path` avant
+    /// [`Client::install`] : une copie interrompue, un client ou un service
+    /// tué, une coupure de courant ne laissent jamais un fichier à moitié
+    /// écrit sous son nom final. Un reste d'une écriture morte en route est
+    /// repris (vidé) ; un reste que plus personne ne tient est retiré par
+    /// le service au prochain listage de son dossier.
+    ///
+    /// # Errors
+    /// [`Error::Unsendable`] si `path` est vide ou fait plus de
+    /// [`REPLACE_PATH_MAX`] octets ; [`Status::NotFound`] (dossier absent),
+    /// [`Status::Denied`]…
+    pub fn stage(&mut self, path: &[u8]) -> Result<Staged, Error<L::Error>> {
+        if path.is_empty() || path.len() > REPLACE_PATH_MAX {
+            return Err(Error::Unsendable);
+        }
+        let mut staged = Staged {
+            handle: Handle::new(1).ok_or(Error::Unsendable)?,
+            path: [0; PATH_MAX],
+            len: path.len(),
+        };
+        let end = path.len().saturating_add(REPLACE_SUFFIX.len());
+        let (head, tail) = staged
+            .path
+            .get_mut(..end)
+            .ok_or(Error::Unsendable)?
+            .split_at_mut(path.len());
+        head.copy_from_slice(path);
+        tail.copy_from_slice(REPLACE_SUFFIX);
+        let fresh = OpenFlags::WRITE
+            .union(OpenFlags::CREATE)
+            .union(OpenFlags::EXCLUSIVE);
+        let opened = match self.open(staged.temp(), fresh) {
+            // Reste d'une écriture morte en route : repris.
+            Err(Error::Refused(Status::Exists)) => {
+                self.remove(staged.temp())?;
+                self.open(staged.temp(), fresh)?
+            }
+            other => other?,
+        };
+        staged.handle = opened.handle;
+        Ok(staged)
+    }
+
+    /// Installe `staged` sous son nom final, d'un renommage atomique ;
+    /// avec `replace`, un fichier qui porte déjà ce nom est remplacé (sinon
+    /// [`Status::Exists`]). Fait, la poignée est fermée. Refusé, rien n'a
+    /// changé : `staged` reste ouvert, à réessayer ou à abandonner.
+    /// Rien n'est validé ici : [`Client::sync`] rend durable.
+    ///
+    /// # Errors
+    /// [`Status::Exists`], [`Status::NotAFile`]…
+    pub fn install(&mut self, staged: &Staged, replace: bool) -> Result<(), Error<L::Error>> {
+        // Renommé avant d'être fermé : tant qu'il porte son nom d'à côté,
+        // le fichier est tenu par une poignée, et le service ne le prend
+        // pas pour un reste.
+        self.rename(staged.temp(), staged.path(), replace)?;
+        // Au mieux : une fermeture refusée ne défait pas l'installation.
+        let _ = self.close(staged.handle);
+        Ok(())
+    }
+
+    /// Abandonne `staged` : fermé et retiré, au mieux (si le transport est
+    /// mort, le service le retirera seul).
+    pub fn abandon(&mut self, staged: Staged) {
+        let _ = self.close(staged.handle);
+        let _ = self.remove(staged.temp());
     }
 
     /// Crée le dossier `path`.
@@ -343,41 +496,17 @@ impl<L: Link> Client<L> {
     /// dans un message) ; sinon l'erreur de l'étape qui a échoué, l'ancien
     /// contenu étant intact.
     pub fn replace(&mut self, path: &[u8], data: &[u8]) -> Result<(), Error<L::Error>> {
-        if path.is_empty() || path.len() > REPLACE_PATH_MAX {
-            return Err(Error::Unsendable);
-        }
-        let mut buffer = [0u8; PATH_MAX];
-        let len = path.len().saturating_add(REPLACE_SUFFIX.len());
-        let temp = buffer.get_mut(..len).ok_or(Error::Unsendable)?;
-        let (head, tail) = temp.split_at_mut(path.len());
-        head.copy_from_slice(path);
-        tail.copy_from_slice(REPLACE_SUFFIX);
-        let temp = &*temp;
-
-        let fresh = OpenFlags::WRITE
-            .union(OpenFlags::CREATE)
-            .union(OpenFlags::EXCLUSIVE);
-        let opened = match self.open(temp, fresh) {
-            // Reste d'un remplacement mort en route : repris.
-            Err(Error::Refused(Status::Exists)) => {
-                self.remove(temp)?;
-                self.open(temp, fresh)?
+        let staged = self.stage(path)?;
+        match self
+            .write(staged.handle, 0, data)
+            .and_then(|()| self.install(&staged, true))
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.abandon(staged);
+                Err(e)
             }
-            other => other?,
-        };
-        // Renommé avant d'être fermé : tant qu'il porte son nom d'à côté,
-        // le fichier est tenu par une poignée, et le service ne le prend
-        // pas pour un reste.
-        let installed = self
-            .write(opened.handle, 0, data)
-            .and_then(|()| self.rename(temp, path, true));
-        // Au mieux : si le transport est mort, rien ne part ; et une
-        // fermeture refusée ne défait pas un remplacement fait.
-        let _ = self.close(opened.handle);
-        if installed.is_err() {
-            let _ = self.remove(temp);
         }
-        installed
     }
 
     /// Supprime le fichier ou le dossier vide `path`.

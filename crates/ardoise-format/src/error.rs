@@ -99,6 +99,9 @@ pub enum FormatError {
     /// Objet chiffré dans un domaine qui ne chiffre pas, ou objet en clair
     /// dans un domaine qui chiffre (0.19.0).
     CipherMismatch,
+    /// Nœud daté (drapeau 1) sur un volume sans la fonction des dates
+    /// (0.20.0).
+    DatesWithoutFeature,
     /// Usage d'un domaine au-delà de sa limite.
     DomainOverLimit,
     /// Domaine 0 autre que le système (genre, identité 0, sans limite), ou

@@ -135,7 +135,7 @@ fn an_ext4_volume_is_explored_through_the_protocol() {
         assert!(content[..300_000] == wanted[..]);
         let meta = c.stat_path(b"dossier/sous/profond.txt").unwrap();
         assert_eq!((meta.kind, meta.size), (Kind::File, 8));
-        assert_eq!(meta.modified, 1_797_163_200_000_000_000);
+        assert_eq!(meta.modified, Some(1_797_163_200_000_000_000));
 
         // Un lien : lu, jamais suivi, jamais ouvert.
         let mut target = [0u8; DATA_MAX];

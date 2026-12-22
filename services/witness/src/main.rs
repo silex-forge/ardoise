@@ -9,7 +9,9 @@
 //!
 //! Il liste son sous-arbre, lit le fichier d'accueil, puis crée, relit,
 //! renomme et supprime un fichier, essaie de sortir de son sous-arbre, et
-//! écrit au journal ce qu'il voit. Il demande enfin les métadonnées du
+//! écrit au journal ce qu'il voit. Il écrit ensuite un gros fichier sous
+//! un nom d'à côté, l'installe, le copie côté service, et lit l'espace et
+//! les dates (0.20.0). Il demande enfin les métadonnées du
 //! chemin `essai-mort` : un service construit pour le scénario de relance
 //! en meurt, et le témoin constate ce qu'un client voit alors.
 #![no_std]
@@ -28,6 +30,14 @@ static TEST_BUILD: [u8; 28] = *b"ARDOISE-TEST-BUILD: witness\n";
 const FS: u64 = 2;
 /// Octets écrits puis relus.
 const SIZE: usize = 1000;
+/// Gros fichier : la moitié de la mémoire en attente d'`ardoised`, écrit
+/// par morceaux et validé en route.
+const BIG: u64 = 2 << 20;
+/// Morceau d'une écriture du gros fichier, sur la pile (un message en
+/// porte moins : le client découpe).
+const PIECE: usize = 4 << 10;
+/// Validation tous les tant d'octets.
+const SYNC_EVERY: u64 = 512 << 10;
 /// Attente entre deux essais quand le service ne répond pas.
 const PAUSE_NS: u64 = 100_000_000;
 /// Essais d'un appel pendant une relance du service.
@@ -201,6 +211,135 @@ fn rename_and_remove(fs: &mut Fs<'_>) {
 /// Rien hors du sous-arbre : `system` existe sur le volume, pas pour le
 /// témoin ; un chemin qui remonte ne part pas, et, envoyé à la main, il
 /// est refusé.
+/// Octet du gros fichier à `at`.
+fn big_byte(at: u64) -> u8 {
+    u8::try_from(at.wrapping_mul(31).wrapping_add(at >> 12) % 253).unwrap_or(0)
+}
+
+/// Écrit le gros fichier : sous son nom d'à côté, invisible jusqu'à
+/// l'installation, validé tous les `SYNC_EVERY` octets.
+fn write_big(fs: &mut Fs<'_>, piece: &mut [u8]) {
+    let staged = need(fs.stage(b"Documents/gros.bin"), b"stage");
+    let mut at = 0u64;
+    while at < BIG {
+        for (i, byte) in piece.iter_mut().enumerate() {
+            *byte = big_byte(at.saturating_add(i as u64));
+        }
+        need(fs.write(staged.handle, at, piece), b"write piece");
+        at = at.saturating_add(piece.len() as u64);
+        if at.is_multiple_of(SYNC_EVERY) {
+            need(fs.sync(), b"sync piece");
+        }
+        if at == BIG / 2 {
+            // À mi-chemin : le nom final n'existe pas encore.
+            refused(
+                fs.stat_path(b"Documents/gros.bin"),
+                Status::NotFound,
+                b"half-written file visible",
+            );
+        }
+    }
+    need(fs.install(&staged, false), b"install");
+    need(fs.sync(), b"sync installed");
+}
+
+/// Relit `path` entier et le compare au gros fichier.
+fn check_big(fs: &mut Fs<'_>, path: &[u8], piece: &mut [u8]) {
+    let file = need(fs.open(path, OpenFlags::READ), b"open big");
+    if file.size != BIG {
+        fail(b"big file size");
+    }
+    let mut at = 0u64;
+    while at < BIG {
+        let n = need(fs.read(file.handle, at, piece), b"read big");
+        if n == 0 {
+            fail(b"big file short");
+        }
+        for (i, byte) in piece.iter().take(n).enumerate() {
+            if *byte != big_byte(at.saturating_add(i as u64)) {
+                fail(b"big file content");
+            }
+        }
+        at = at.saturating_add(n as u64);
+    }
+    need(fs.close(file.handle), b"close big");
+}
+
+/// Copie côté service : quelques messages pour 2 Mio.
+fn copy_big(fs: &mut Fs<'_>) -> u64 {
+    let from = need(
+        fs.open(b"Documents/gros.bin", OpenFlags::READ),
+        b"open source",
+    )
+    .handle;
+    let flags = OpenFlags::WRITE
+        .union(OpenFlags::CREATE)
+        .union(OpenFlags::EXCLUSIVE);
+    let to = need(fs.open(b"Documents/copie.bin", flags), b"open copy").handle;
+    let (mut at, mut calls) = (0u64, 0u64);
+    loop {
+        let n = need(
+            fs.copy_range(from, at, to, at, ardoise_proto::COPY_MAX),
+            b"copy",
+        );
+        calls = calls.saturating_add(1);
+        if n == 0 {
+            break;
+        }
+        at = at.saturating_add(u64::from(n));
+    }
+    need(fs.close(from), b"close source");
+    need(fs.close(to), b"close copy");
+    need(fs.sync(), b"sync copy");
+    if at != BIG {
+        fail(b"copy length");
+    }
+    calls
+}
+
+/// Gros fichier, copie côté service, espace et dates (0.20.0).
+fn blocks_space_dates(fs: &mut Fs<'_>) {
+    let before = need(fs.space(), b"space");
+    let mut piece = [0u8; PIECE];
+    write_big(fs, &mut piece);
+    check_big(fs, b"Documents/gros.bin", &mut piece);
+    let calls = copy_big(fs);
+    check_big(fs, b"Documents/copie.bin", &mut piece);
+    let after = need(fs.space(), b"space after");
+    // Deux copies de 2 Mio : au moins 4 Mio de moins, au compte comme au
+    // volume.
+    if after.free.saturating_add(2 * BIG) > before.free
+        || after.used < before.used.saturating_add(2 * BIG)
+        || after.free > after.total
+    {
+        fail(b"space does not follow");
+    }
+    // Dates : connues si Basalte a l'heure UTC, inconnues sinon — jamais
+    // inventées.
+    let meta = need(fs.stat_path(b"Documents/copie.bin"), b"stat copy");
+    let utc = clock_now(1).ok();
+    let dates = match (utc, meta.created, meta.modified) {
+        (None, None, None) => b"unknown (no UTC time)".as_slice(),
+        (Some(now), Some(c), Some(m)) if c <= m && m <= now => b"known (UTC)",
+        _ => fail(b"dates"),
+    };
+    need(fs.remove(b"Documents/gros.bin"), b"remove big");
+    need(fs.remove(b"Documents/copie.bin"), b"remove copy");
+    need(fs.sync(), b"sync removed");
+    let back = need(fs.space(), b"space back");
+    if back.used != before.used {
+        fail(b"space not given back");
+    }
+    Line::new()
+        .text(b"fs-witness: staged ")
+        .decimal(BIG)
+        .text(b" bytes, installed, copied by the service in ")
+        .decimal(calls)
+        .text(b" calls, space followed, dates ")
+        .text(dates)
+        .say();
+}
+
 fn confined(fs: &mut Fs<'_>) {
     refused(fs.stat_path(b"system"), Status::NotFound, b"system visible");
     refused(fs.stat_path(b"home"), Status::NotFound, b"home visible");
@@ -288,6 +427,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     create_and_read_back(&mut fs);
     rename_and_remove(&mut fs);
     confined(&mut fs);
+    blocks_space_dates(&mut fs);
     death(&mut fs);
     list(&mut fs);
     say(b"fs-witness: done\n");

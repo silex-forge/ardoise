@@ -778,6 +778,12 @@ def main() -> int:
         if int(found[1]) != 3:
             raise SystemExit(f"génération {found[1]} après deux validations, 3 attendue")
         at = machine.expect(r"^witness: confined to its subtree$", found.end()).end()
+        # 0.20.0 : gros fichier sous un nom d'à côté, copie côté service
+        # (2 Mio en trois appels : deux pleins, le dernier rend 0), espace
+        # suivi, dates connues ou dites inconnues.
+        at = machine.expect(
+            r"^witness: staged 2097152 bytes, installed, copied by the service in 3 calls, "
+            r"space followed, dates (known \(UTC\)|unknown \(no UTC time\))$", at).end()
         if variant == "mort":
             machine.refused = ["witness: FAILED", "panic", "not restarted"]
             at = machine.expect(r"^fs: FAILED killed by the scenario$", at).end()
@@ -801,7 +807,8 @@ def main() -> int:
             if line in log:
                 raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
         print(f"essai-fichiers ({variant}) : sous-arbre listé, fichier d'accueil lu, "
-              "1 000 octets créés, relus, renommés, supprimés, validés, témoin confiné"
+              "1 000 octets créés, relus, renommés, supprimés, validés, témoin confiné, "
+              "2 Mio écrits à côté, installés, copiés côté service, espace et dates lus"
               + (" ; service tué, relancé par init, poignée d'avant refusée, volume neuf"
                  if variant == "mort" else ""))
         for line in log.splitlines():

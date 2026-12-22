@@ -32,7 +32,9 @@ import sys
 
 BS = 4096
 VERSION = 2
-KNOWN_INCOMPAT = 1  # bit 0 : chiffrement (0.19.0)
+KNOWN_INCOMPAT = 3  # bit 0 : chiffrement (0.19.0) ; bit 1 : dates (0.20.0)
+INCOMPAT_DATES = 2
+F_ENCRYPTED, F_DATED = 1, 2
 RADIX = 127
 HEADER = 32
 MIN_BLOCKS = 64
@@ -283,6 +285,8 @@ class Volume:
         sb = self.img.superblock()
         self.table = pointer(sb[64:96])
         self.next_object = u64(sb, 128)
+        # Fonction des dates (0.20.0) : seule à rendre valide un nœud daté.
+        self.dates = u32(sb, 20) & INCOMPAT_DATES != 0
 
     # -- Table des objets (5.7) -------------------------------------------
 
@@ -325,8 +329,11 @@ class Volume:
         kind, storage = b[32], b[33]
         need(kind in (O_FILE, O_DIR, O_DOMAINS, O_KEYS), "genre d'objet")
         flags = u16(b, 34)
-        need(flags in (0, 1), "drapeaux")
-        sealed = flags == 1
+        need(flags & ~(F_ENCRYPTED | F_DATED) == 0, "drapeaux")
+        sealed = flags & F_ENCRYPTED != 0
+        dated = flags & F_DATED != 0
+        # Un nœud daté sur un volume qui ne le dit pas : refusé (0.20.0).
+        need(not dated or self.dates, "dates sans la fonction")
         domain, size = u32(b, 36), u64(b, 40)
         created, modified, parent, blocks = u64(b, 48), u64(b, 56), u64(b, 64), u64(b, 72)
         if sealed:
@@ -361,7 +368,9 @@ class Volume:
         else:
             need(kind not in (O_DOMAINS, O_KEYS), "genre table hors des objets 1 et 4")
             need(parent != oid and (parent == 2 or FIRST_USER <= parent < ID_LIMIT), "parent")
-        need(modified >= created, "heures")
+        # Heures UTC d'un nœud daté : sans ordre imposé, une horloge
+        # recule ; un nœud d'avant les dates garde l'ancienne règle.
+        need(dated or modified >= created, "heures")
         need(blocks != 0, "blocs comptés nuls")
         is_dir = kind == O_DIR
         need(is_dir == (content[0] == "dir"), "rangement et genre")

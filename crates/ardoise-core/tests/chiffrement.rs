@@ -516,14 +516,16 @@ fn activation_marks_the_volume_and_refuses_a_second_time() {
     let gen0 = w.committed().superblock().generation;
     w.activate(PHRASE).unwrap();
     assert_eq!(w.committed().superblock().generation, gen0 + 1);
-    assert_eq!(w.committed().superblock().incompat, 1);
+    // Chiffrement (bit 0) et dates (bit 1, 0.20.0).
+    assert_eq!(w.committed().superblock().incompat, 1 | 2);
     assert_eq!(w.key_state().unwrap(), KeyState::Unlocked);
     assert_eq!(w.activate(PHRASE).map(drop), Err(Error::Exists));
-    // Un volume en clair qu'on écrit reste en clair (lisible par 0.18).
+    // Un volume en clair qu'on écrit reste en clair : seules les dates
+    // (0.20.0) le marquent.
     let mut clear = mount(blank(1024), 9);
     put(&mut clear, OBJ_ROOT, b"f", b"x");
     clear.sync().unwrap();
-    assert_eq!(clear.committed().superblock().incompat, 0);
+    assert_eq!(clear.committed().superblock().incompat, 2);
     assert_eq!(
         clear
             .create_encrypted_domain(1, 0, 0, DomainKind::Config)

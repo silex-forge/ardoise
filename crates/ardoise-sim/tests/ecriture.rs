@@ -103,23 +103,24 @@ fn holes_read_as_zeros_and_a_shrunk_file_leaks_nothing_when_it_grows() {
 }
 
 #[test]
-fn modification_times_strictly_increase() {
+fn modification_times_follow_the_clock_without_invention() {
     let mut w = world(64);
     w.w.set_clock(50);
     let f =
         w.w.create(OBJ_ROOT, b"f", ObjectKind::File, &mut budget())
             .unwrap();
     let t0 = w.w.stat(f, &mut budget()).unwrap().modified;
-    // L'horloge recule : la modification avance quand même d'une nanoseconde.
+    // L'horloge recule (heure remise) : la modification la suit ; avant
+    // 0.20.0, elle avançait d'une nanoseconde inventée.
     w.w.set_clock(10);
     w.w.write_at(f, 0, b"x", &mut budget()).unwrap();
     let t1 = w.w.stat(f, &mut budget()).unwrap().modified;
     w.w.write_at(f, 0, b"y", &mut budget()).unwrap();
     let t2 = w.w.stat(f, &mut budget()).unwrap().modified;
-    assert_eq!((t0, t1, t2), (50, 51, 52));
+    assert_eq!((t0, t1, t2), (Some(50), Some(10), Some(10)));
     w.w.set_clock(1000);
     w.w.truncate(f, 0, &mut budget()).unwrap();
-    assert_eq!(w.w.stat(f, &mut budget()).unwrap().modified, 1000);
+    assert_eq!(w.w.stat(f, &mut budget()).unwrap().modified, Some(1000));
 }
 
 #[test]

@@ -71,10 +71,11 @@ pub struct Stat {
     pub kind: ObjectKind,
     /// Octets (fichier) ou entrées (dossier).
     pub size: u64,
-    /// Création (ns UTC).
-    pub created: u64,
-    /// Modification (ns UTC).
-    pub modified: u64,
+    /// Création (ns UTC depuis 1970) ; `None` : inconnue (écrite sans
+    /// heure, ou volume d'avant 0.20.0).
+    pub created: Option<u64>,
+    /// Dernière modification, de même.
+    pub modified: Option<u64>,
     /// Dossier parent.
     pub parent: u64,
     /// Domaine de quota.
@@ -420,12 +421,13 @@ impl<D: BlockDevice> Filesystem<D> {
     /// Métadonnées d'un objet.
     pub fn stat(&self, id: u64, budget: &mut Budget) -> Result<Stat, Error> {
         let n = self.node(id, budget)?;
+        let dates = n.dates();
         Ok(Stat {
             id,
             kind: n.kind,
             size: n.size,
-            created: n.created,
-            modified: n.modified,
+            created: dates.created,
+            modified: dates.modified,
             parent: n.parent,
             domain: n.domain,
             blocks: n.blocks,
@@ -649,11 +651,71 @@ impl<D: BlockDevice> Filesystem<D> {
         node: &ObjectNode,
         budget: &mut Budget,
     ) -> Result<Vec<Extent>, Error> {
+        if let NodeContent::ExtentTree(root) = &node.content {
+            return self.tree_extents(node, root, budget);
+        }
         let mut out = Vec::new();
         let mut l = 0u64;
         while let Some(e) = self.next_extent(node, l, budget)? {
             l = e.logical_end();
             out.push(e);
+        }
+        Ok(out)
+    }
+
+    /// Toutes les étendues d'un arbre, parcouru dans l'ordre, chaque nœud
+    /// lu une fois (0.20.0) : mêmes vérifications et même suite que des
+    /// recherches répétées par [`Self::next_extent`], qui relisaient la
+    /// descente entière pour chaque étendue — le chargement d'un gros
+    /// fichier coûtait autant de lectures que d'étendues fois la hauteur,
+    /// et butait sur la borne de la mémoire en attente bien avant elle.
+    fn tree_extents(
+        &self,
+        node: &ObjectNode,
+        root: &Pointer,
+        budget: &mut Budget,
+    ) -> Result<Vec<Extent>, Error> {
+        let limit = blocks_for(node.size);
+        let vol = self.volume();
+        let mut out = Vec::new();
+        let mut l = 0u64;
+        // Nœuds à lire, le prochain en haut de la pile : pointeur, niveau
+        // attendu, bornes de ses clés, et si la première doit valoir la
+        // borne basse (tout nœud sauf la racine, 5.10).
+        let mut stack = vec![(*root, root.level, 0u64, None::<u64>, false)];
+        while let Some((ptr, level, lower, upper, exact)) = stack.pop() {
+            let b = self.read_meta(&ptr, BlockKind::ExtentTree, level, node.id, budget)?;
+            let bad = corrupt(ptr.block, node.id);
+            let (h, en) = ExtentNode::decode(&b).map_err(&bad)?;
+            h.check(&ptr, node.id).map_err(&bad)?;
+            match en {
+                ExtentNode::Inner(list) => {
+                    let keys: Vec<u64> = list.iter().map(|(k, _)| u64::from(*k)).collect();
+                    check_bounds(&keys, &lower, upper.as_ref(), exact).map_err(&bad)?;
+                    let child_level = level.checked_sub(1).ok_or(bad(FormatError::BadLevel))?;
+                    for (i, (k, child)) in list.iter().enumerate().rev() {
+                        let up = keys.get(i.saturating_add(1)).copied().or(upper);
+                        stack.push((*child, child_level, u64::from(*k), up, true));
+                    }
+                }
+                ExtentNode::Leaf(list) => {
+                    let keys: Vec<u64> = list.iter().map(|e| u64::from(e.logical)).collect();
+                    check_bounds(&keys, &lower, upper.as_ref(), exact).map_err(&bad)?;
+                    let hi = upper.unwrap_or(u64::MAX).min(limit);
+                    for e in &list {
+                        if e.logical_end() > hi {
+                            return Err(bad(FormatError::ExtentBeyondSize));
+                        }
+                        e.check(&vol).map_err(&bad)?;
+                    }
+                    for e in list {
+                        if e.logical_end() > l {
+                            l = e.logical_end();
+                            out.push(e);
+                        }
+                    }
+                }
+            }
         }
         Ok(out)
     }

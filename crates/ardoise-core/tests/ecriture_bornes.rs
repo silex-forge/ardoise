@@ -530,50 +530,54 @@ fn a_domain_is_created_on_a_volume_full_to_the_floor() {
     ignore = "trois cents validations de blocs : trop long sous Miri"
 )]
 fn loading_more_than_the_pending_bound_is_refused_as_such() {
-    // Un fichier creux d'un bloc par granule : trois cents étendues, dont
-    // le chargement lit plus de soixante-quatre blocs.
-    let mut w = writer(1024);
+    // Un fichier creux d'un bloc par granule : 1 400 étendues, 67 Kio une
+    // fois chargées (48 octets chacune), dans un arbre d'une douzaine de
+    // feuilles.
+    let extents = 1400;
+    let mut w = writer(4096);
     let f = file(&mut w, OBJ_ROOT, b"f");
-    for i in 0..300 {
+    for i in 0..extents {
         write(&mut w, f, i * 16, 1).unwrap();
     }
     w.sync().unwrap();
     let device = w.into_device();
 
     // Borne ordinaire : il se charge, pour y écrire comme pour le
-    // supprimer.
+    // supprimer, en lisant chaque nœud de l'arbre une fois (0.20.0 ;
+    // avant, une descente entière par étendue).
     let mut w = FsWriter::mount(device, WriteOptions::default()).unwrap();
     let mut work = budget();
     w.write_at(f, 0, b"x", &mut work).unwrap();
-    assert!(work.used() > 100, "{}", work.used());
+    assert!(work.used() < 40, "{}", work.used());
     w.discard().unwrap();
     w.remove(OBJ_ROOT, b"f", &mut budget()).unwrap();
     w.discard().unwrap();
     let device = w.into_device();
 
-    // 256 Kio en attente au plus : soixante-quatre blocs lus par
-    // chargement. Ce fichier n'y tient pas.
-    let mut w = FsWriter::mount(device, small(64 * BLOCK)).unwrap();
+    // 64 Kio en attente au plus : ses étendues chargées n'y tiennent pas.
+    let mut w = FsWriter::mount(device, small(16 * BLOCK)).unwrap();
     assert_eq!(
         w.write_at(f, 0, b"x", &mut budget()),
         Err(Error::PendingLimit)
     );
+    // Avec moins de travail permis que la lecture de l'arbre, c'est le
+    // travail qui manque : l'appelant peut reprendre avec plus.
     assert_eq!(
-        w.remove(OBJ_ROOT, b"f", &mut budget()),
-        Err(Error::PendingLimit)
-    );
-    // Avec moins de travail permis que la borne, c'est le travail qui
-    // manque : l'appelant peut reprendre avec plus.
-    assert_eq!(
-        w.write_at(f, 0, b"x", &mut Budget::new(40)),
+        w.write_at(f, 0, b"x", &mut Budget::new(4)),
         Err(Error::WorkLimit)
     );
     assert_eq!(
-        w.remove(OBJ_ROOT, b"f", &mut Budget::new(40)),
+        w.remove(OBJ_ROOT, b"f", &mut Budget::new(4)),
         Err(Error::WorkLimit)
     );
     // Ce qui tient se fait toujours, et le fichier est intact.
     file(&mut w, OBJ_ROOT, b"petit");
     w.sync().unwrap();
-    assert_eq!(w.stat(f, &mut budget()).unwrap().size, 4785 * BLOCK);
+    assert_eq!(
+        w.stat(f, &mut budget()).unwrap().size,
+        ((extents - 1) * 16 + 1) * BLOCK
+    );
+    // Le supprimer ne charge rien en mémoire : il passe sous la borne.
+    w.remove(OBJ_ROOT, b"f", &mut budget()).unwrap();
+    w.sync().unwrap();
 }

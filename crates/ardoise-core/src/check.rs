@@ -431,7 +431,15 @@ fn stack_object<D: BlockDevice>(c: &mut Ctx<'_, D>, id: u64, ptr: &Pointer) -> R
     }
     count_domain(c, &node);
     cipher_agrees(c, &node);
+    dates_agree(c, &node);
     Ok(())
+}
+
+/// Un nœud n'est daté que sur un volume qui porte la fonction des dates.
+fn dates_agree<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) {
+    if node.dated && !c.fs.superblock().dated() {
+        c.error(corrupt(0, node.id)(FormatError::DatesWithoutFeature));
+    }
 }
 
 /// Un fichier est chiffré si et seulement si son domaine chiffre (le

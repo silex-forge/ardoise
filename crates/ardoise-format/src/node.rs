@@ -14,6 +14,33 @@ use crate::{
 
 /// Drapeau 0 d'un nœud : objet chiffré (5.13, 0.19.0).
 const ENCRYPTED: u16 = 1;
+/// Drapeau 1 d'un nœud : heures UTC, 0 = inconnue (0.20.0, sous
+/// [`crate::INCOMPAT_DATES`]).
+const DATED: u16 = 2;
+
+/// Dates d'un objet, telles qu'un lecteur peut les croire : `None` quand
+/// elle est inconnue (horloge sans heure UTC à l'écriture, ou nœud d'avant
+/// 0.20.0, dont les heures comptaient depuis le démarrage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dates {
+    /// Création (ns depuis 1970, UTC).
+    pub created: Option<u64>,
+    /// Dernière modification (ns depuis 1970, UTC).
+    pub modified: Option<u64>,
+}
+
+impl Dates {
+    /// Deux dates inconnues.
+    pub const UNKNOWN: Self = Self {
+        created: None,
+        modified: None,
+    };
+}
+
+/// Une heure rangée : 0 est inconnue.
+const fn known(time: u64) -> Option<u64> {
+    if time == 0 { None } else { Some(time) }
+}
 
 /// Contenu d'un nœud, selon son rangement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,14 +81,18 @@ pub struct ObjectNode {
     pub domain: u32,
     /// Taille : octets (fichier, table) ou entrées (dossier).
     pub size: u64,
-    /// Création (ns UTC).
+    /// Création : ns UTC, 0 inconnue, si [`Self::dated`] ; sinon heure
+    /// d'avant 0.20.0, sans repère.
     pub created: u64,
-    /// Modification (ns UTC), ≥ création.
+    /// Modification, de même ; ≥ création pour un nœud non daté (un nœud
+    /// daté n'impose pas d'ordre : une horloge recule).
     pub modified: u64,
     /// Dossier parent (0 pour la racine et la table des domaines).
     pub parent: u64,
     /// Blocs comptés à l'objet (au moins le nœud).
     pub blocks: u64,
+    /// Drapeau 1 (0.20.0) : heures UTC, 0 = inconnue.
+    pub dated: bool,
     /// Nonce de l'objet (octets 80..96), si l'objet est chiffré (drapeau
     /// 0) : aléa propre au fichier, entrée de la dérivation de sa clé.
     /// Seul un fichier se chiffre (les noms restent en clair, étape 1).
@@ -114,6 +145,19 @@ pub fn check_extent_order(extents: &[Extent], limit: u64) -> Result<(), FormatEr
 }
 
 impl ObjectNode {
+    /// Les dates que ce nœud permet de croire.
+    #[must_use]
+    pub const fn dates(&self) -> Dates {
+        if self.dated {
+            Dates {
+                created: known(self.created),
+                modified: known(self.modified),
+            }
+        } else {
+            Dates::UNKNOWN
+        }
+    }
+
     /// Vérifie chaque règle propre au nœud.
     pub fn validate(&self) -> Result<(), FormatError> {
         // Identité et place dans l'arbre.
@@ -140,7 +184,7 @@ impl ObjectNode {
         if !parent_ok {
             return Err(FormatError::BadParent);
         }
-        if self.modified < self.created {
+        if !self.dated && self.modified < self.created {
             return Err(FormatError::BadTimes);
         }
         if self.blocks == 0 {
@@ -243,11 +287,13 @@ impl ObjectNode {
         w.skip(crate::HEADER_SIZE)?;
         w.u8(self.kind as u8)?;
         w.u8(self.content.storage())?;
-        w.u16(if self.object_nonce.is_some() {
+        let encrypted = if self.object_nonce.is_some() {
             ENCRYPTED
         } else {
             0
-        })?;
+        };
+        let dated = if self.dated { DATED } else { 0 };
+        w.u16(encrypted | dated)?;
         w.u32(self.domain)?;
         w.u64(self.size)?;
         w.u64(self.created)?;
@@ -282,11 +328,12 @@ impl ObjectNode {
         r.take(crate::HEADER_SIZE)?;
         let kind = ObjectKind::from_byte(r.u8()?)?;
         let storage = r.u8()?;
-        let encrypted = match r.u16()? {
-            0 => false,
-            ENCRYPTED => true,
-            _ => return Err(FormatError::BadFlags),
-        };
+        let flags = r.u16()?;
+        if flags & !(ENCRYPTED | DATED) != 0 {
+            return Err(FormatError::BadFlags);
+        }
+        let encrypted = flags & ENCRYPTED != 0;
+        let dated = flags & DATED != 0;
         let domain = r.u32()?;
         let size = r.u64()?;
         let created = r.u64()?;
@@ -346,6 +393,7 @@ impl ObjectNode {
             modified,
             parent,
             blocks,
+            dated,
             object_nonce,
             content,
         };

@@ -51,7 +51,9 @@ fn answer<V: Volume>(
     if protocol(message.info) != LABEL || handles(message.info) != 0 {
         return ([Status::BadRequest.code(), 0, 0, 0], 0);
     }
-    *last = clock_now(0).unwrap_or(*last);
+    // L'heure UTC du noyau (genre 1), 0 sans elle : une date inconnue,
+    // jamais l'horloge du démarrage prise pour une date (0.20.0).
+    *last = clock_now(1).unwrap_or(0);
     server.serve(message.label, message.words, bytes, *last, out)
 }
 

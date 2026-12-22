@@ -778,7 +778,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         Ok(Self {
             read_only: volatile || fs.sb.read_only_features() || uncounted,
             next_object: fs.sb.next_object,
-            clock: fs.sb.commit_time,
+            // Aucune heure tant que le service n'en donne pas : l'heure de
+            // la dernière validation n'est pas celle de ce qui suit.
+            clock: 0,
             cursor: 2,
             fs,
             opts,
@@ -822,7 +824,10 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         !self.dirty.is_empty() || !self.dirty_domains.is_empty()
     }
 
-    /// Heure courante (ns UTC) donnée aux modifications qui suivent.
+    /// Heure courante (ns UTC depuis 1970) donnée aux modifications qui
+    /// suivent ; 0 : pas d'heure UTC, les dates écrites sont inconnues.
+    /// Jamais une horloge sans repère (depuis le démarrage) : ses heures
+    /// seraient prises pour des dates.
     pub const fn set_clock(&mut self, now: u64) {
         self.clock = now;
     }
@@ -1099,8 +1104,14 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             }
             f(&self.fs, &mut o, budget)
         })();
-        // Modification = max(horloge, précédente + 1 ns).
-        o.node.modified = clock.max(o.node.modified.saturating_add(1));
+        // Modification = l'horloge, telle quelle (0 : inconnue ; une heure
+        // remise en arrière est suivie, jamais corrigée). Un nœud d'avant
+        // 0.20.0 devient daté : sa création, sans repère, devient inconnue.
+        if !o.node.dated {
+            o.node.dated = true;
+            o.node.created = 0;
+        }
+        o.node.modified = clock;
         self.dirty.insert(id, o);
         let out = r?;
         self.admit(id, before, class)?;
@@ -1266,6 +1277,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             modified: self.clock,
             parent,
             blocks: 1,
+            dated: true,
             object_nonce,
             content,
         };
@@ -1508,12 +1520,13 @@ impl<D: BlockDevice> FsWriter<D> {
         if o.removed {
             return Err(Error::NotFound);
         }
+        let dates = o.node.dates();
         Ok(Stat {
             id,
             kind: o.node.kind,
             size: o.node.size,
-            created: o.node.created,
-            modified: o.node.modified,
+            created: dates.created,
+            modified: dates.modified,
             parent: o.node.parent,
             domain: o.node.domain,
             blocks: measure(o).blocks,

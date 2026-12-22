@@ -13,3 +13,9 @@ ardoise-format = { path = "../ardoise-format" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Les coupures au milieu d'une grosse écriture passent par le vrai client
+# et le vrai service (0.20.0).
+ardoise-proto = { path = "../ardoise-proto" }
+ardoise-serve = { path = "../ardoise-serve" }

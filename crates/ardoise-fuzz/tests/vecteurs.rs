@@ -30,3 +30,17 @@ fn the_reference_image_reads_to_the_reference_listing() {
     let report = check(&fs, &ardoise_core::CheckLimits::default());
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
+
+/// L'image de référence de 0.19.0, d'avant les dates : figée telle
+/// qu'elle était, elle se lit encore à la même liste, saine.
+const LEGACY: &[u8] = include_bytes!("../../../tests/vecteurs/reference-0.19.img");
+
+#[test]
+fn the_image_from_before_the_dates_still_reads_to_the_reference_listing() {
+    let dev = ardoise_core::MemDevice::from_bytes(LEGACY);
+    let fs = Filesystem::mount(dev).expect("montage");
+    assert_eq!(fs.superblock().incompat, 0);
+    assert_eq!(listing(&fs), LISTING);
+    let report = check(&fs, &ardoise_core::CheckLimits::default());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}

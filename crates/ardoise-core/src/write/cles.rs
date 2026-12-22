@@ -302,7 +302,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         self.dirty_domains.clear();
         self.guarded.clear();
         self.next_object = sb.next_object;
-        self.clock = time.max(sb.commit_time);
+        self.clock = time;
         self.cursor = 2;
         self.gross = 0;
         self.mem = 0;
@@ -466,6 +466,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             modified: self.clock,
             parent: 0,
             blocks: 1,
+            dated: true,
             object_nonce: None,
             content: NodeContent::Inline(Vec::new()),
         };

@@ -237,7 +237,10 @@ mod death {
     static TEST_BUILD: [u8; 39] = *b"ARDOISE-TEST-BUILD: ardoised essai-mort";
 
     pub fn check(words: [u64; 4], data: &[u8], restarts: u64) {
-        if restarts == 0 && words == [7, 0, 0, 0] && data == b"essai-mort" {
+        // Datée ou non (mot 2, 0.20.0) : le client d'aujourd'hui demande
+        // toujours les dates.
+        let stat = matches!(words, [7, 0, 0 | 1, 0]);
+        if restarts == 0 && stat && data == b"essai-mort" {
             super::fail(b"killed by the scenario", 7);
         }
     }
@@ -257,9 +260,12 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     #[cfg(feature = "essai-mort")]
     let restarts = basalte_manifest::StartWord::decode(word).restarts;
 
-    let Ok(now) = clock_now(0) else {
-        fail(b"clock", EXIT_KERNEL)
-    };
+    // L'heure UTC que Basalte tient du chargeur (genre 1) ; sans elle, 0 :
+    // les dates écrites sont inconnues, jamais inventées (0.20.0).
+    let now = clock_now(1).unwrap_or(0);
+    if now == 0 {
+        say(b"ardoised: no UTC time, dates written are unknown\n");
+    }
     let buffer = core::cell::RefCell::new(buffer);
     #[cfg(not(feature = "partition"))]
     let mut server = {
@@ -294,7 +300,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let spy = |_: [u64; 4], _: &[u8]| {};
     let readmit = |server: &mut Server<_>| {
         say(b"ardoised: volume reformatted encrypted, clients admitted again\n");
-        let now = clock_now(0).unwrap_or(now);
+        let now = clock_now(1).unwrap_or(0);
         admit(server, now);
     };
     serve_derivable(b"ardoised", ENDPOINT, &buffer, &mut server, spy, readmit)

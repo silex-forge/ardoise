@@ -51,6 +51,9 @@ use ardoise_proto::{
     REPLACE_SUFFIX, Reply, Request, Status, Words, components, split_last, valid_name,
 };
 
+/// Octets d'un pas de la copie par défaut ([`Volume::copy`]).
+const COPY_STEP: usize = 4096;
+
 pub use ardoise::{ArdoiseVolume, REQUEST_BUDGET};
 pub use clients::{
     ADOPT_MAX, Admission, Adoption, PRIVATE_DIR, QUOTA_BYTES_MAX, QUOTA_OBJECTS_MAX, Quota,
@@ -174,6 +177,59 @@ pub trait Volume {
     /// # Errors
     /// [`Status::ReadOnly`], [`Status::Io`]…
     fn sync(&mut self) -> Result<u64, Status>;
+
+    /// L'espace vu depuis le dossier `dir` : le volume, et le compte qui
+    /// tient `dir` (0.20.0).
+    ///
+    /// # Errors
+    /// [`Status::Unsupported`], ou le refus du volume.
+    fn space(&mut self, dir: u64) -> Result<ardoise_proto::Space, Status> {
+        let _ = dir;
+        Err(Status::Unsupported)
+    }
+
+    /// Copie jusqu'à `len` octets du fichier `from` (à `from_offset`) dans
+    /// le fichier `to` (à `to_offset`) ; rend les octets copiés. Moins que
+    /// `len` : la source est finie, ou une écriture a été refusée après
+    /// d'autres (le refus revient au prochain appel, sans effet). Rien de
+    /// copié et un refus : le refus. Par défaut, par pas de 4 Kio, chacun
+    /// écrit en entier ou pas du tout.
+    ///
+    /// # Errors
+    /// Le refus de la première lecture ou écriture.
+    fn copy(
+        &mut self,
+        from: (u64, u64),
+        to: (u64, u64),
+        len: u32,
+        now: u64,
+    ) -> Result<u32, Status> {
+        let mut buf = [0u8; COPY_STEP];
+        let mut done = 0u32;
+        while done < len {
+            let want = usize::try_from(len.saturating_sub(done))
+                .map_or(COPY_STEP, |left| left.min(COPY_STEP));
+            let chunk = buf.get_mut(..want).ok_or(Status::BadRequest)?;
+            let at = |offset: u64| offset.checked_add(u64::from(done)).ok_or(Status::TooLarge);
+            let step = self.read(from.0, at(from.1)?, chunk).and_then(|n| {
+                let read = chunk.get(..n).ok_or(Status::Io)?;
+                if n > 0 {
+                    self.write(to.0, at(to.1)?, read, now)?;
+                }
+                Ok(n)
+            });
+            let n = match step {
+                Ok(n) => n,
+                Err(status) if done == 0 => return Err(status),
+                Err(_) => break,
+            };
+            done = done.saturating_add(u32::try_from(n).map_err(|_| Status::Io)?);
+            if n < want {
+                break;
+            }
+        }
+        Ok(done)
+    }
 
     /// Range les dossiers `dirs` (non vides) et tout ce qu'ils contiennent
     /// dans un même compte, borné par `quota` ; avec `guard`, la place du
@@ -911,7 +967,11 @@ impl<V: Volume> Server<V> {
                 self.volume.truncate(open.id, size, now)?;
                 Ok(Reply::Done)
             }
-            Request::List { handle, after } => {
+            Request::List {
+                handle,
+                after,
+                dated,
+            } => {
                 let open = self.opened(caller, handle)?;
                 if open.kind != Kind::Directory {
                     return Err(Status::NotADirectory);
@@ -934,7 +994,11 @@ impl<V: Volume> Server<V> {
                     if !self.is_replacement(found, &meta) {
                         let kept = scratch.get_mut(..len).ok_or(Status::Corrupted)?;
                         kept.copy_from_slice(found);
-                        return Ok(Reply::Entry { name: kept, meta });
+                        return Ok(if dated {
+                            Reply::DatedEntry { name: kept, meta }
+                        } else {
+                            Reply::Entry { name: kept, meta }
+                        });
                     }
                     // Plus personne ne le tient : c'est un reste, retiré
                     // (au mieux ; tu de toute façon).
@@ -948,13 +1012,49 @@ impl<V: Volume> Server<V> {
                 }
                 Err(Status::Limit)
             }
-            Request::Stat { handle } => {
+            Request::Stat { handle, dated } => {
                 let open = self.opened(caller, handle)?;
-                Ok(Reply::Meta(self.volume.stat(open.id)?))
+                Ok(meta_reply(self.volume.stat(open.id)?, dated))
             }
-            Request::StatPath { path } => {
+            Request::StatPath { path, dated } => {
                 let (id, _) = walk(&mut self.volume, grant.root, path)?;
-                Ok(Reply::Meta(self.volume.stat(id)?))
+                Ok(meta_reply(self.volume.stat(id)?, dated))
+            }
+            Request::Space => Ok(Reply::Space(self.volume.space(grant.root)?)),
+            Request::Copy {
+                from,
+                from_offset,
+                to,
+                to_offset,
+                len,
+            } => {
+                let source = self.opened(caller, from)?;
+                let target = self.opened(caller, to)?;
+                if source.kind != Kind::File || target.kind != Kind::File {
+                    return Err(Status::NotAFile);
+                }
+                writer(target.write)?;
+                // Une copie sur elle-même ne relit pas ce qu'elle vient
+                // d'écrire.
+                let end = |offset: u64| offset.saturating_add(u64::from(len));
+                if source.id == target.id
+                    && from_offset < end(to_offset)
+                    && to_offset < end(from_offset)
+                {
+                    return Err(Status::BadRequest);
+                }
+                // Jamais plus que la source n'avait au départ : une copie
+                // d'un fichier sur lui-même, plus loin, l'agrandit en route.
+                let size = self.volume.stat(source.id)?.size;
+                let left = size.saturating_sub(from_offset);
+                let len = u32::try_from(left).map_or(len, |left| left.min(len));
+                if len == 0 {
+                    return Ok(Reply::Copied(0));
+                }
+                let count =
+                    self.volume
+                        .copy((source.id, from_offset), (target.id, to_offset), len, now)?;
+                Ok(Reply::Copied(count))
             }
             Request::MakeDir { path } => {
                 writer(grant.write)?;
@@ -1179,5 +1279,14 @@ fn parent<'p, V: Volume>(
     match walk(volume, root, dir)? {
         (id, Kind::Directory) => Ok((id, name)),
         _ => Err(Status::NotADirectory),
+    }
+}
+
+/// La réponse de métadonnées, datée si la demande l'était.
+const fn meta_reply(meta: Metadata, dated: bool) -> Reply<'static> {
+    if dated {
+        Reply::DatedMeta(meta)
+    } else {
+        Reply::Meta(meta)
     }
 }

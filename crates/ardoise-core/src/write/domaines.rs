@@ -118,6 +118,30 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         Ok(())
     }
 
+    /// Blocs qu'une écriture dans le domaine `domain` peut encore prendre
+    /// avant [`Error::NoSpace`], écritures en attente comprises : le libre
+    /// du volume moins ce que le domaine doit laisser (plancher des
+    /// libérations ; hors du système, la réserve et la place gardée des
+    /// autres domaines). Les métadonnées qu'ajoute l'écriture en prennent
+    /// leur part. 0 en lecture seule. Le quota du domaine est à part
+    /// ([`FsWriter::domains`]).
+    pub fn available_blocks(&self, domain: u32) -> u64 {
+        if self.read_only {
+            return 0;
+        }
+        let sb = &self.fs.sb;
+        let kept = if domain == 0 {
+            self.floor_blocks()
+        } else {
+            self.floor_blocks()
+                .max(sb.reserved_blocks)
+                .saturating_add(self.guarded_for(domain))
+        };
+        sb.total_blocks
+            .saturating_sub(kept)
+            .saturating_sub(sb.used_blocks.saturating_add(self.gross))
+    }
+
     /// Blocs libres que le domaine `domain` doit laisser aux domaines
     /// gardés ([`FsWriter::guard`]) ; 0 pour le domaine système.
     pub fn guarded_blocks(&self, domain: u32) -> u64 {

@@ -37,6 +37,7 @@ fn node(content: NodeContent, size: u64) -> ObjectNode {
         modified: 6,
         parent: 2,
         blocks: 1,
+        dated: false,
         object_nonce: Some([0x5A; OBJECT_NONCE_LEN]),
         content,
     }

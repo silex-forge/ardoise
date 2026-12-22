@@ -31,7 +31,7 @@ mod path;
 mod secours;
 mod wire;
 
-pub use client::{Client, Entry, Error, Link, Opened, REPLACE_PATH_MAX, REPLACE_SUFFIX};
+pub use client::{Client, Entry, Error, Link, Opened, REPLACE_PATH_MAX, REPLACE_SUFFIX, Staged};
 pub use path::{components, split_last, valid_name, valid_path};
 pub use secours::{RECOVERY_TEXT_LEN, parse_recovery, recovery_text};
 pub use wire::{Expect, Hidden, KeyState, Reply, Request};
@@ -126,9 +126,58 @@ pub struct Metadata {
     pub kind: Kind,
     /// Octets (fichier) ou entrées (dossier).
     pub size: u64,
-    /// Dernière modification, à l'horloge du service (ns).
-    pub modified: u64,
+    /// Création (ns depuis 1970, UTC) ; `None` : inconnue, ou réponse non
+    /// datée (0.20.0). Jamais inventée : 0 sur le fil.
+    pub created: Option<u64>,
+    /// Dernière modification, de même.
+    pub modified: Option<u64>,
 }
+
+/// Une heure du fil : 0 est inconnue.
+pub(crate) const fn time_word(time: Option<u64>) -> u64 {
+    match time {
+        Some(t) => t,
+        None => 0,
+    }
+}
+
+/// L'heure que porte un mot du fil.
+pub(crate) const fn word_time(word: u64) -> Option<u64> {
+    if word == 0 { None } else { Some(word) }
+}
+
+/// Espace du volume vu par un client (opération 22, 0.20.0), en octets
+/// et en objets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    /// Taille du volume.
+    pub total: u64,
+    /// Octets que le volume peut encore recevoir de ce client (réserve et
+    /// place gardée des autres déduites) ; 0 en lecture seule.
+    pub free: u64,
+    /// Quota d'octets du compte du client ; `u64::MAX` : sans quota.
+    pub limit: u64,
+    /// Octets comptés à ce compte (au bloc de 4 Kio, métadonnées
+    /// comprises).
+    pub used: u64,
+    /// Quota de fichiers et dossiers ; `u64::MAX` : sans quota.
+    pub objects_limit: u64,
+    /// Fichiers et dossiers comptés à ce compte.
+    pub objects: u64,
+}
+
+impl Space {
+    /// Octets que ce client peut encore écrire : le moindre de la place
+    /// du volume et de ce que laisse son quota.
+    #[must_use]
+    pub const fn available(&self) -> u64 {
+        let quota = self.limit.saturating_sub(self.used);
+        if quota < self.free { quota } else { self.free }
+    }
+}
+
+/// Octets d'une copie côté service par message, au plus (opération 23).
+pub const COPY_MAX: u32 = 1 << 20;
 
 /// Drapeaux d'une ouverture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -489,10 +489,17 @@ pub fn mutate(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout, next_object: 
     };
     let fixup = !rng.one_in(8);
     let mut changed = false;
+    let mut field = field;
     if let Some(b) = dev.block_mut(block) {
         let old = b[field.off..field.off + field.width].to_vec();
         let new = value(rng, &old, total, next_object);
         changed = new != old;
+        // Le drapeau des dates (bit 1, 0.20.0) seul : un nœud daté devenu
+        // nœud d'avant (dates inconnues), ou l'inverse, est un nœud valide
+        // sur un volume qui a la fonction. Indétectable par construction.
+        if field.name == "node.flags" && dated_flip_only(&old, &new) {
+            field.strict = false;
+        }
         b[field.off..field.off + field.width].copy_from_slice(&new);
     }
     if fixup {
@@ -508,4 +515,10 @@ pub fn mutate(rng: &mut Rng, dev: &mut MemDevice, layout: &Layout, next_object: 
         fixup,
         changed,
     }
+}
+
+/// `old` et `new` (drapeaux d'un nœud) ne diffèrent que du bit 1.
+fn dated_flip_only(old: &[u8], new: &[u8]) -> bool {
+    let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
+    old.len() == 2 && new.len() == 2 && word(old) ^ word(new) == 2
 }

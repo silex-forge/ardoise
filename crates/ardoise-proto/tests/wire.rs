@@ -63,14 +63,25 @@ fn requests() -> Vec<Request<'static>> {
         Request::List {
             handle: h(2),
             after: b"",
+            dated: false,
         },
         Request::List {
             handle: h(2),
             after: "été".as_bytes(),
+            dated: true,
         },
-        Request::Stat { handle: h(9) },
-        Request::StatPath { path: b"" },
-        Request::StatPath { path: b"d/e/f" },
+        Request::Stat {
+            handle: h(9),
+            dated: false,
+        },
+        Request::StatPath {
+            path: b"",
+            dated: true,
+        },
+        Request::StatPath {
+            path: b"d/e/f",
+            dated: false,
+        },
         Request::MakeDir { path: b"d" },
         Request::Rename {
             from: b"a",
@@ -96,6 +107,14 @@ fn requests() -> Vec<Request<'static>> {
         Request::Release,
         Request::Private { write: false },
         Request::Private { write: true },
+        Request::Space,
+        Request::Copy {
+            from: h(1),
+            from_offset: 4096,
+            to: h(2),
+            to_offset: 0,
+            len: 77,
+        },
     ]
 }
 
@@ -123,9 +142,9 @@ fn every_request_expects_its_reply() {
         Expect::Written,
         Expect::Done,
         Expect::Entry,
-        Expect::Entry,
+        Expect::DatedEntry,
         Expect::Meta,
-        Expect::Meta,
+        Expect::DatedMeta,
         Expect::Meta,
         Expect::Done,
         Expect::Done,
@@ -138,6 +157,8 @@ fn every_request_expects_its_reply() {
         Expect::Done,
         Expect::Derived,
         Expect::Derived,
+        Expect::Space,
+        Expect::Copied,
     ];
     let got: Vec<Expect> = requests().iter().map(Request::expect).collect();
     assert_eq!(got, expected);
@@ -242,8 +263,12 @@ fn unsendable_requests_are_not_encoded() {
         Request::List {
             handle: h(1),
             after: b"a/b",
+            dated: false,
         },
-        Request::StatPath { path: b"a//b" },
+        Request::StatPath {
+            path: b"a//b",
+            dated: false,
+        },
         Request::MakeDir { path: b"" },
         Request::Remove { path: b"" },
         Request::ReadLink { path: b"" },
@@ -298,7 +323,7 @@ fn every_field_of_a_request_is_checked() {
         let (words, len) = request.encode(&mut data).unwrap();
         // Opération inconnue, ou bits hauts.
         refused(&request, 0, 0, Status::BadRequest);
-        refused(&request, 0, 22, Status::BadRequest);
+        refused(&request, 0, 24, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 8, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 63, Status::BadRequest);
         // Un mot inutilisé doit être nul.
@@ -347,6 +372,7 @@ fn every_field_of_a_request_is_checked() {
         Request::List {
             handle: h(1),
             after: b"",
+            dated: false,
         },
     ] {
         refused(&request, 1, 0, Status::BadHandle);
@@ -355,7 +381,10 @@ fn every_field_of_a_request_is_checked() {
     // `Stat` sans poignée est une demande par chemin ; au-delà de 32 bits,
     // refusée.
     refused(
-        &Request::Stat { handle: h(1) },
+        &Request::Stat {
+            handle: h(1),
+            dated: false,
+        },
         1,
         1 << 32,
         Status::BadHandle,
@@ -432,11 +461,11 @@ fn every_field_of_a_request_is_checked() {
 fn uses(request: &Request<'_>, word: usize) -> bool {
     match request {
         Request::Open { .. } | Request::Derive { .. } | Request::Private { .. } => word == 1,
-        // Le mot 1 d'une demande de métadonnées choisit poignée ou chemin.
-        Request::Close { .. }
-        | Request::List { .. }
-        | Request::Stat { .. }
-        | Request::StatPath { .. } => word == 1,
+        // Le mot 1 d'une demande de métadonnées choisit poignée ou chemin ;
+        // le mot 2 d'une liste ou de métadonnées, les dates (0.20.0).
+        Request::Close { .. } => word == 1,
+        Request::List { .. } | Request::Stat { .. } | Request::StatPath { .. } => word <= 2,
+        Request::Copy { .. } => true,
         Request::Read { .. } => true,
         Request::Write { .. } | Request::Truncate { .. } | Request::Rename { .. } => word <= 2,
         Request::Unlock { .. } | Request::ChangePassphrase { .. } | Request::Rotate { .. } => {
@@ -449,7 +478,8 @@ fn uses(request: &Request<'_>, word: usize) -> bool {
         | Request::Release
         | Request::KeyState
         | Request::Activate { .. }
-        | Request::Lock => false,
+        | Request::Lock
+        | Request::Space => false,
     }
 }
 
@@ -460,6 +490,7 @@ fn takes_data(request: &Request<'_>) -> bool {
             | Request::List { .. }
             | Request::StatPath { .. }
             | Request::Derive { .. }
+            | Request::Copy { .. }
     )
 }
 
@@ -467,7 +498,8 @@ fn meta(kind: Kind) -> Metadata {
     Metadata {
         kind,
         size: 42,
-        modified: 7,
+        created: None,
+        modified: Some(7),
     }
 }
 
@@ -496,6 +528,31 @@ fn replies() -> Vec<(Expect, Reply<'static>)> {
         (Expect::Meta, Reply::Meta(meta(Kind::File))),
         (Expect::Synced, Reply::Synced { generation: 9 }),
         (Expect::Derived, Reply::Derived),
+        (
+            Expect::DatedEntry,
+            Reply::DatedEntry {
+                name: b"d",
+                meta: Metadata {
+                    created: Some(3),
+                    ..meta(Kind::File)
+                },
+            },
+        ),
+        (Expect::DatedEntry, Reply::End),
+        (Expect::DatedMeta, Reply::DatedMeta(meta(Kind::Directory))),
+        (
+            Expect::Space,
+            Reply::Space(ardoise_proto::Space {
+                total: 1 << 30,
+                free: 1 << 20,
+                limit: u64::MAX,
+                used: 4096,
+                objects_limit: u64::MAX,
+                objects: 1,
+            }),
+        ),
+        (Expect::Copied, Reply::Copied(0)),
+        (Expect::Copied, Reply::Copied(ardoise_proto::COPY_MAX)),
     ]
 }
 
@@ -791,8 +848,8 @@ fn the_private_directory_is_operation_fifteen() {
         Request::decode([15, 0, 0, 0], b".."),
         Err(Status::BadRequest)
     );
-    // Au-delà des demandes de clés (16 à 21) : toujours inconnu.
-    assert_eq!(Request::decode([22, 0, 0, 0], b""), Err(Status::BadRequest));
+    // Au-delà des demandes connues (1 à 23, 0.20.0) : toujours inconnu.
+    assert_eq!(Request::decode([24, 0, 0, 0], b""), Err(Status::BadRequest));
 }
 
 #[test]

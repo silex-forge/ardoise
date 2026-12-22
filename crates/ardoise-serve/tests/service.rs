@@ -39,9 +39,9 @@ fn a_client_creates_reads_renames_and_removes() {
     c.write(opened.handle, 0, &data).unwrap();
     let meta = c.stat(opened.handle).unwrap();
     assert_eq!((meta.kind, meta.size), (Kind::File, 5000));
-    // L'heure du service, que le cœur fait avancer d'une modification à
-    // l'autre.
-    assert!((1_000..1_100).contains(&meta.modified), "{}", meta.modified);
+    // L'heure du service, telle quelle (0.20.0 : plus de nanoseconde
+    // ajoutée d'une modification à l'autre).
+    assert_eq!(meta.modified, Some(1_000));
     // Lecture à cheval sur la fin, puis au-delà.
     let mut buf = [0; 300];
     assert_eq!(c.read(opened.handle, 4900, &mut buf), Ok(100));
