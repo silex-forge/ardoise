@@ -1,7 +1,9 @@
 //! Le client : ce qu'un programme appelle.
 
-use crate::wire::{Expect, Reply, Request};
-use crate::{DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, Status, Words};
+use crate::wire::{Expect, Hidden, KeyState, Reply, Request};
+use crate::{
+    DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, RECOVERY_LEN, Status, Words,
+};
 
 /// Ce que [`Client::replace`] ajoute au chemin pour nommer le fichier d'à
 /// côté où il écrit le nouveau contenu.
@@ -479,5 +481,87 @@ impl<L: Link> Client<L> {
             Reply::Synced { generation } => Ok(generation),
             _ => Err(Error::Malformed),
         }
+    }
+
+    /// L'état du chiffrement du volume (0.19.0).
+    ///
+    /// # Errors
+    /// [`Status::Denied`] (réservé au client des clés)…
+    pub fn key_state(&mut self) -> Result<KeyState, Error<L::Error>> {
+        match self.exchange(&Request::KeyState)? {
+            Reply::Data(&[code]) => KeyState::from_code(code).ok_or(Error::Malformed),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// Reformate le volume en volume neuf et chiffré sous `phrase` ; rend
+    /// la clé de secours, à montrer une fois et à ne garder nulle part sur
+    /// la machine.
+    ///
+    /// # Errors
+    /// [`Status::Denied`], [`Status::Exists`] (déjà chiffré),
+    /// [`Status::NoEntropy`], [`Status::BadRequest`] (phrase vide ou trop
+    /// longue)…
+    pub fn activate(&mut self, phrase: &[u8]) -> Result<[u8; RECOVERY_LEN], Error<L::Error>> {
+        let request = Request::Activate {
+            phrase: Hidden(phrase),
+        };
+        self.recovery(&request)
+    }
+
+    /// Déverrouille le volume par la phrase, ou par la clé de secours si
+    /// `recovery`.
+    ///
+    /// # Errors
+    /// [`Status::BadSecret`], [`Status::Denied`]…
+    pub fn unlock(&mut self, recovery: bool, secret: &[u8]) -> Result<(), Error<L::Error>> {
+        let request = Request::Unlock {
+            recovery,
+            secret: Hidden(secret),
+        };
+        self.perform(&request)
+    }
+
+    /// Change la phrase.
+    ///
+    /// # Errors
+    /// [`Status::BadSecret`] (`current` n'ouvre rien), [`Status::Denied`]…
+    pub fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Error<L::Error>> {
+        let request = Request::ChangePassphrase {
+            current: Hidden(current),
+            new: Hidden(new),
+        };
+        self.perform(&request)
+    }
+
+    /// Tourne la clé maîtresse ; rend la clé de secours neuve.
+    ///
+    /// # Errors
+    /// [`Status::BadSecret`], [`Status::Limit`], [`Status::NoSpace`]…
+    pub fn rotate(
+        &mut self,
+        current: &[u8],
+        new: &[u8],
+    ) -> Result<[u8; RECOVERY_LEN], Error<L::Error>> {
+        let request = Request::Rotate {
+            current: Hidden(current),
+            new: Hidden(new),
+        };
+        self.recovery(&request)
+    }
+
+    /// Reverrouille le volume.
+    ///
+    /// # Errors
+    /// [`Status::NotEmpty`] (des écritures attendent), [`Status::Denied`]…
+    pub fn lock(&mut self) -> Result<(), Error<L::Error>> {
+        self.perform(&Request::Lock)
+    }
+
+    fn recovery(&mut self, request: &Request<'_>) -> Result<[u8; RECOVERY_LEN], Error<L::Error>> {
+        let Reply::Data(key) = self.exchange(request)? else {
+            return Err(Error::Malformed);
+        };
+        <[u8; RECOVERY_LEN]>::try_from(key).map_err(|_| Error::Malformed)
     }
 }

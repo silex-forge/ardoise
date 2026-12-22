@@ -4,17 +4,19 @@
 use alloc::vec::Vec;
 
 use crate::codec::{Reader, Writer};
+use crate::extent::sealed_list;
 use crate::node::check_extent_order;
 use crate::{
-    BLOCK_SIZE, Block, BlockKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, EXTENT_SIZE, Extent,
-    FIRST_USER_OBJECT, FormatError, HEADER_SIZE, MAX_TREE_DEPTH, NodeHeader, OBJECT_ID_LIMIT,
-    ObjectKind, POINTER_SIZE, Pointer, validate_name,
+    BLOCK_SIZE, Block, BlockKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, EXTENT_LEAF_MAX_SEALED,
+    Extent, FIRST_USER_OBJECT, FormatError, HEADER_SIZE, MAX_TREE_DEPTH, NodeHeader,
+    OBJECT_ID_LIMIT, ObjectKind, POINTER_SIZE, Pointer, validate_name,
 };
 
 /// Nœud d'arbre d'étendues.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtentNode {
-    /// Feuille : 1 à 127 étendues triées.
+    /// Feuille : 1 à 127 étendues triées, ou 1 à 56 étendues scellées
+    /// (objet chiffré, 0.19.0) ; jamais les deux.
     Leaf(Vec<Extent>),
     /// Interne : 2 à 101 couples (premier bloc logique du sous-arbre, enfant).
     Inner(Vec<(u32, Pointer)>),
@@ -139,7 +141,12 @@ impl ExtentNode {
                 if list.is_empty() {
                     return Err(FormatError::BadEntryCount);
                 }
-                if list.len() > EXTENT_LEAF_MAX {
+                let max = if sealed_list(list)? {
+                    EXTENT_LEAF_MAX_SEALED
+                } else {
+                    EXTENT_LEAF_MAX
+                };
+                if list.len() > max {
                     return Err(FormatError::NodeOverflow);
                 }
                 if list.iter().any(|e| e.birth > generation) {
@@ -174,7 +181,7 @@ impl ExtentNode {
         match self {
             Self::Leaf(list) => {
                 for e in list {
-                    w.put(&e.encode())?;
+                    e.write(&mut w)?;
                 }
             }
             Self::Inner(list) => {
@@ -199,7 +206,7 @@ impl ExtentNode {
             }
             let mut list = Vec::with_capacity(n);
             for _ in 0..n {
-                list.push(Extent::decode(&r.array::<EXTENT_SIZE>()?)?);
+                list.push(Extent::read(&mut r)?);
             }
             Self::Leaf(list)
         } else {

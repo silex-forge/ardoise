@@ -18,6 +18,9 @@ pub const OBJ_DOMAINS: u64 = 1;
 pub const OBJ_ROOT: u64 = 2;
 /// Table des instantanés (nulle en v2).
 pub const OBJ_SNAPSHOTS: u64 = 3;
+/// Table des clés (0.19.0) : présente si et seulement si le volume porte
+/// [`crate::INCOMPAT_ENCRYPTION`].
+pub const OBJ_KEYS: u64 = 4;
 /// Premier identifiant d'objet ordinaire.
 pub const FIRST_USER_OBJECT: u64 = 16;
 /// Identifiants d'objets : strictement inférieurs à 2⁴⁸ (jamais
@@ -32,6 +35,29 @@ pub const MAX_EXTENT_BLOCKS: u16 = 16;
 pub const MAX_INLINE: usize = 3072;
 /// Plus d'étendues rangées dans le nœud.
 pub const MAX_NODE_EXTENTS: usize = 96;
+/// Nonce d'une étendue ou de données en ligne scellées (XChaCha20).
+pub const SEAL_NONCE_LEN: usize = 24;
+/// Étiquette d'authentification (Poly1305).
+pub const SEAL_TAG_LEN: usize = 16;
+/// Nonce et étiquette rangés avec un contenu scellé.
+pub const SEAL_LEN: usize = SEAL_NONCE_LEN + SEAL_TAG_LEN;
+/// Nonce d'un objet chiffré (entrée de la dérivation de sa clé).
+pub const OBJECT_NONCE_LEN: usize = 16;
+/// Taille d'une étendue scellée : 32 octets, nonce, étiquette.
+pub const SEALED_EXTENT_SIZE: usize = EXTENT_SIZE + SEAL_LEN;
+/// Plus grandes données en ligne d'un objet chiffré (nonce et étiquette en
+/// fin de charge).
+pub const MAX_INLINE_SEALED: usize = MAX_INLINE - SEAL_LEN;
+/// Plus d'étendues scellées rangées dans le nœud.
+pub const MAX_NODE_EXTENTS_SEALED: usize = NODE_PAYLOAD_LEN / SEALED_EXTENT_SIZE;
+/// Étendues scellées d'une feuille d'arbre d'étendues.
+pub const EXTENT_LEAF_MAX_SEALED: usize = EXTENT_LEAF_MAX * EXTENT_SIZE / SEALED_EXTENT_SIZE;
+/// Emplacements de la table des clés.
+pub const KEY_SLOTS: usize = 8;
+/// Taille d'un emplacement de clé.
+pub const KEY_SLOT_SIZE: usize = 128;
+/// Taille de la table des clés.
+pub const KEY_TABLE_SIZE: usize = KEY_SLOTS * KEY_SLOT_SIZE;
 
 /// Pointeurs par bloc de radix (après l'en-tête de 32 octets).
 pub const RADIX_FANOUT: u64 = 127;

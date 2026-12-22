@@ -62,6 +62,13 @@ case "$name" in
         [[ "$name" == disque-hostile ]] && features="ext4-witness/essai-hostile"
         [[ -f target/ext4-images/pret ]] || scripts/images-ext4.sh
         ;;
+    chiffre)
+        programs=(ardoised keys-witness)
+        features="ardoised/partition"
+        quartz_programs=(quartz-devmgr quartz-nvmed quartz-partd)
+        quartz_features="quartz-nvmed/ecriture"
+        export ARDOISE_CLIENTS="4:bureau:prive+cles:1M/64"
+        ;;
     partition | partition-etrangere | partition-autre-type)
         # Le même manifeste, trois disques (scripts/essai-fichiers.py) :
         # partition d'essai vierge, partition d'essai qui porte un volume
@@ -98,8 +105,11 @@ out="$root/target/services"
 # Les services : exécutables indépendants de la position, chaque segment
 # au début d'une page, comme Basalte construit les siens.
 sep=$'\x1f'
+# Les moteurs logiciels d'Onyx (services/.cargo/config.toml) : la variable
+# ci-dessous remplace la configuration, ils y sont donc répétés.
+soft="--cfg${sep}poly1305_backend=\"soft\"${sep}--cfg${sep}chacha20_backend=\"soft\"${sep}--cfg${sep}sha2_backend=\"soft\""
 CARGO_TARGET_DIR="$out" \
-    CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
+    CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments${sep}${soft}" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
     --target x86_64-unknown-none "${packages[@]}" \
     ${features:+--features "$features"}

@@ -11,8 +11,9 @@
 )]
 
 use ardoise_proto::{
-    DATA_MAX, Expect, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, Reply, Request,
-    Status, Words, components, split_last, valid_name, valid_path,
+    DATA_MAX, Expect, Handle, Hidden, KeyState, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX,
+    PHRASE_MAX, RECOVERY_LEN, RECOVERY_TEXT_LEN, Reply, Request, Status, Words, components,
+    parse_recovery, recovery_text, split_last, valid_name, valid_path,
 };
 use gres_essai::Rng;
 
@@ -297,7 +298,7 @@ fn every_field_of_a_request_is_checked() {
         let (words, len) = request.encode(&mut data).unwrap();
         // Opération inconnue, ou bits hauts.
         refused(&request, 0, 0, Status::BadRequest);
-        refused(&request, 0, 16, Status::BadRequest);
+        refused(&request, 0, 22, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 8, Status::BadRequest);
         refused(&request, 0, words[0] | 1 << 63, Status::BadRequest);
         // Un mot inutilisé doit être nul.
@@ -438,11 +439,17 @@ fn uses(request: &Request<'_>, word: usize) -> bool {
         | Request::StatPath { .. } => word == 1,
         Request::Read { .. } => true,
         Request::Write { .. } | Request::Truncate { .. } | Request::Rename { .. } => word <= 2,
+        Request::Unlock { .. } | Request::ChangePassphrase { .. } | Request::Rotate { .. } => {
+            word == 1
+        }
         Request::MakeDir { .. }
         | Request::Remove { .. }
         | Request::Sync
         | Request::ReadLink { .. }
-        | Request::Release => false,
+        | Request::Release
+        | Request::KeyState
+        | Request::Activate { .. }
+        | Request::Lock => false,
     }
 }
 
@@ -509,7 +516,7 @@ fn every_reply_round_trips() {
         Expect::Synced,
         Expect::Derived,
     ] {
-        for code in 1..=20 {
+        for code in 1..=24 {
             let status = Status::from_code(code).unwrap();
             assert_eq!(status.code(), code);
             let mut data = [0; DATA_MAX];
@@ -520,7 +527,7 @@ fn every_reply_round_trips() {
         }
     }
     assert_eq!(Status::from_code(0), None);
-    assert_eq!(Status::from_code(21), None);
+    assert_eq!(Status::from_code(25), None);
 }
 
 #[test]
@@ -558,7 +565,7 @@ fn every_field_of_a_reply_is_checked() {
         let mut data = [0; DATA_MAX];
         let (words, len): (Words, usize) = reply.encode(&mut data).unwrap();
         // État inconnu.
-        malformed(expect, &reply, 0, 21);
+        malformed(expect, &reply, 0, 25);
         malformed(expect, &reply, 0, u64::MAX);
         // Un refus ne porte rien d'autre.
         let mut refusal = words;
@@ -784,6 +791,182 @@ fn the_private_directory_is_operation_fifteen() {
         Request::decode([15, 0, 0, 0], b".."),
         Err(Status::BadRequest)
     );
-    // Au-delà : toujours inconnu.
-    assert_eq!(Request::decode([16, 0, 0, 0], b""), Err(Status::BadRequest));
+    // Au-delà des demandes de clés (16 à 21) : toujours inconnu.
+    assert_eq!(Request::decode([22, 0, 0, 0], b""), Err(Status::BadRequest));
+}
+
+#[test]
+fn key_requests_are_operations_sixteen_to_twenty_one() {
+    let key = [0x42u8; RECOVERY_LEN];
+    let cases = [
+        (Request::KeyState, [16, 0, 0, 0], &b""[..], Expect::Data),
+        (
+            Request::Activate {
+                phrase: Hidden(b"phrase d'essai"),
+            },
+            [17, 0, 0, 0],
+            &b"phrase d'essai"[..],
+            Expect::Data,
+        ),
+        (
+            Request::Unlock {
+                recovery: false,
+                secret: Hidden(b"p"),
+            },
+            [18, 0, 0, 0],
+            &b"p"[..],
+            Expect::Done,
+        ),
+        (
+            Request::Unlock {
+                recovery: true,
+                secret: Hidden(&key),
+            },
+            [18, 1, 0, 0],
+            &key[..],
+            Expect::Done,
+        ),
+        (
+            Request::ChangePassphrase {
+                current: Hidden(b"ab"),
+                new: Hidden(b"cde"),
+            },
+            [19, 2, 0, 0],
+            &b"abcde"[..],
+            Expect::Done,
+        ),
+        (
+            Request::Rotate {
+                current: Hidden(b"ab"),
+                new: Hidden(b"cde"),
+            },
+            [20, 2, 0, 0],
+            &b"abcde"[..],
+            Expect::Data,
+        ),
+        (Request::Lock, [21, 0, 0, 0], &b""[..], Expect::Done),
+    ];
+    for (request, words, data, expect) in cases {
+        let mut out = [0; DATA_MAX];
+        let (w, len) = request.encode(&mut out).unwrap();
+        assert_eq!((w, &out[..len]), (words, data));
+        assert_eq!(Request::decode(words, data), Ok(request));
+        assert_eq!(request.expect(), expect);
+        // Mots inutilisés : refusés.
+        for i in 2..4 {
+            let mut bad = words;
+            bad[i] = 1;
+            assert_eq!(Request::decode(bad, data), Err(Status::BadRequest));
+        }
+    }
+    let bad = |words: Words, data: &[u8]| {
+        assert_eq!(Request::decode(words, data), Err(Status::BadRequest));
+    };
+    // Phrases : jamais vides, au plus PHRASE_MAX octets.
+    bad([17, 0, 0, 0], b"");
+    bad([17, 0, 0, 0], &[b'a'; PHRASE_MAX + 1]);
+    assert!(Request::decode([17, 0, 0, 0], &[b'a'; PHRASE_MAX]).is_ok());
+    bad([18, 0, 0, 0], b"");
+    bad([18, 2, 0, 0], b"p");
+    // Clé de secours : exactement 32 octets.
+    bad([18, 1, 0, 0], &key[..31]);
+    bad([18, 1, 0, 0], &[0; 33]);
+    // Coupe hors des données, ou qui laisse une phrase vide.
+    bad([19, 6, 0, 0], b"abcde");
+    bad([19, 0, 0, 0], b"abcde");
+    bad([20, 5, 0, 0], b"abcde");
+    bad([16, 0, 0, 0], b"x");
+    bad([21, 1, 0, 0], b"");
+    // Ce qui ne s'enverrait pas ne s'encode pas.
+    let mut out = [0; DATA_MAX];
+    assert!(
+        Request::Activate {
+            phrase: Hidden(b"")
+        }
+        .encode(&mut out)
+        .is_none()
+    );
+}
+
+#[test]
+fn secrets_never_show_in_debug_output() {
+    let phrase = b"phrase-temoin-du-debogage";
+    let key = [0xA7u8; RECOVERY_LEN];
+    for request in [
+        Request::Activate {
+            phrase: Hidden(phrase),
+        },
+        Request::Unlock {
+            recovery: false,
+            secret: Hidden(phrase),
+        },
+        Request::Unlock {
+            recovery: true,
+            secret: Hidden(&key),
+        },
+        Request::ChangePassphrase {
+            current: Hidden(phrase),
+            new: Hidden(phrase),
+        },
+        Request::Rotate {
+            current: Hidden(phrase),
+            new: Hidden(phrase),
+        },
+    ] {
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("temoin"), "{shown}");
+        assert!(!shown.contains("167"), "{shown}");
+        assert!(shown.contains("Hidden(…)"));
+    }
+}
+
+#[test]
+fn key_statuses_and_states_have_their_codes() {
+    for (status, code) in [
+        (Status::Locked, 21),
+        (Status::BadSecret, 22),
+        (Status::NoEntropy, 23),
+        (Status::Integrity, 24),
+    ] {
+        assert_eq!(status.code(), code);
+        assert_eq!(Status::from_code(code), Some(status));
+    }
+    assert_eq!(Status::from_code(25), None);
+    for (state, code) in [
+        (KeyState::Clear, 0),
+        (KeyState::Locked, 1),
+        (KeyState::Unlocked, 2),
+    ] {
+        assert_eq!(state.code(), code);
+        assert_eq!(KeyState::from_code(code), Some(state));
+    }
+    assert_eq!(KeyState::from_code(3), None);
+}
+
+#[test]
+fn the_recovery_key_reads_back_from_its_text() {
+    let key: [u8; RECOVERY_LEN] = core::array::from_fn(|i| (i as u8).wrapping_mul(37));
+    let text = recovery_text(&key);
+    assert_eq!(text.len(), RECOVERY_TEXT_LEN);
+    assert_eq!(RECOVERY_TEXT_LEN, 79);
+    assert_eq!(&text[..10], b"0025-4A6F-");
+    assert_eq!(parse_recovery(&text), Some(key));
+    let lower = text.to_ascii_lowercase();
+    assert_eq!(parse_recovery(&lower), Some(key));
+    let bare: Vec<u8> = text.iter().copied().filter(|&c| c != b'-').collect();
+    assert_eq!(parse_recovery(&bare), Some(key));
+    let spaced: Vec<u8> = text
+        .iter()
+        .map(|&c| if c == b'-' { b' ' } else { c })
+        .collect();
+    assert_eq!(parse_recovery(&spaced), Some(key));
+    // Un chiffre de trop ou de moins, un caractère étranger : refusé.
+    assert_eq!(parse_recovery(&text[1..]), None);
+    let mut longer = text.to_vec();
+    longer.push(b'0');
+    assert_eq!(parse_recovery(&longer), None);
+    let mut wrong = text;
+    wrong[0] = b'G';
+    assert_eq!(parse_recovery(&wrong), None);
+    assert_eq!(parse_recovery(b""), None);
 }

@@ -63,13 +63,16 @@ tests ; l'outil avertit sous 64 Mio. **Coût :** aucun.
 
 Depuis 0.17.0, chaque service a son dossier privé (`prive/<nom>`), que nul
 autre client n'atteint par le protocole. Deux limites restent.
-**Au repos**, ses fichiers sont en clair : `ardoised`, et quiconque lit le
-disque (une autre machine, un autre système), les lisent ; les phrases
-Wi-Fi de `reseau` y sont donc protégées des autres services, pas d'un
-voleur du disque. **Recommandation :** les chiffrer avec Obsidienne (le
-coffre) et Onyx, quand ils existeront, par une clé que le service
-propriétaire obtient seul ; la place du chiffrement authentifié est
-réservée dans le format (jalon 3.9 de Silex). **La table** vient de
+**Au repos** — *traité en 0.19.0 (étape 1)* : une fois le chiffrement
+activé par le client des clés (le bureau), les fichiers des dossiers
+privés des clients `prive` sont chiffrés et authentifiés (XChaCha20-
+Poly1305, Onyx), sous une clé maîtresse que seule la phrase (Argon2id) ou
+la clé de secours ouvre ; un voleur du disque n'y lit que la forme (noms,
+tailles, dates). Restent ouverts : `ardoised` les lit en clair une fois
+déverrouillé (il les sert) ; le dossier privé d'un client `partage` et
+`home` sont en clair (étape 2) ; aucune clé par service (Obsidienne) ;
+une seule source d'aléa, l'instruction du processeur (pas de service
+d'entropie du noyau). Note : `2026-12-22-chiffrement-au-repos.md`. **La table** vient de
 l'assemblage à la construction (`ARDOISE_CLIENTS`) : elle doit être
 refaite du manifeste à chaque fois. La lire au démarrage dans le manifeste
 de l'image demanderait à `ardoised` la capacité `boot-image` (l'image

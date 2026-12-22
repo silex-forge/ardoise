@@ -5,9 +5,18 @@
 use alloc::vec::Vec;
 
 use ardoise_format::{
-    Block, BlockKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, Extent, ExtentNode, FormatError,
-    MAX_NODE_EXTENTS, NODE_SPACE, Pointer, dir_inner_entry_size,
+    Block, BlockKind, EXTENT_INNER_MAX, EXTENT_LEAF_MAX, EXTENT_LEAF_MAX_SEALED, Extent,
+    ExtentNode, FormatError, NODE_SPACE, Pointer, dir_inner_entry_size, max_node_extents,
 };
+
+/// Étendues d'une feuille d'arbre d'étendues, scellées ou non.
+const fn leaf_max(sealed: bool) -> usize {
+    if sealed {
+        EXTENT_LEAF_MAX_SEALED
+    } else {
+        EXTENT_LEAF_MAX
+    }
+}
 
 /// `items` en `ceil(n / max)` groupes successifs de tailles égales à un
 /// près : chacun en a au moins deux dès que `n > max ≥ 2`.
@@ -60,9 +69,10 @@ pub(crate) fn pack<T>(items: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> 
     out
 }
 
-/// Arbre d'étendues de plus de 96 étendues, de bas en haut : feuilles de
-/// 127 au plus, internes de 101 au plus, groupes égalisés. `emit` écrit un
-/// nœud et rend son pointeur ; la racine est rendue.
+/// Arbre d'étendues de plus de 96 étendues (42 scellées), de bas en haut :
+/// feuilles de 127 au plus (56 scellées), internes de 101 au plus, groupes
+/// égalisés. `emit` écrit un nœud et rend son pointeur ; la racine est
+/// rendue.
 pub(crate) fn extent_tree<E: From<FormatError>>(
     extents: &[Extent],
     id: u64,
@@ -71,7 +81,8 @@ pub(crate) fn extent_tree<E: From<FormatError>>(
 ) -> Result<Pointer, E> {
     let mut level = 0u8;
     let mut nodes: Vec<(u32, Pointer)> = Vec::new();
-    for chunk in balanced(extents, EXTENT_LEAF_MAX) {
+    let sealed = extents.first().is_some_and(|e| e.seal.is_some());
+    for chunk in balanced(extents, leaf_max(sealed)) {
         let key = chunk.first().map_or(0, |e| e.logical);
         let b = ExtentNode::Leaf(chunk.to_vec()).encode(id, generation, 0)?;
         nodes.push((key, emit(&b, BlockKind::ExtentTree, 0)?));
@@ -94,12 +105,12 @@ pub(crate) fn extent_tree<E: From<FormatError>>(
 }
 
 /// Nombre de nœuds de l'arbre que [`extent_tree`] écrit pour `n` étendues
-/// (0 tant qu'elles tiennent dans le nœud d'objet).
-pub(crate) fn extent_tree_nodes(n: usize) -> u64 {
-    if n <= MAX_NODE_EXTENTS {
+/// (0 tant qu'elles tiennent dans le nœud d'objet), scellées ou non.
+pub(crate) fn extent_tree_nodes(n: usize, sealed: bool) -> u64 {
+    if n <= max_node_extents(sealed) {
         return 0;
     }
-    let mut count = n.div_ceil(EXTENT_LEAF_MAX);
+    let mut count = n.div_ceil(leaf_max(sealed));
     let mut total = count;
     while count > 1 {
         count = count.div_ceil(EXTENT_INNER_MAX);

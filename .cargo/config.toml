@@ -1,0 +1,12 @@
+# Sur la cible nue, les moteurs logiciels de la cryptographie d'Onyx (à
+# temps constant, sans instructions vectorielles ni détection du
+# processeur) : `onyx-crypto` refuse de se construire sans eux, et Cargo
+# ne transmet pas la configuration d'Onyx à ses clients. SHA-2 logiciel
+# aussi : sans lui, `sha2` choisit à l'exécution des moteurs vectoriels que
+# LLVM ne sait pas compiler pour la cible nue sans optimisation.
+[target.x86_64-unknown-none]
+rustflags = [
+    "--cfg", 'poly1305_backend="soft"',
+    "--cfg", 'chacha20_backend="soft"',
+    "--cfg", 'sha2_backend="soft"',
+]

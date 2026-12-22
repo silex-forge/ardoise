@@ -19,8 +19,11 @@
 //! `K`, `M` ou `G` (puissances de 1 024), au plus 1 Tio ; le nombre de
 //! fichiers et dossiers, au plus un million ; ni l'un ni l'autre nul, ni
 //! zéro de tête. Les fichiers sont ceux à reprendre de `home` dans le
-//! dossier privé (voir `Server::adopt`). Un rang ou un nom deux fois, une
-//! entrée douteuse : toute la table est refusée.
+//! dossier privé (voir `Server::adopt`). L'espace suivi de `+cles`
+//! (0.19.0) désigne le client des clés : lui seul active le chiffrement,
+//! déverrouille, change la phrase et tourne la clé maîtresse ; un seul
+//! client au plus. Un rang ou un nom deux fois, une entrée douteuse :
+//! toute la table est refusée.
 
 use alloc::vec::Vec;
 
@@ -71,6 +74,8 @@ pub struct Admission<'a> {
     pub quota: Quota,
     /// Les fichiers de `home` à reprendre dans son dossier privé.
     pub adopt: Vec<&'a [u8]>,
+    /// Est-ce le client des clés (`+cles`) ?
+    pub keys: bool,
 }
 
 /// Refus d'une table.
@@ -92,6 +97,8 @@ pub enum TableError {
     Duplicate,
     /// Plus de [`GRANTS_MAX`] clients, ou de [`ADOPT_MAX`] fichiers.
     Full,
+    /// Plus d'un client des clés.
+    Keys,
 }
 
 /// Lit la table `text` ; voir le module pour sa forme.
@@ -110,6 +117,9 @@ pub fn parse_table(text: &[u8]) -> Result<Vec<Admission<'_>>, TableError> {
             .any(|a| a.caller == admission.caller || a.name == admission.name)
         {
             return Err(TableError::Duplicate);
+        }
+        if admission.keys && table.iter().any(|a| a.keys) {
+            return Err(TableError::Keys);
         }
         if table.len() >= GRANTS_MAX {
             return Err(TableError::Full);
@@ -134,6 +144,10 @@ fn parse_entry(entry: &[u8]) -> Result<Admission<'_>, TableError> {
     if !valid_name(name) {
         return Err(TableError::Name);
     }
+    let (space, keys) = match space.strip_suffix(b"+cles") {
+        Some(space) => (space, true),
+        None => (space, false),
+    };
     let space = match space {
         b"partage" => Space::Shared,
         b"prive" => Space::Private,
@@ -161,6 +175,7 @@ fn parse_entry(entry: &[u8]) -> Result<Admission<'_>, TableError> {
         space,
         quota,
         adopt,
+        keys,
     })
 }
 

@@ -63,6 +63,24 @@ pub enum Error {
     /// Trop de modifications en attente en mémoire : valider (`sync`)
     /// puis reprendre.
     PendingLimit,
+    /// Le contenu est chiffré et le volume n'est pas déverrouillé
+    /// (0.19.0) : lire, écrire, créer y attendent `unlock` ; lister,
+    /// consulter et supprimer restent permis.
+    Locked,
+    /// La source d'aléa refuse : aucune écriture chiffrée ni aucune clé
+    /// sans elle, jamais un nonce faible (0.19.0).
+    NoEntropy,
+    /// Un contenu chiffré ne s'authentifie pas : modifié, déplacé ou
+    /// rejoué sous une autre clé (0.19.0). Rien n'en est rendu.
+    Integrity {
+        /// Objet dont le contenu est refusé.
+        object: u64,
+    },
+    /// Aucun emplacement ne s'ouvre avec ce secret (0.19.0).
+    BadSecret,
+    /// Le volume ne chiffre pas (pas de table des clés) : l'opération sur
+    /// les clés n'a pas d'objet.
+    NotEncrypted,
 }
 
 /// Une structure qui ne s'encode pas (bogue : ne doit jamais arriver).

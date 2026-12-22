@@ -17,10 +17,9 @@ use alloc::vec::Vec;
 
 use ardoise_format::{
     BLOCK_SIZE, BLOCK_SIZE_U64, BlockKind, DOMAIN_SIZE, DirEntry, DirNode, Domain, Extent,
-    FormatError, MAX_DIR_ENTRIES, MAX_DOMAINS, MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, MAX_INLINE,
-    NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode,
-    Pointer, RO_COMPAT_OBJECT_COUNTS, blocks_for, dir_leaf_entry_size, validate_domains,
-    validate_name,
+    FormatError, MAX_DIR_ENTRIES, MAX_DOMAINS, MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, NODE_SPACE,
+    NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode, Pointer,
+    RO_COMPAT_OBJECT_COUNTS, blocks_for, dir_leaf_entry_size, max_inline, validate_name,
 };
 
 use crate::floor::{Shape, dir_allowance, floor, growth};
@@ -28,6 +27,7 @@ use crate::fs::{check_bounds, copy_range, corrupt, public_id};
 use crate::tree::{dir_inner_nodes, extent_tree_nodes};
 use crate::{BlockDevice, BlockDeviceMut, Budget, Error, Filesystem, MAX_LIST, MAX_PATH_LEN, Stat};
 
+pub(crate) mod cles;
 mod domaines;
 
 /// Opérations d'un lot [`FsWriter::apply`], au plus.
@@ -254,7 +254,8 @@ pub(crate) fn measure(o: &Obj) -> Counts {
             let mem = OBJECT_MEMORY
                 .saturating_add(f.fresh.saturating_mul(BLOCK_SIZE_U64))
                 .saturating_add((f.exts.len() as u64).saturating_mul(48));
-            if o.node.size <= MAX_INLINE as u64 {
+            let sealed = o.node.object_nonce.is_some();
+            if o.node.size <= max_inline(sealed) as u64 {
                 return Counts {
                     blocks: 1,
                     gross: 1,
@@ -262,11 +263,12 @@ pub(crate) fn measure(o: &Obj) -> Counts {
                     inner: 0,
                 };
             }
-            let tree = extent_tree_nodes(f.exts.len()).saturating_add(1);
+            let tree = extent_tree_nodes(f.exts.len(), sealed).saturating_add(1);
             // Au pire, la validation ne trouve que des blocs épars : chaque
             // bloc neuf devient une étendue, et l'arbre grandit d'autant.
             let fresh = usize::try_from(f.fresh).unwrap_or(usize::MAX);
-            let split = extent_tree_nodes(f.exts.len().saturating_add(fresh)).saturating_add(1);
+            let split =
+                extent_tree_nodes(f.exts.len().saturating_add(fresh), sealed).saturating_add(1);
             Counts {
                 blocks: tree.saturating_add(f.data),
                 gross: split.saturating_add(f.fresh),
@@ -416,8 +418,13 @@ pub(crate) fn load_body<D: BlockDevice>(
     budget: &mut Budget,
 ) -> Result<Body, Error> {
     match &node.content {
-        NodeContent::Inline(data) => {
+        NodeContent::Inline(stored) => {
             let mut f = FileBody::default();
+            // Un fichier chiffré se charge en clair : il sera rescellé.
+            let data = match fs.place(node) {
+                Some(p) if !stored.is_empty() => &p.open_inline(fs.keyring()?, stored)?,
+                _ => stored,
+            };
             if !data.is_empty() {
                 let mut block = data.clone();
                 block.resize(BLOCK_SIZE, 0);
@@ -465,7 +472,7 @@ pub(crate) fn load_body<D: BlockDevice>(
 /// qu'aucune ne couvre est un trou et se lit en zéros.
 pub(crate) fn read_exts<D: BlockDevice>(
     fs: &Filesystem<D>,
-    id: u64,
+    node: &ObjectNode,
     exts: &[Ext],
     offset: u64,
     out: &mut [u8],
@@ -482,7 +489,7 @@ pub(crate) fn read_exts<D: BlockDevice>(
         let read;
         let data: &[u8] = match e {
             Ext::Old(x) => {
-                read = fs.read_extent(x, id, budget)?;
+                read = fs.read_extent(x, node, budget)?;
                 &read
             }
             Ext::New(_, d) => d,
@@ -617,7 +624,6 @@ fn edit_file<D: BlockDevice>(
     granule: u64,
     budget: &mut Budget,
 ) -> Result<(), Error> {
-    let id = o.node.id;
     let old_size = o.node.size;
     let Obj {
         node, body, dead, ..
@@ -663,7 +669,7 @@ fn edit_file<D: BlockDevice>(
         let mut buf = vec![0u8; len];
         read_exts(
             fs,
-            id,
+            node,
             f.exts.get(i..j).unwrap_or(&[]),
             base,
             &mut buf,
@@ -745,27 +751,11 @@ pub struct FsWriter<D> {
     /// d'un autre domaine ne la prend.
     guarded: BTreeSet<u32>,
     undo: Option<Undo>,
-}
-
-fn load_domains<D: BlockDevice>(fs: &Filesystem<D>) -> Result<Vec<Domain>, Error> {
-    let budget = &mut Budget::new(8192);
-    let node = fs.node_any(OBJ_DOMAINS, budget)?;
-    let bad = corrupt(0, OBJ_DOMAINS);
-    // Borne vérifiée avant d'allouer : 32 768 domaines de 128 octets.
-    let size = usize::try_from(node.size)
-        .ok()
-        .filter(|s| *s as u64 <= MAX_DOMAINS.saturating_mul(DOMAIN_SIZE as u64))
-        .ok_or_else(|| bad(FormatError::BadSize))?;
-    let mut buf = vec![0u8; size];
-    fs.read_content(&node, 0, &mut buf, budget)?;
-    let list = buf
-        .chunks_exact(DOMAIN_SIZE)
-        .filter_map(|c| c.first_chunk::<DOMAIN_SIZE>())
-        .map(Domain::decode)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(&bad)?;
-    validate_domains(&list).map_err(&bad)?;
-    Ok(list)
+    /// Générateur des nonces et des clés (0.19.0) ; sans lui, rien de
+    /// chiffré ne s'écrit.
+    pub(crate) rng: Option<crate::crypt::Rng>,
+    /// Fonctions incompatibles que la prochaine validation pose.
+    pub(crate) incompat: u32,
 }
 
 impl<D: BlockDeviceMut> FsWriter<D> {
@@ -779,7 +769,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     pub fn mount(dev: D, opts: WriteOptions) -> Result<Self, Error> {
         let volatile = !dev.durable() && !opts.allow_volatile;
         let fs = Filesystem::mount(dev)?;
-        let domains = load_domains(&fs)?;
+        let domains = fs.load_domains()?;
         // Un volume d'avant 0.18.0 ne compte pas les objets de ses
         // domaines : avec le seul domaine système (qui ne les compte pas),
         // ses comptes sont justes et la prochaine validation le dit ; avec
@@ -800,6 +790,8 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             gross: 0,
             mem: 0,
             undo: None,
+            rng: None,
+            incompat: 0,
         })
     }
 
@@ -846,7 +838,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// # Errors
     /// Table des domaines illisible.
     pub fn discard(&mut self) -> Result<(), Error> {
-        self.domains = load_domains(&self.fs)?;
+        self.domains = self.fs.load_domains()?;
         self.committed_domains = self.domains.len();
         self.dirty.clear();
         self.dirty_domains.clear();
@@ -1141,6 +1133,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         if node.kind == ObjectKind::Directory {
             return Err(Error::NotAFile);
         }
+        // Le contenu d'un fichier chiffré ne se change que déverrouillé, et
+        // avec de l'aléa : la validation le scellera.
+        if node.object_nonce.is_some() && (self.fs.keys.is_none() || self.rng.is_none()) {
+            return Err(self.fs.keyring().err().unwrap_or(Error::NoEntropy));
+        }
+        let node = &self.obj_mut(id, budget)?.node;
         let old = node.size;
         let end = patch.map_or(Some(0), |(offset, data)| {
             offset.checked_add(data.len() as u64)
@@ -1186,9 +1184,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 // suppression au lieu de faire tomber la validation, et
                 // avec elle ce qu'attendaient les autres.
                 let limit = (self.opts.max_pending / BLOCK_SIZE_U64).max(64);
-                bounded(budget, limit, |b| {
-                    load_body(&self.fs, &node, &mut Vec::new(), b)
-                })?;
+                // Des données en ligne ne libèrent rien : rien à relire
+                // (et rien à déchiffrer, verrouillé).
+                if !matches!(node.content, NodeContent::Inline(_)) {
+                    bounded(budget, limit, |b| {
+                        load_body(&self.fs, &node, &mut Vec::new(), b)
+                    })?;
+                }
                 let o = self.dirty.get_mut(&id).ok_or(Error::NotFound)?;
                 o.node = node;
                 o.body = Body::Clean;
@@ -1238,6 +1240,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             Ok(taken) => return Err(corrupt(taken.block, id)(FormatError::BadObjectId)),
             Err(e) => return Err(e),
         }
+        // Un fichier d'un domaine chiffré naît avec son nonce, déverrouillé.
+        let object_nonce = if kind == ObjectKind::File {
+            self.new_object_nonce(dir.domain)?
+        } else {
+            None
+        };
         self.next_object = id.saturating_add(1);
         self.count(dir.domain, true)?;
         let (content, body) = match kind {
@@ -1246,7 +1254,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 Body::File(FileBody::default()),
             ),
             ObjectKind::Directory => (NodeContent::Directory(None), Body::Dir(Vec::new())),
-            ObjectKind::DomainTable => return Err(Error::InvalidName),
+            ObjectKind::DomainTable | ObjectKind::KeyTable => return Err(Error::InvalidName),
         };
         let node = ObjectNode {
             id,
@@ -1258,6 +1266,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             modified: self.clock,
             parent,
             blocks: 1,
+            object_nonce,
             content,
         };
         self.log(id);
@@ -1296,6 +1305,14 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let target = self.expect_dir(to.0, budget)?;
         if from == to {
             return Ok(());
+        }
+        // Un fichier chiffré est lié à la clé de son domaine (0.19.0).
+        if kind == ObjectKind::File {
+            let old = self.stat(id, budget)?.domain;
+            let crypt = self.encrypted_domain(old) || self.encrypted_domain(target.domain);
+            if old != target.domain && crypt {
+                return Err(Error::CrossDomain);
+            }
         }
         if kind == ObjectKind::Directory {
             if source.domain != target.domain {
@@ -1602,20 +1619,20 @@ impl<D: BlockDevice> FsWriter<D> {
         budget: &mut Budget,
     ) -> Result<usize, Error> {
         public_id(id)?;
-        let (size, f) = match self.dirty.get(&id) {
+        let (node, f) = match self.dirty.get(&id) {
             Some(o) if o.removed => return Err(Error::NotFound),
             Some(Obj {
                 node,
                 body: Body::File(f),
                 ..
-            }) => (node.size, f),
+            }) => (node, f),
             Some(o) if o.node.kind != ObjectKind::File => return Err(Error::NotAFile),
             _ => return self.fs.read_at(id, offset, buf, budget),
         };
-        let avail = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let avail = usize::try_from(node.size.saturating_sub(offset)).unwrap_or(usize::MAX);
         let len = avail.min(buf.len());
         let out = buf.get_mut(..len).ok_or(Error::TooLarge)?;
-        read_exts(&self.fs, id, &f.exts, offset, out, budget)?;
+        read_exts(&self.fs, node, &f.exts, offset, out, budget)?;
         Ok(len)
     }
 

@@ -89,6 +89,7 @@ fn the_table_reads_ranks_names_spaces_and_files() {
                     objects: 64,
                 },
                 adopt: vec![],
+                keys: false,
             },
             Admission {
                 caller: 14,
@@ -99,6 +100,7 @@ fn the_table_reads_ranks_names_spaces_and_files() {
                     objects: 16,
                 },
                 adopt: vec![b".reseau".as_slice()],
+                keys: false,
             },
             Admission {
                 caller: 15,
@@ -109,6 +111,7 @@ fn the_table_reads_ranks_names_spaces_and_files() {
                     objects: 16,
                 },
                 adopt: vec![],
+                keys: false,
             },
         ]
     );
@@ -489,6 +492,7 @@ fn an_admission_refuses_what_it_cannot_keep_apart() {
             objects: 1,
         },
         adopt: vec![],
+        keys: false,
     };
     assert_eq!(server.borrow_mut().admit(&thief, 5), Err(GrantError::Taken));
     assert_eq!(

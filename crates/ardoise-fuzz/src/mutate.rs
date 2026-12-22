@@ -85,6 +85,28 @@ fn extent_fields(prefix: &'static [&'static str; 7], base: usize, out: &mut Vec<
     ]);
 }
 
+/// Taille d'une étendue d'une liste : 72 octets scellée (0.19.0).
+fn ext_stride(list: &[ardoise_format::Extent]) -> usize {
+    if list.first().is_some_and(|e| e.seal.is_some()) {
+        ardoise_format::SEALED_EXTENT_SIZE
+    } else {
+        32
+    }
+}
+
+/// Le nonce et l'étiquette d'une étendue scellée : la clé les refuse.
+fn seal_fields(
+    prefix: &'static str,
+    base: usize,
+    stride: usize,
+    rng: &mut Rng,
+    out: &mut Vec<Field>,
+) {
+    if stride > 32 {
+        out.push(f(prefix, base + 32 + rng.index(stride - 32), 1, true));
+    }
+}
+
 macro_rules! ext_names {
     ($p:literal) => {
         &[
@@ -239,8 +261,12 @@ pub fn item_fields(rng: &mut Rng, kind: ItemKind, b: &[u8; BLOCK_SIZE], len: u64
                             f("domain.kind", base + 32, 1, false),
                             f("domain.cipher", base + 33, 1, true),
                             f("domain.reserved", base + 34, 2, true),
-                            f("domain.key_slot", base + 36, 4, true),
-                            f("domain.tail", base + 40 + 8 * rng.index(11), 8, true),
+                            f("domain.key_version", base + 36, 4, true),
+                            // Plafond d'objets : sans effet tant qu'il
+                            // reste au-dessus du compte.
+                            f("domain.objects_limit", base + 40, 8, false),
+                            f("domain.objects", base + 48, 8, true),
+                            f("domain.tail", base + 56 + 8 * rng.index(9), 8, true),
                         ]);
                     }
                     NodeContent::Inline(d) => {
@@ -254,8 +280,10 @@ pub fn item_fields(rng: &mut Rng, kind: ItemKind, b: &[u8; BLOCK_SIZE], len: u64
                         if list.is_empty() {
                             v.push(f("node.extents_tail", 96 + rng.index(3072), 1, true));
                         } else {
-                            let base = 96 + 32 * rng.index(list.len());
+                            let stride = ext_stride(list);
+                            let base = 96 + stride * rng.index(list.len());
                             extent_fields(ext_names!("node.extent"), base, &mut v);
+                            seal_fields("node.extent.seal", base, stride, rng, &mut v);
                         }
                     }
                     NodeContent::ExtentTree(_) => {
@@ -274,8 +302,10 @@ pub fn item_fields(rng: &mut Rng, kind: ItemKind, b: &[u8; BLOCK_SIZE], len: u64
             header_fields(hdr_names!("extent_tree"), &mut v);
             match ExtentNode::decode(b) {
                 Ok((_, ExtentNode::Leaf(list))) => {
-                    let base = 32 + 32 * rng.index(list.len());
+                    let stride = ext_stride(&list);
+                    let base = 32 + stride * rng.index(list.len());
                     extent_fields(ext_names!("extent_tree.leaf"), base, &mut v);
+                    seal_fields("extent_tree.leaf.seal", base, stride, rng, &mut v);
                 }
                 Ok((_, ExtentNode::Inner(list))) => {
                     let base = 32 + 40 * rng.index(list.len());

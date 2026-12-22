@@ -18,6 +18,7 @@ fn p(block: u64, kind: BlockKind, level: u8) -> Pointer {
 
 fn sb() -> Superblock {
     Superblock {
+        incompat: 0,
         mirror: false,
         ro_compat: 0,
         compat: 0,
@@ -121,7 +122,9 @@ fn feature_flags() {
     let d = Superblock::decode(&r.encode().unwrap(), 0, TOTAL).unwrap();
     assert_eq!(d.ro_compat, 4);
     assert!(d.read_only_features());
-    assert_eq!(KNOWN_INCOMPAT, 0);
+    // Seule connue : le chiffrement (0.19.0).
+    assert_eq!(KNOWN_INCOMPAT, INCOMPAT_ENCRYPTION);
+    assert_eq!(INCOMPAT_ENCRYPTION, 1);
     // Seule connue : les objets comptés par domaine (0.18.0).
     assert_eq!(KNOWN_RO_COMPAT, RO_COMPAT_OBJECT_COUNTS);
     assert_eq!(RO_COMPAT_OBJECT_COUNTS, 1);
@@ -188,7 +191,7 @@ fn superblock_refuses_each_rule() {
         dec(&set(16, &512u32.to_le_bytes())),
         Err(FormatError::BadBlockSize)
     );
-    for bit in 0..32 {
+    for bit in 1..32 {
         assert_eq!(
             dec(&set(20, &(1u32 << bit).to_le_bytes())),
             Err(FormatError::UnknownFeatures),
@@ -315,6 +318,7 @@ fn header_round_trip_and_pointer_agreement() {
 
 fn file_node(size: u64, content: NodeContent) -> ObjectNode {
     ObjectNode {
+        object_nonce: None,
         id: 20,
         generation: 3,
         kind: ObjectKind::File,
@@ -330,6 +334,7 @@ fn file_node(size: u64, content: NodeContent) -> ObjectNode {
 
 fn e(logical: u32, length: u16, physical: u64) -> Extent {
     Extent {
+        seal: None,
         logical,
         length,
         physical,
@@ -824,21 +829,27 @@ fn dir_tree_nodes() {
 
 // ---------------------------------------------------------------- réservé au chiffrement
 
-/// Réservations du chiffrement authentifié par utilisateur (conception
-/// 5.13) : toutes nulles en v2, et tout bit posé est refusé.
+/// Champs du chiffrement authentifié (conception 5.13, occupés en
+/// 0.19.0) : le bit `ENCRYPTION` est connu, tout autre refusé ; un nœud
+/// chiffré exige un nonce non nul, un nonce sans drapeau est refusé.
 #[test]
-fn encryption_reservations_are_refused_in_v2() {
-    // Superbloc : fonction incompatible 0 = ENCRYPTION.
+fn encryption_fields_are_checked() {
+    // Superbloc : fonction incompatible 0 = ENCRYPTION, connue ; 1 ne
+    // l'est pas.
     let mut b = sb().encode().unwrap();
-    b[20] = 1;
-    let sum = crc32c(&b[..4088]);
-    b[4088..4096].copy_from_slice(&u64::from(sum).to_le_bytes());
-    assert_eq!(
-        Superblock::decode(&b, 0, TOTAL),
-        Err(FormatError::UnknownFeatures)
-    );
+    for (byte, ok) in [(1u8, true), (2, false)] {
+        b[20] = byte;
+        let sum = crc32c(&b[..4088]);
+        b[4088..4096].copy_from_slice(&u64::from(sum).to_le_bytes());
+        let d = Superblock::decode(&b, 0, TOTAL);
+        if ok {
+            assert!(d.unwrap().encrypted());
+        } else {
+            assert_eq!(d, Err(FormatError::UnknownFeatures));
+        }
+    }
     // Nœud d'objet : drapeau ENCRYPTED (octets 34..36), nonce d'objet
-    // (octets 80..96).
+    // (octets 80..96) ; un drapeau sans nonce est refusé.
     let n = file_node(3, NodeContent::Inline(b"abc".to_vec()));
     let good = n.encode().unwrap();
     for (off, want) in [

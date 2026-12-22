@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ardoise-format = { path = "../ardoise-format" }
+onyx-crypto.workspace = true
 
 [lints]
 workspace = true

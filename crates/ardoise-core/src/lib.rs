@@ -16,7 +16,9 @@ extern crate alloc;
 mod budget;
 mod build;
 mod check;
+mod cles;
 mod commit;
+mod crypt;
 mod device;
 mod error;
 mod floor;
@@ -31,8 +33,12 @@ pub use build::{
     build_with, default_reserve,
 };
 pub use check::{CheckLimits, CheckReport, check, memory_bound};
+pub use cles::KeyState;
+pub use crypt::{PASSPHRASE_PARAMS, RECOVERY_KEY_LEN, Secret};
 pub use device::{BlockDevice, BlockDeviceMut, IoError, MemDevice, read_bytes};
 pub use error::Error;
 pub use fs::{CopyState, Filesystem, MAX_LIST, MAX_PATH_LEN, MountReport, Stat};
+/// La source d'aléa qu'attend [`FsWriter::set_entropy`] (Onyx).
+pub use onyx_crypto::{EntropySource, RandomError};
 pub use scrub::{SCRUB_STEP_BLOCKS, ScrubCursor, ScrubStep};
 pub use write::{FsWriter, MAX_BATCH_DIRS, MAX_BATCH_OPS, Op, SyncReport, WriteOptions};

@@ -3,19 +3,26 @@
 use alloc::vec::Vec;
 
 use crate::codec::{Reader, Writer};
+use crate::extent::sealed_list;
 use crate::{
-    BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DOMAIN_SIZE, EXTENT_SIZE, Extent,
-    FIRST_USER_OBJECT, FormatError, MAX_DIR_ENTRIES, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS,
-    MAX_TREE_DEPTH, NODE_PAYLOAD_LEN, NodeHeader, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT,
-    ObjectKind, POINTER_SIZE, Pointer,
+    BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DOMAIN_SIZE, Extent, FIRST_USER_OBJECT,
+    FormatError, KEY_TABLE_SIZE, MAX_DIR_ENTRIES, MAX_FILE_BLOCKS, MAX_INLINE, MAX_INLINE_SEALED,
+    MAX_NODE_EXTENTS, MAX_NODE_EXTENTS_SEALED, MAX_TREE_DEPTH, NODE_PAYLOAD_LEN, NodeHeader,
+    OBJ_DOMAINS, OBJ_KEYS, OBJ_ROOT, OBJECT_ID_LIMIT, OBJECT_NONCE_LEN, ObjectKind, POINTER_SIZE,
+    Pointer, SEAL_LEN,
 };
+
+/// Drapeau 0 d'un nœud : objet chiffré (5.13, 0.19.0).
+const ENCRYPTED: u16 = 1;
 
 /// Contenu d'un nœud, selon son rangement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeContent {
-    /// Rangement 0 : données en ligne (≤ 3 072 octets).
+    /// Rangement 0 : données en ligne (≤ 3 072 octets). Pour un objet
+    /// chiffré : le chiffré (≤ 3 032 octets), puis son nonce et son
+    /// étiquette, tels qu'ils sont rangés.
     Inline(Vec<u8>),
-    /// Rangement 1 : jusqu'à 96 étendues.
+    /// Rangement 1 : jusqu'à 96 étendues (42 scellées).
     Extents(Vec<Extent>),
     /// Rangement 2 : racine d'un arbre d'étendues.
     ExtentTree(Pointer),
@@ -55,8 +62,32 @@ pub struct ObjectNode {
     pub parent: u64,
     /// Blocs comptés à l'objet (au moins le nœud).
     pub blocks: u64,
+    /// Nonce de l'objet (octets 80..96), si l'objet est chiffré (drapeau
+    /// 0) : aléa propre au fichier, entrée de la dérivation de sa clé.
+    /// Seul un fichier se chiffre (les noms restent en clair, étape 1).
+    pub object_nonce: Option<[u8; OBJECT_NONCE_LEN]>,
     /// Contenu.
     pub content: NodeContent,
+}
+
+/// Plus grandes données en ligne d'un objet, chiffré ou non.
+#[must_use]
+pub const fn max_inline(encrypted: bool) -> usize {
+    if encrypted {
+        MAX_INLINE_SEALED
+    } else {
+        MAX_INLINE
+    }
+}
+
+/// Plus d'étendues rangées dans le nœud d'un objet, chiffré ou non.
+#[must_use]
+pub const fn max_node_extents(encrypted: bool) -> usize {
+    if encrypted {
+        MAX_NODE_EXTENTS_SEALED
+    } else {
+        MAX_NODE_EXTENTS
+    }
 }
 
 /// Nombre de blocs nécessaires à `size` octets.
@@ -87,13 +118,14 @@ impl ObjectNode {
     pub fn validate(&self) -> Result<(), FormatError> {
         // Identité et place dans l'arbre.
         let ordinary = self.id >= FIRST_USER_OBJECT && self.id < OBJECT_ID_LIMIT;
-        if !(ordinary || self.id == OBJ_DOMAINS || self.id == OBJ_ROOT) {
+        if !(ordinary || self.id == OBJ_DOMAINS || self.id == OBJ_ROOT || self.id == OBJ_KEYS) {
             return Err(FormatError::BadObjectId);
         }
         let kind_ok = match self.id {
             OBJ_DOMAINS => self.kind == ObjectKind::DomainTable && self.domain == 0,
             OBJ_ROOT => self.kind == ObjectKind::Directory && self.domain == 0,
-            _ => self.kind != ObjectKind::DomainTable,
+            OBJ_KEYS => self.kind == ObjectKind::KeyTable && self.domain == 0,
+            _ => !matches!(self.kind, ObjectKind::DomainTable | ObjectKind::KeyTable),
         };
         if !kind_ok {
             return Err(FormatError::BadObjectKind);
@@ -114,6 +146,14 @@ impl ObjectNode {
         if self.blocks == 0 {
             return Err(FormatError::BadSize);
         }
+        // Seul un fichier ordinaire se chiffre, sous un nonce non nul.
+        let encrypted = self.object_nonce.is_some();
+        if self
+            .object_nonce
+            .is_some_and(|n| self.kind != ObjectKind::File || n == [0; OBJECT_NONCE_LEN])
+        {
+            return Err(FormatError::BadFlags);
+        }
         // Contenu.
         let is_dir = self.kind == ObjectKind::Directory;
         if is_dir != matches!(self.content, NodeContent::Directory(_)) {
@@ -128,6 +168,9 @@ impl ObjectNode {
             {
                 return Err(FormatError::BadSize);
             }
+            if self.kind == ObjectKind::KeyTable && self.size != KEY_TABLE_SIZE as u64 {
+                return Err(FormatError::BadSize);
+            }
         }
         // Copie sur écriture : rien de ce que le nœud désigne n'est plus
         // jeune que lui.
@@ -140,10 +183,11 @@ impl ObjectNode {
         if young {
             return Err(FormatError::BadBirth);
         }
-        let inline_size = self.size <= MAX_INLINE as u64;
+        let inline_size = self.size <= max_inline(encrypted) as u64;
+        let seal = if encrypted { SEAL_LEN } else { 0 };
         match &self.content {
             NodeContent::Inline(data) => {
-                if !inline_size || data.len() as u64 != self.size {
+                if !inline_size || data.len() as u64 != self.size.saturating_add(seal as u64) {
                     return Err(FormatError::BadSize);
                 }
             }
@@ -151,8 +195,11 @@ impl ObjectNode {
                 if inline_size {
                     return Err(FormatError::BadSize);
                 }
-                if list.len() > MAX_NODE_EXTENTS {
+                if list.len() > max_node_extents(encrypted) {
                     return Err(FormatError::BadEntryCount);
+                }
+                if !list.is_empty() && sealed_list(list)? != encrypted {
+                    return Err(FormatError::BadFlags);
                 }
                 check_extent_order(list, blocks_for(self.size))?;
             }
@@ -196,19 +243,23 @@ impl ObjectNode {
         w.skip(crate::HEADER_SIZE)?;
         w.u8(self.kind as u8)?;
         w.u8(self.content.storage())?;
-        w.u16(0)?;
+        w.u16(if self.object_nonce.is_some() {
+            ENCRYPTED
+        } else {
+            0
+        })?;
         w.u32(self.domain)?;
         w.u64(self.size)?;
         w.u64(self.created)?;
         w.u64(self.modified)?;
         w.u64(self.parent)?;
         w.u64(self.blocks)?;
-        w.skip(16)?;
+        w.put(&self.object_nonce.unwrap_or_default())?;
         match &self.content {
             NodeContent::Inline(data) => w.put(data)?,
             NodeContent::Extents(list) => {
                 for e in list {
-                    w.put(&e.encode())?;
+                    e.write(&mut w)?;
                 }
             }
             NodeContent::ExtentTree(root) => w.put(&Pointer::encode(Some(root)))?,
@@ -231,35 +282,43 @@ impl ObjectNode {
         r.take(crate::HEADER_SIZE)?;
         let kind = ObjectKind::from_byte(r.u8()?)?;
         let storage = r.u8()?;
-        if r.u16()? != 0 {
-            return Err(FormatError::BadFlags);
-        }
+        let encrypted = match r.u16()? {
+            0 => false,
+            ENCRYPTED => true,
+            _ => return Err(FormatError::BadFlags),
+        };
         let domain = r.u32()?;
         let size = r.u64()?;
         let created = r.u64()?;
         let modified = r.u64()?;
         let parent = r.u64()?;
         let blocks = r.u64()?;
-        r.zeros(16)?;
+        let object_nonce = if encrypted {
+            Some(r.array::<OBJECT_NONCE_LEN>()?)
+        } else {
+            r.zeros(OBJECT_NONCE_LEN)?;
+            None
+        };
         let mut payload = Reader::new(r.take(NODE_PAYLOAD_LEN)?);
         r.zero_tail()?;
         let content = match storage {
             0 => {
-                if h.count != 0 || size > MAX_INLINE as u64 {
+                if h.count != 0 || size > max_inline(encrypted) as u64 {
                     return Err(FormatError::BadSize);
                 }
                 // `size` ≤ 3 072 : la conversion ne peut pas échouer.
                 let n = usize::try_from(size).map_err(|_| FormatError::BadSize)?;
-                NodeContent::Inline(payload.take(n)?.to_vec())
+                let stored = n.saturating_add(if encrypted { SEAL_LEN } else { 0 });
+                NodeContent::Inline(payload.take(stored)?.to_vec())
             }
             1 => {
                 let n = usize::try_from(h.count).map_err(|_| FormatError::BadEntryCount)?;
-                if n > MAX_NODE_EXTENTS {
+                if n > max_node_extents(encrypted) {
                     return Err(FormatError::BadEntryCount);
                 }
                 let mut list = Vec::with_capacity(n);
                 for _ in 0..n {
-                    list.push(Extent::decode(&payload.array::<EXTENT_SIZE>()?)?);
+                    list.push(Extent::read(&mut payload)?);
                 }
                 NodeContent::Extents(list)
             }
@@ -287,6 +346,7 @@ impl ObjectNode {
             modified,
             parent,
             blocks,
+            object_nonce,
             content,
         };
         node.validate()?;

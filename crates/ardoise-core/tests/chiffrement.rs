@@ -1,0 +1,612 @@
+//! Chiffrement au repos (0.19.0) : les essais de la note de conception du
+//! 2026-12-22 (§9) qui se jouent sur un volume en mémoire. Aléa des essais :
+//! un générateur fixé (SplitMix64), jamais une vraie clé ni une vraie
+//! phrase.
+
+// Code de test : paniquer est sa façon d'échouer.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use ardoise_core::{
+    BlockDevice, Budget, BuildOptions, CheckLimits, Dir, EntropySource, Error, Filesystem,
+    FsWriter, KeyState, MemDevice, RandomError, Secret, WriteOptions, build, check,
+};
+use ardoise_format::{BLOCK_SIZE, DomainKind, OBJ_ROOT, ObjectKind};
+
+const PHRASE: &[u8] = b"phrase d'essai, publique";
+const OTHER: &[u8] = b"une autre phrase d'essai";
+
+/// Aléa des essais : SplitMix64 à graine fixée ; `alive` à faux, refuse.
+struct Fixed {
+    state: u64,
+    alive: Rc<Cell<bool>>,
+}
+
+impl EntropySource for Fixed {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        if !self.alive.get() {
+            return Err(RandomError);
+        }
+        for chunk in out.chunks_mut(8) {
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+fn source(seed: u64) -> (Box<dyn EntropySource>, Rc<Cell<bool>>) {
+    let alive = Rc::new(Cell::new(true));
+    let s = Fixed {
+        state: seed,
+        alive: alive.clone(),
+    };
+    (Box::new(s), alive)
+}
+
+fn budget() -> Budget {
+    Budget::new(1 << 20)
+}
+
+fn blank(blocks: u64) -> MemDevice {
+    let mut dev = MemDevice::new(blocks);
+    let opts = BuildOptions {
+        total_blocks: blocks,
+        uuid: [7; 16],
+        time: 1_000,
+        reserved_blocks: None,
+    };
+    build(&mut dev, &Dir::new(), &opts).unwrap();
+    dev
+}
+
+fn mount(dev: MemDevice, seed: u64) -> FsWriter<MemDevice> {
+    mount_with(dev, seed, WriteOptions::default())
+}
+
+fn mount_with(dev: MemDevice, seed: u64, opts: WriteOptions) -> FsWriter<MemDevice> {
+    let mut w = FsWriter::mount(dev, opts).unwrap();
+    w.set_entropy(source(seed).0).unwrap();
+    w
+}
+
+/// Un volume activé, `prive` (domaine chiffré) et `home` (en clair) ; rend
+/// aussi la clé de secours.
+struct Vol {
+    w: FsWriter<MemDevice>,
+    recovery: [u8; 32],
+    prive: u64,
+    home: u64,
+}
+
+fn activated() -> Vol {
+    let mut w = mount(blank(2048), 1);
+    let recovery = w.activate(PHRASE).unwrap();
+    let b = &mut budget();
+    let prive = w
+        .create(OBJ_ROOT, b"prive", ObjectKind::Directory, b)
+        .unwrap();
+    let home = w
+        .create(OBJ_ROOT, b"home", ObjectKind::Directory, b)
+        .unwrap();
+    let d = w
+        .create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config)
+        .unwrap();
+    w.set_domain(prive, d, b).unwrap();
+    let h = w.create_domain(u64::MAX, 0, 0, DomainKind::User).unwrap();
+    w.set_domain(home, h, b).unwrap();
+    w.sync().unwrap();
+    Vol {
+        w,
+        recovery,
+        prive,
+        home,
+    }
+}
+
+fn put(w: &mut FsWriter<MemDevice>, dir: u64, name: &[u8], data: &[u8]) -> u64 {
+    let b = &mut budget();
+    let id = w.create(dir, name, ObjectKind::File, b).unwrap();
+    w.write_at(id, 0, data, b).unwrap();
+    id
+}
+
+fn read(fs: &Filesystem<MemDevice>, id: u64) -> Result<Vec<u8>, Error> {
+    let size = fs.stat(id, &mut budget())?.size;
+    let mut out = vec![0u8; size as usize];
+    let n = fs.read_at(id, 0, &mut out, &mut budget())?;
+    out.truncate(n);
+    Ok(out)
+}
+
+fn image(dev: &MemDevice) -> Vec<u8> {
+    dev.to_bytes()
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Octets « aléatoires » publics, propres à un essai.
+fn witness(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    Fixed {
+        state: seed,
+        alive: Rc::new(Cell::new(true)),
+    }
+    .fill(&mut out)
+    .unwrap();
+    out
+}
+
+fn reopen(w: FsWriter<MemDevice>) -> Filesystem<MemDevice> {
+    Filesystem::mount(w.into_device()).unwrap()
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn confidentiality_the_witness_is_absent_from_the_image_and_present_in_clear() {
+    let mut v = activated();
+    let small = witness(11, 32);
+    let big = witness(12, 20 * BLOCK_SIZE + 123);
+    put(&mut v.w, v.prive, b"petit", &small);
+    put(&mut v.w, v.prive, b"grand", &big);
+    put(&mut v.w, v.home, b"clair", &small);
+    v.w.sync().unwrap();
+    let img = image(v.w.committed().device());
+    // Le même témoin en clair, ailleurs : présent (l'essai voit ce qu'il
+    // cherche).
+    assert!(contains(&img, &small));
+    let dev = v.w.into_device();
+    let mut w = mount(dev, 2);
+    let b = &mut budget();
+    let (clair, _) = w.lookup(v.home, b"clair", b).unwrap();
+    w.remove(v.home, b"clair", b).unwrap();
+    w.sync().unwrap();
+    let _ = clair;
+    let img = image(w.committed().device());
+    // Les blocs libérés gardent le clair (§6, rémanence) : le témoin court
+    // est en ligne dans un nœud libéré ; on cherche donc le grand, qui
+    // n'a jamais été écrit en clair, et la phrase, et la clé de secours.
+    for at in (0..big.len() - 32).step_by(4093) {
+        assert!(!contains(&img, &big[at..at + 32]), "témoin à {at}");
+    }
+    assert!(!contains(&img, &big[..16]));
+    assert!(!contains(&img, PHRASE));
+    assert!(!contains(&img, &v.recovery));
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn locked_volume_serves_the_clear_part_and_refuses_encrypted_content() {
+    let mut v = activated();
+    let secret = witness(21, 5000);
+    let id = put(&mut v.w, v.prive, b"secret", &secret);
+    let clear = put(&mut v.w, v.home, b"clair", b"lisible");
+    v.w.sync().unwrap();
+    let mut fs = reopen(v.w);
+    assert_eq!(fs.key_state().unwrap(), KeyState::Locked);
+    // Domaine en clair servi, forme du chiffré visible, contenu refusé.
+    assert_eq!(read(&fs, clear).unwrap(), b"lisible");
+    assert_eq!(fs.stat(id, &mut budget()).unwrap().size, 5000);
+    assert!(
+        fs.list(v.prive, None, 8, &mut budget())
+            .unwrap()
+            .iter()
+            .any(|e| e.name == b"secret")
+    );
+    assert_eq!(read(&fs, id), Err(Error::Locked));
+    // `check` vérifie tout sans clé.
+    let report = check(&fs, &CheckLimits::default());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    // Mauvaise phrase, puis la bonne, puis la clé de secours.
+    assert_eq!(fs.unlock(Secret::Passphrase(OTHER)), Err(Error::BadSecret));
+    assert_eq!(fs.unlock(Secret::Passphrase(b"")), Err(Error::BadSecret));
+    fs.unlock(Secret::Passphrase(PHRASE)).unwrap();
+    assert_eq!(fs.key_state().unwrap(), KeyState::Unlocked);
+    assert_eq!(read(&fs, id).unwrap(), secret);
+    fs.lock();
+    assert_eq!(read(&fs, id), Err(Error::Locked));
+    fs.unlock(Secret::Recovery(&v.recovery)).unwrap();
+    assert_eq!(read(&fs, id).unwrap(), secret);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn locked_reading_stops_before_the_extent_tree() {
+    let mut v = activated();
+    // Plus d'étendues de 16 blocs qu'un nœud scellé n'en tient (42) : un
+    // arbre d'étendues.
+    let big = witness(23, 43 * 16 * BLOCK_SIZE);
+    let id = put(&mut v.w, v.prive, b"arbre", &big);
+    v.w.sync().unwrap();
+    let mut fs = reopen(v.w);
+    // Verrouillé : refusé sans rien lire de l'arbre, quel qu'en soit
+    // l'état (le lecteur indépendant fait de même).
+    let mut node_only = Budget::new(64);
+    fs.stat(id, &mut node_only).unwrap();
+    let mut b = Budget::new(64);
+    assert_eq!(fs.read_at(id, 0, &mut [0; 8], &mut b), Err(Error::Locked));
+    assert_eq!(b.used(), node_only.used(), "seul le nœud est lu");
+    fs.unlock(Secret::Recovery(&v.recovery)).unwrap();
+    assert_eq!(read(&fs, id).unwrap(), big);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn locked_writer_refuses_writes_but_removes_and_gives_the_quota_back() {
+    let mut v = activated();
+    let id = put(&mut v.w, v.prive, b"secret", &witness(31, 3 * BLOCK_SIZE));
+    let inline = put(&mut v.w, v.prive, b"court", b"en ligne");
+    v.w.sync().unwrap();
+    let domain = v.w.stat(id, &mut budget()).unwrap().domain;
+    let mut w = mount(v.w.into_device(), 3);
+    let b = &mut budget();
+    assert_eq!(w.write_at(id, 0, b"x", b), Err(Error::Locked));
+    assert_eq!(w.truncate(id, 1, b), Err(Error::Locked));
+    assert_eq!(
+        w.create(v.prive, b"neuf", ObjectKind::File, b),
+        Err(Error::Locked)
+    );
+    assert_eq!(w.read_at(id, 0, &mut [0; 4], b), Err(Error::Locked));
+    // Un dossier se crée (noms en clair à l'étape 1).
+    w.create(v.prive, b"sous", ObjectKind::Directory, b)
+        .unwrap();
+    let before = w.domains()[domain as usize].usage;
+    w.remove(v.prive, b"secret", b).unwrap();
+    w.remove(v.prive, b"court", b).unwrap();
+    w.sync().unwrap();
+    let after = w.domains()[domain as usize].usage;
+    assert_eq!(before - after, 4 + 1, "quota rendu");
+    let _ = inline;
+    let fs = reopen(w);
+    assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn every_rewrite_draws_a_fresh_nonce() {
+    let mut v = activated();
+    let id = put(&mut v.w, v.prive, b"f", &[1u8; 2 * BLOCK_SIZE]);
+    v.w.sync().unwrap();
+    let mut seen = BTreeSet::new();
+    for i in 0..300u32 {
+        v.w.write_at(id, 7, &i.to_le_bytes(), &mut budget())
+            .unwrap();
+        v.w.sync().unwrap();
+        let exts = v.w.committed().extents(id, &mut budget()).unwrap();
+        for e in exts {
+            assert!(seen.insert(e.seal.unwrap().nonce), "nonce réemployé");
+        }
+    }
+    // Recharger un ancien état et réécrire : nonces toujours neufs.
+    let old = v.w.committed().device().clone();
+    let mut w = mount(old, 99);
+    w.unlock(Secret::Passphrase(PHRASE)).unwrap();
+    w.write_at(id, 0, b"rejoue", &mut budget()).unwrap();
+    w.sync().unwrap();
+    for e in w.committed().extents(id, &mut budget()).unwrap() {
+        assert!(seen.insert(e.seal.unwrap().nonce), "nonce réemployé");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn without_entropy_nothing_encrypted_is_written() {
+    let mut v = activated();
+    let id = put(&mut v.w, v.prive, b"f", b"avant");
+    v.w.sync().unwrap();
+    let dev = v.w.into_device();
+    let before = image(&dev);
+    // Sans source : refus à l'opération.
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    w.unlock(Secret::Passphrase(PHRASE)).unwrap();
+    assert_eq!(
+        w.write_at(id, 0, b"apres", &mut budget()),
+        Err(Error::NoEntropy)
+    );
+    // Une source qui tombe en route : refus à la validation, rien
+    // d'écrit, et la validation suivante repart avec une source vivante.
+    let (s, alive) = source(5);
+    w.set_entropy(s).unwrap();
+    w.write_at(id, 0, b"apres", &mut budget()).unwrap();
+    alive.set(false);
+    assert_eq!(w.sync().map(drop), Err(Error::NoEntropy));
+    assert_eq!(image(w.committed().device()), before);
+    alive.set(true);
+    w.sync().unwrap();
+    assert_eq!(read(w.committed(), id).unwrap(), b"apres");
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn change_of_passphrase_keeps_the_recovery_key() {
+    let mut v = activated();
+    let id = put(&mut v.w, v.prive, b"f", b"contenu");
+    v.w.sync().unwrap();
+    assert_eq!(v.w.change_passphrase(OTHER, PHRASE), Err(Error::BadSecret));
+    v.w.change_passphrase(PHRASE, OTHER).unwrap();
+    let mut fs = reopen(v.w);
+    assert_eq!(fs.unlock(Secret::Passphrase(PHRASE)), Err(Error::BadSecret));
+    fs.unlock(Secret::Passphrase(OTHER)).unwrap();
+    assert_eq!(read(&fs, id).unwrap(), b"contenu");
+    fs.lock();
+    fs.unlock(Secret::Recovery(&v.recovery)).unwrap();
+    assert_eq!(read(&fs, id).unwrap(), b"contenu");
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn rotation_reseals_everything_in_one_generation() {
+    let mut v = activated();
+    let small = put(&mut v.w, v.prive, b"petit", b"en ligne");
+    let big_data = witness(41, 40 * BLOCK_SIZE + 9);
+    let big = put(&mut v.w, v.prive, b"grand", &big_data);
+    let clear = put(&mut v.w, v.home, b"clair", b"en clair");
+    v.w.sync().unwrap();
+    let generation = v.w.committed().superblock().generation;
+    let old_nonces: Vec<_> =
+        v.w.committed()
+            .extents(big, &mut budget())
+            .unwrap()
+            .iter()
+            .map(|e| e.seal.unwrap().nonce)
+            .collect();
+    let fresh = v.w.rotate(PHRASE, OTHER).unwrap();
+    assert_ne!(fresh, v.recovery);
+    assert_eq!(v.w.committed().superblock().generation, generation + 1);
+    for e in v.w.committed().extents(big, &mut budget()).unwrap() {
+        assert!(!old_nonces.contains(&e.seal.unwrap().nonce));
+    }
+    assert!(
+        v.w.domains()
+            .iter()
+            .filter(|d| d.encrypted())
+            .all(|d| d.key_version == 2)
+    );
+    let mut fs = reopen(v.w);
+    assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+    assert_eq!(fs.unlock(Secret::Passphrase(PHRASE)), Err(Error::BadSecret));
+    assert_eq!(
+        fs.unlock(Secret::Recovery(&v.recovery)),
+        Err(Error::BadSecret)
+    );
+    fs.unlock(Secret::Recovery(&fresh)).unwrap();
+    assert_eq!(read(&fs, small).unwrap(), b"en ligne");
+    assert_eq!(read(&fs, big).unwrap(), big_data);
+    assert_eq!(read(&fs, clear).unwrap(), b"en clair");
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_rotation_that_does_not_fit_changes_nothing() {
+    let mut v = activated();
+    let big = put(&mut v.w, v.prive, b"grand", &witness(51, 64 * BLOCK_SIZE));
+    v.w.sync().unwrap();
+    let dev = v.w.into_device();
+    let before = image(&dev);
+    let small = WriteOptions {
+        max_pending: 16 * BLOCK_SIZE as u64,
+        ..WriteOptions::default()
+    };
+    let mut w = mount_with(dev, 6, small);
+    w.unlock(Secret::Passphrase(PHRASE)).unwrap();
+    assert_eq!(w.rotate(PHRASE, OTHER).map(drop), Err(Error::PendingLimit));
+    assert_eq!(image(w.committed().device()), before);
+    // Les anciennes clés servent toujours.
+    assert_eq!(read(w.committed(), big).unwrap().len(), 64 * BLOCK_SIZE);
+    assert!(!w.pending());
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn quotas_count_the_whole_rewritten_extent_and_sealed_inline_data() {
+    let mut v = activated();
+    let b = &mut budget();
+    // Données en ligne : 3 032 octets au plus, scellées.
+    let a = put(&mut v.w, v.prive, b"a", &[3u8; 3032]);
+    let c = put(&mut v.w, v.prive, b"c", &[3u8; 3033]);
+    v.w.sync().unwrap();
+    assert_eq!(v.w.stat(a, b).unwrap().blocks, 1);
+    assert_eq!(v.w.stat(c, b).unwrap().blocks, 2);
+    // Un octet dans une étendue de 16 blocs : les 16 sont relus et
+    // réécrits, et la mémoire en attente les compte avant la validation.
+    let f = put(&mut v.w, v.prive, b"f", &[5u8; 16 * BLOCK_SIZE]);
+    v.w.sync().unwrap();
+    v.w.write_at(f, 5 * BLOCK_SIZE as u64, b"!", b).unwrap();
+    assert!(v.w.pending_memory() >= 16 * BLOCK_SIZE as u64);
+    v.w.sync().unwrap();
+    // Au ras du quota : réécrire dans l'étendue passe, grandir est
+    // refusé avant toute écriture.
+    let d = v.w.stat(f, b).unwrap().domain;
+    let usage = v.w.domains()[d as usize].usage;
+    v.w.set_limit(d, usage).unwrap();
+    v.w.sync().unwrap();
+    let before = image(v.w.committed().device());
+    assert_eq!(
+        v.w.write_at(f, 16 * BLOCK_SIZE as u64, b"+", b),
+        Err(Error::QuotaExceeded)
+    );
+    assert!(!v.w.pending());
+    v.w.write_at(f, 0, b"?", b).unwrap();
+    v.w.sync().unwrap();
+    assert_ne!(image(v.w.committed().device()), before);
+    let fs = reopen(v.w);
+    assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn an_encrypted_file_does_not_change_domain() {
+    let mut v = activated();
+    let b = &mut budget();
+    put(&mut v.w, v.prive, b"f", b"x");
+    put(&mut v.w, v.home, b"g", b"y");
+    assert_eq!(
+        v.w.rename((v.prive, b"f"), (v.home, b"f"), false, b),
+        Err(Error::CrossDomain)
+    );
+    assert_eq!(
+        v.w.rename((v.home, b"g"), (v.prive, b"g"), false, b),
+        Err(Error::CrossDomain)
+    );
+    // Dans son domaine, il se renomme.
+    let sub =
+        v.w.create(v.prive, b"sous", ObjectKind::Directory, b)
+            .unwrap();
+    v.w.rename((v.prive, b"f"), (sub, b"f"), false, b).unwrap();
+    v.w.sync().unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn activation_marks_the_volume_and_refuses_a_second_time() {
+    let mut w = mount(blank(1024), 8);
+    assert_eq!(w.key_state().unwrap(), KeyState::Clear);
+    assert_eq!(w.activate(b"").map(drop), Err(Error::BadSecret));
+    let gen0 = w.committed().superblock().generation;
+    w.activate(PHRASE).unwrap();
+    assert_eq!(w.committed().superblock().generation, gen0 + 1);
+    assert_eq!(w.committed().superblock().incompat, 1);
+    assert_eq!(w.key_state().unwrap(), KeyState::Unlocked);
+    assert_eq!(w.activate(PHRASE).map(drop), Err(Error::Exists));
+    // Un volume en clair qu'on écrit reste en clair (lisible par 0.18).
+    let mut clear = mount(blank(1024), 9);
+    put(&mut clear, OBJ_ROOT, b"f", b"x");
+    clear.sync().unwrap();
+    assert_eq!(clear.committed().superblock().incompat, 0);
+    assert_eq!(
+        clear
+            .create_encrypted_domain(1, 0, 0, DomainKind::Config)
+            .map(drop),
+        Err(Error::NotEncrypted)
+    );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn reformat_gives_a_new_encrypted_volume() {
+    let mut w = mount(blank(1024), 10);
+    // Ce que l'ancien volume tenait en clair, dans la version en cours
+    // comme dans une version remplacée (bloc libéré, pas effacé).
+    let old = witness(31, 3 * BLOCK_SIZE);
+    let replaced = witness(32, 2 * BLOCK_SIZE);
+    put(&mut w, OBJ_ROOT, b"remplace", &replaced);
+    w.sync().unwrap();
+    let id = w.lookup(OBJ_ROOT, b"remplace", &mut budget()).unwrap().0;
+    w.write_at(id, 0, &witness(33, 2 * BLOCK_SIZE), &mut budget())
+        .unwrap();
+    put(&mut w, OBJ_ROOT, b"ancien", &old);
+    w.sync().unwrap();
+    assert!(contains(&image(w.committed().device()), &old[..64]));
+    assert!(contains(&image(w.committed().device()), &replaced[..64]));
+    let uuid = w.committed().superblock().uuid;
+    let recovery = w.reformat_encrypted(PHRASE, 5_000).unwrap();
+    assert_ne!(w.committed().superblock().uuid, uuid);
+    // Rien de l'ancien volume ne survit sur la partition.
+    let after = image(w.committed().device());
+    assert!(!contains(&after, &old[..64]));
+    assert!(!contains(&after, &replaced[..64]));
+    assert_eq!(
+        w.lookup(OBJ_ROOT, b"ancien", &mut budget()),
+        Err(Error::NotFound)
+    );
+    let mut fs = reopen(w);
+    fs.unlock(Secret::Recovery(&recovery)).unwrap();
+    assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+}
+
+/// La limite de §4.3, écrite et non cachée : une image ancienne remise
+/// en place, avec ses anciens pointeurs d'étendue, se lit sans erreur.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn rollback_to_an_old_image_is_accepted() {
+    let mut v = activated();
+    let id = put(&mut v.w, v.prive, b"f", b"ancienne version");
+    v.w.sync().unwrap();
+    let old = v.w.committed().device().clone();
+    v.w.write_at(id, 0, b"nouvelle version", &mut budget())
+        .unwrap();
+    v.w.sync().unwrap();
+    let mut fs = Filesystem::mount(old).unwrap();
+    fs.unlock(Secret::Passphrase(PHRASE)).unwrap();
+    assert_eq!(read(&fs, id).unwrap(), b"ancienne version");
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_flipped_data_block_is_refused_without_panic() {
+    let mut v = activated();
+    let data = witness(61, 3 * BLOCK_SIZE);
+    let id = put(&mut v.w, v.prive, b"f", &data);
+    v.w.sync().unwrap();
+    let e = v.w.committed().extents(id, &mut budget()).unwrap()[0];
+    let mut dev = v.w.into_device();
+    for bit in [0usize, 77, 4095 * 8, 2 * BLOCK_SIZE * 8 + 5] {
+        let block = e.physical + (bit / 8 / BLOCK_SIZE) as u64;
+        dev.block_mut(block).unwrap()[bit / 8 % BLOCK_SIZE] ^= 1 << (bit % 8);
+        let mut fs = Filesystem::mount(dev.clone()).unwrap();
+        fs.unlock(Secret::Passphrase(PHRASE)).unwrap();
+        assert!(matches!(read(&fs, id), Err(Error::Corrupted { .. })));
+        dev.block_mut(block).unwrap()[bit / 8 % BLOCK_SIZE] ^= 1 << (bit % 8);
+    }
+    let _ = dev.block_count();
+}

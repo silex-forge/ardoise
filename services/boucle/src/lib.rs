@@ -68,7 +68,18 @@ pub fn serve<V: Volume>(
     endpoint: u64,
     buffer: &RefCell<Buffer>,
     server: &mut Server<V>,
+    spy: impl FnMut(Words, &[u8]),
+) -> ! {
+    serve_with(name, endpoint, buffer, server, spy, |_| {})
+}
+
+fn serve_with<V: Volume>(
+    name: &[u8],
+    endpoint: u64,
+    buffer: &RefCell<Buffer>,
+    server: &mut Server<V>,
     mut spy: impl FnMut(Words, &[u8]),
+    mut reformatted: impl FnMut(&mut Server<V>),
 ) -> ! {
     let mut data = [0u8; DATA_MAX];
     let mut out = [0u8; DATA_MAX];
@@ -97,6 +108,11 @@ pub fn serve<V: Volume>(
         while let Some(tag) = server.take_revoked() {
             let _ = endpoint_revoke(endpoint, u64::MAX, tag);
         }
+        // Le volume reformaté (activation du chiffrement) : l'admission se
+        // refait avant la demande suivante.
+        if server.take_reformatted() {
+            reformatted(server);
+        }
     }
 }
 
@@ -104,15 +120,18 @@ pub fn serve<V: Volume>(
 /// module) ; le point de réception doit venir de `receive+tag`, sans quoi
 /// chaque dérivation est refusée (`Limit`). Les poignées dérivées ne
 /// survivent pas au service : relancé, il en refait à la demande.
+/// Après une activation du chiffrement, qui reformate le volume et oublie
+/// droits et poignées (0.19.0), `reformatted` refait l'admission.
 pub fn serve_derivable<V: Volume>(
     name: &[u8],
     endpoint: u64,
     buffer: &RefCell<Buffer>,
     server: &mut Server<V>,
     spy: impl FnMut(Words, &[u8]),
+    reformatted: impl FnMut(&mut Server<V>),
 ) -> ! {
     server.allow_derive();
-    serve(name, endpoint, buffer, server, spy)
+    serve_with(name, endpoint, buffer, server, spy, reformatted)
 }
 
 /// Répond à une dérivation acceptée en joignant la poignée `tag`,

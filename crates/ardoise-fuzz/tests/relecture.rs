@@ -265,6 +265,8 @@ fn with_domains(count: u64) -> MemDevice {
     for i in 1..count {
         raw.extend_from_slice(
             &Domain {
+                cipher: 0,
+                key_version: 0,
                 limit: 0,
                 usage: 0,
                 user: i,
@@ -284,6 +286,7 @@ fn with_domains(count: u64) -> MemDevice {
             put(&mut dev, at + j as u64, b.try_into().unwrap());
         }
         extents.push(Extent {
+            seal: None,
             logical: (16 * k) as u32,
             length: (chunk.len() / 4096) as u16,
             physical: at,
@@ -452,6 +455,7 @@ fn m3_tree_extent_beyond_size_is_refused_by_reads() {
     put(&mut dev, free + 1, &[0u8; 4096]);
     let crc = crc32c(&[0u8; 8192]);
     let extents = vec![Extent {
+        seal: None,
         logical: 0,
         length: 2,
         physical: free,
@@ -645,6 +649,7 @@ fn i2_shared_extents_are_refused_without_rereading() {
     for j in 0..leaves {
         let list: Vec<Extent> = (0..127u64)
             .map(|i| Extent {
+                seal: None,
                 logical: ((j * 127 + i) * 16) as u32,
                 length: 16,
                 physical: free,

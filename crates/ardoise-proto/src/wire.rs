@@ -7,7 +7,7 @@
 //! donnée inattendue est un refus : un message n'a qu'une écriture.
 
 use crate::path::{valid_name, valid_path};
-use crate::{DATA_MAX, Handle, Kind, Metadata, OpenFlags, Status, Words};
+use crate::{DATA_MAX, Handle, Kind, Metadata, OpenFlags, PHRASE_MAX, RECOVERY_LEN, Status, Words};
 
 const OPEN: u64 = 1;
 const CLOSE: u64 = 2;
@@ -24,6 +24,58 @@ const READ_LINK: u64 = 12;
 const DERIVE: u64 = 13;
 const RELEASE: u64 = 14;
 const PRIVATE: u64 = 15;
+const KEY_STATE: u64 = 16;
+const ACTIVATE: u64 = 17;
+const UNLOCK: u64 = 18;
+const CHANGE_PASSPHRASE: u64 = 19;
+const ROTATE: u64 = 20;
+const LOCK: u64 = 21;
+
+/// Octets secrets d'une demande (phrase, clé de secours) : ils ne
+/// s'affichent jamais, même au débogage (`{:?}` rend `Hidden(…)`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Hidden<'a>(pub &'a [u8]);
+
+impl core::fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Hidden(…)")
+    }
+}
+
+/// État du chiffrement du volume, tel que [`Request::KeyState`] le rend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    /// Volume en clair : rien à déverrouiller, [`Request::Activate`]
+    /// possible.
+    Clear,
+    /// Chiffré, verrouillé.
+    Locked,
+    /// Chiffré, déverrouillé.
+    Unlocked,
+}
+
+impl KeyState {
+    /// Octet dans une réponse.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Clear => 0,
+            Self::Locked => 1,
+            Self::Unlocked => 2,
+        }
+    }
+
+    /// État d'un octet ; `None` s'il est inconnu.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Clear),
+            1 => Some(Self::Locked),
+            2 => Some(Self::Unlocked),
+            _ => None,
+        }
+    }
+}
 
 /// Une demande d'un client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +181,40 @@ pub enum Request<'a> {
         /// Écriture demandée.
         write: bool,
     },
+    /// L'état du chiffrement du volume (0.19.0) : une donnée d'un octet
+    /// ([`KeyState::code`]).
+    KeyState,
+    /// Reformate le volume en volume **neuf et chiffré** sous `phrase`, et
+    /// rend la clé de secours (32 octets), une seule fois. Tout ce que
+    /// tenait le volume est perdu.
+    Activate {
+        /// Phrase, 1 à [`PHRASE_MAX`] octets.
+        phrase: Hidden<'a>,
+    },
+    /// Déverrouille le volume.
+    Unlock {
+        /// `secret` est la clé de secours (32 octets), sinon la phrase.
+        recovery: bool,
+        /// Phrase ou clé de secours.
+        secret: Hidden<'a>,
+    },
+    /// Change la phrase ; la clé de secours ne change pas.
+    ChangePassphrase {
+        /// Phrase actuelle.
+        current: Hidden<'a>,
+        /// Phrase nouvelle, 1 à [`PHRASE_MAX`] octets.
+        new: Hidden<'a>,
+    },
+    /// Tourne la clé maîtresse : tout le chiffré est rescellé, la phrase
+    /// devient `new`, et une clé de secours neuve est rendue (32 octets).
+    Rotate {
+        /// Phrase actuelle.
+        current: Hidden<'a>,
+        /// Phrase nouvelle.
+        new: Hidden<'a>,
+    },
+    /// Reverrouille le volume : les clés sont effacées.
+    Lock,
 }
 
 /// Forme de la réponse qu'une demande attend.
@@ -200,6 +286,15 @@ fn named(data: &[u8]) -> Result<&[u8], Status> {
     }
 }
 
+/// Une phrase : 1 à [`PHRASE_MAX`] octets, quels qu'ils soient.
+fn phrase(data: &[u8]) -> Result<Hidden<'_>, Status> {
+    if data.is_empty() || data.len() > PHRASE_MAX {
+        Err(Status::BadRequest)
+    } else {
+        Ok(Hidden(data))
+    }
+}
+
 /// `offset + len` tient-il dans 64 bits ?
 fn span(offset: u64, len: usize) -> Result<(), Status> {
     u64::try_from(len)
@@ -215,13 +310,20 @@ impl<'a> Request<'a> {
     pub const fn expect(&self) -> Expect {
         match self {
             Self::Open { .. } => Expect::Opened,
-            Self::Read { .. } | Self::ReadLink { .. } => Expect::Data,
+            Self::Read { .. }
+            | Self::ReadLink { .. }
+            | Self::KeyState
+            | Self::Activate { .. }
+            | Self::Rotate { .. } => Expect::Data,
             Self::Write { .. } => Expect::Written,
             Self::List { .. } => Expect::Entry,
             Self::Stat { .. } | Self::StatPath { .. } => Expect::Meta,
             Self::Sync => Expect::Synced,
             Self::Derive { .. } | Self::Private { .. } => Expect::Derived,
             Self::Release
+            | Self::Unlock { .. }
+            | Self::ChangePassphrase { .. }
+            | Self::Lock
             | Self::Close { .. }
             | Self::Truncate { .. }
             | Self::MakeDir { .. }
@@ -280,6 +382,26 @@ impl<'a> Request<'a> {
             }
             Self::Release => ([RELEASE, 0, 0, 0], 0),
             Self::Private { write } => ([PRIVATE, u64::from(*write), 0, 0], 0),
+            Self::KeyState => ([KEY_STATE, 0, 0, 0], 0),
+            Self::Activate { phrase } => ([ACTIVATE, 0, 0, 0], fill(out, &[phrase.0])?),
+            Self::Unlock { recovery, secret } => (
+                [UNLOCK, u64::from(*recovery), 0, 0],
+                fill(out, &[secret.0])?,
+            ),
+            Self::ChangePassphrase { current, new } => (
+                [
+                    CHANGE_PASSPHRASE,
+                    u64::try_from(current.0.len()).ok()?,
+                    0,
+                    0,
+                ],
+                fill(out, &[current.0, new.0])?,
+            ),
+            Self::Rotate { current, new } => (
+                [ROTATE, u64::try_from(current.0.len()).ok()?, 0, 0],
+                fill(out, &[current.0, new.0])?,
+            ),
+            Self::Lock => ([LOCK, 0, 0, 0], 0),
         })
     }
 
@@ -421,6 +543,49 @@ impl<'a> Request<'a> {
                     _ => return Err(Status::BadRequest),
                 };
                 Ok(Self::Private { write })
+            }
+            KEY_STATE | LOCK => {
+                zero(&[a, b, c])?;
+                empty(data)?;
+                Ok(if op == LOCK {
+                    Self::Lock
+                } else {
+                    Self::KeyState
+                })
+            }
+            ACTIVATE => {
+                zero(&[a, b, c])?;
+                Ok(Self::Activate {
+                    phrase: phrase(data)?,
+                })
+            }
+            UNLOCK => {
+                zero(&[b, c])?;
+                let recovery = match a {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Status::BadRequest),
+                };
+                let secret = if recovery {
+                    if data.len() != RECOVERY_LEN {
+                        return Err(Status::BadRequest);
+                    }
+                    Hidden(data)
+                } else {
+                    phrase(data)?
+                };
+                Ok(Self::Unlock { recovery, secret })
+            }
+            CHANGE_PASSPHRASE | ROTATE => {
+                zero(&[b, c])?;
+                let at = usize::try_from(a).map_err(|_| Status::BadRequest)?;
+                let (current, new) = data.split_at_checked(at).ok_or(Status::BadRequest)?;
+                let (current, new) = (phrase(current)?, phrase(new)?);
+                Ok(if op == ROTATE {
+                    Self::Rotate { current, new }
+                } else {
+                    Self::ChangePassphrase { current, new }
+                })
             }
             _ => Err(Status::BadRequest),
         }

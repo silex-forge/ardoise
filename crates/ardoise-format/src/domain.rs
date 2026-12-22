@@ -11,8 +11,11 @@
 use crate::codec::{Reader, Writer};
 use crate::{DOMAIN_SIZE, DomainKind, FormatError, MAX_DOMAINS};
 
-/// Algorithme de chiffrement 0 : aucun (seul connu en v2).
+/// Algorithme de chiffrement 0 : aucun.
 pub const CIPHER_NONE: u8 = 0;
+/// Algorithme de chiffrement 1 (0.19.0) : XChaCha20-Poly1305 par étendue,
+/// nonce aléatoire rangé, clé dérivée par HKDF-SHA-512 (Onyx).
+pub const CIPHER_XCHACHA20_POLY1305: u8 = 1;
 /// Fin des champs définis de l'enregistrement (le reste est réservé).
 const DEFINED: usize = 56;
 
@@ -34,6 +37,12 @@ pub struct Domain {
     /// Limite en objets, fichiers et dossiers (`u64::MAX` : sans limite ;
     /// 0 dans le domaine système, qui ne les compte pas).
     pub objects_limit: u64,
+    /// Algorithme de chiffrement de ses fichiers ([`CIPHER_NONE`] ou
+    /// [`CIPHER_XCHACHA20_POLY1305`], jamais pour le système).
+    pub cipher: u8,
+    /// Version de la clé maîtresse dont sa clé est dérivée (0 sans
+    /// chiffrement) ; change à chaque rotation.
+    pub key_version: u32,
     /// Objets comptés : fichiers et dossiers du domaine (jamais ceux du
     /// domaine système). Juste seulement sur un volume qui porte
     /// [`crate::RO_COMPAT_OBJECT_COUNTS`].
@@ -49,14 +58,15 @@ impl Domain {
         let user = r.u64()?;
         let application = r.u64()?;
         let kind = DomainKind::from_byte(r.u8()?)?;
-        // Chiffrement : algorithme (33) et emplacement de clé (36..40). Seul
-        // « aucun » est connu en v2, et l'emplacement est alors nul.
-        if r.u8()? != CIPHER_NONE {
-            return Err(FormatError::UnknownCipher);
-        }
+        // Chiffrement : algorithme (33) et version de clé (36..40), nulle
+        // sans chiffrement.
+        let cipher = r.u8()?;
         r.zeros(2)?;
-        if r.u32()? != 0 {
-            return Err(FormatError::UnknownCipher);
+        let key_version = r.u32()?;
+        match cipher {
+            CIPHER_NONE if key_version == 0 => {}
+            CIPHER_XCHACHA20_POLY1305 => {}
+            _ => return Err(FormatError::UnknownCipher),
         }
         let objects_limit = r.u64()?;
         let objects = r.u64()?;
@@ -72,10 +82,18 @@ impl Domain {
             kind,
             objects_limit,
             objects,
+            cipher,
+            key_version,
         })
     }
 
-    /// Encode l'enregistrement (sans chiffrement).
+    /// Le domaine chiffre ses fichiers.
+    #[must_use]
+    pub const fn encrypted(&self) -> bool {
+        self.cipher != CIPHER_NONE
+    }
+
+    /// Encode l'enregistrement.
     #[must_use]
     pub fn encode(&self) -> [u8; DOMAIN_SIZE] {
         let mut b = [0u8; DOMAIN_SIZE];
@@ -87,9 +105,9 @@ impl Domain {
             .and_then(|()| w.u64(self.user))
             .and_then(|()| w.u64(self.application))
             .and_then(|()| w.u8(self.kind as u8))
-            .and_then(|()| w.u8(CIPHER_NONE))
+            .and_then(|()| w.u8(self.cipher))
             .and_then(|()| w.u16(0))
-            .and_then(|()| w.u32(0))
+            .and_then(|()| w.u32(self.key_version))
             .and_then(|()| w.u64(self.objects_limit))
             .and_then(|()| w.u64(self.objects));
         b
@@ -120,6 +138,7 @@ pub fn check_domain(index: usize, d: &Domain) -> Result<(), FormatError> {
             && d.limit == u64::MAX
             && d.objects_limit == 0
             && d.objects == 0
+            && d.cipher == CIPHER_NONE
     } else {
         !system
     };

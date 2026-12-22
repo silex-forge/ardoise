@@ -90,8 +90,15 @@ pub enum FormatError {
     BadObjectId,
     /// Genre de domaine inconnu.
     BadDomainKind,
-    /// Chiffrement de domaine inconnu (seul « aucun » existe en v2).
+    /// Chiffrement de domaine inconnu, ou version de clé sans chiffrement.
     UnknownCipher,
+    /// Table des clés mal formée (0.19.0) : genre d'emplacement inconnu,
+    /// octet réservé non nul, versions différentes ; ou table présente sans
+    /// la fonction de chiffrement, absente avec elle.
+    BadKeyTable,
+    /// Objet chiffré dans un domaine qui ne chiffre pas, ou objet en clair
+    /// dans un domaine qui chiffre (0.19.0).
+    CipherMismatch,
     /// Usage d'un domaine au-delà de sa limite.
     DomainOverLimit,
     /// Domaine 0 autre que le système (genre, identité 0, sans limite), ou

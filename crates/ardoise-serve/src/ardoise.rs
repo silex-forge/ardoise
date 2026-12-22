@@ -2,9 +2,9 @@
 
 use alloc::vec::Vec;
 
-use ardoise_core::{BlockDeviceMut, Budget, Error, FsWriter};
+use ardoise_core::{BlockDeviceMut, Budget, Error, FsWriter, Secret};
 use ardoise_format::{BLOCK_SIZE_U64, Domain, DomainKind, OBJ_ROOT, ObjectKind};
-use ardoise_proto::{Kind, Metadata, NAME_MAX, Status};
+use ardoise_proto::{KeyState, Kind, Metadata, NAME_MAX, RECOVERY_LEN, Status};
 
 use crate::{Account, Quota, Volume};
 
@@ -124,6 +124,11 @@ const fn status(error: Error) -> Status {
         Error::ReadOnly => Status::ReadOnly,
         Error::CrossDomain | Error::InvalidMove => Status::InvalidMove,
         Error::TooLarge => Status::TooLarge,
+        Error::Locked => Status::Locked,
+        Error::BadSecret => Status::BadSecret,
+        Error::NoEntropy => Status::NoEntropy,
+        Error::Integrity { .. } => Status::Integrity,
+        Error::NotEncrypted => Status::Unsupported,
     }
 }
 
@@ -133,7 +138,7 @@ const fn kind(kind: ObjectKind) -> Result<Kind, Status> {
     match kind {
         ObjectKind::File => Ok(Kind::File),
         ObjectKind::Directory => Ok(Kind::Directory),
-        ObjectKind::DomainTable => Err(Status::NotFound),
+        ObjectKind::DomainTable | ObjectKind::KeyTable => Err(Status::NotFound),
     }
 }
 
@@ -246,14 +251,17 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             lifted = self.record(found)?.limit == u64::MAX;
             found
         } else {
-            let kind = if guard {
-                DomainKind::Config
-            } else {
-                DomainKind::User
-            };
-            self.fs
-                .create_domain(u64::MAX, 0, 0, kind)
-                .map_err(status)?
+            // Un compte gardé (`prive`) d'un volume chiffré est chiffré
+            // (étape 1, 0.19.0).
+            let encrypted = self.key_state()? != KeyState::Clear;
+            match (guard, encrypted) {
+                (true, true) => self
+                    .fs
+                    .create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config),
+                (true, false) => self.fs.create_domain(u64::MAX, 0, 0, DomainKind::Config),
+                (false, _) => self.fs.create_domain(u64::MAX, 0, 0, DomainKind::User),
+            }
+            .map_err(status)?
         };
         for &dir in dirs {
             let inside = self.fs.stat(dir, &mut budget()).map_err(status)?.domain == id;
@@ -283,5 +291,56 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             objects: held.objects,
             over: held.usage > blocks || held.objects > quota.objects,
         })
+    }
+
+    fn key_state(&mut self) -> Result<KeyState, Status> {
+        Ok(match self.fs.key_state().map_err(status)? {
+            ardoise_core::KeyState::Clear => KeyState::Clear,
+            ardoise_core::KeyState::Locked => KeyState::Locked,
+            ardoise_core::KeyState::Unlocked => KeyState::Unlocked,
+        })
+    }
+
+    /// Activer reformate : un volume déjà chiffré est refusé
+    /// ([`Status::Exists`]) sans rien toucher.
+    fn activate(&mut self, phrase: &[u8], now: u64) -> Result<[u8; RECOVERY_LEN], Status> {
+        if self.key_state()? != KeyState::Clear {
+            return Err(Status::Exists);
+        }
+        self.fs.reformat_encrypted(phrase, now).map_err(status)
+    }
+
+    fn unlock(&mut self, recovery: bool, secret: &[u8]) -> Result<(), Status> {
+        let secret = if recovery {
+            Secret::Recovery(secret.try_into().map_err(|_| Status::BadRequest)?)
+        } else {
+            Secret::Passphrase(secret)
+        };
+        self.fs.unlock(secret).map_err(status)
+    }
+
+    fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Status> {
+        self.settle()?;
+        self.fs.change_passphrase(current, new).map_err(status)
+    }
+
+    fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<[u8; RECOVERY_LEN], Status> {
+        self.settle()?;
+        self.fs.rotate(current, new).map_err(status)
+    }
+
+    fn lock(&mut self) -> Result<(), Status> {
+        self.settle()?;
+        self.fs.lock().map_err(status)
+    }
+}
+
+impl<D: BlockDeviceMut> ArdoiseVolume<D> {
+    /// Valide ce qui attend : les opérations sur les clés valident seules.
+    fn settle(&mut self) -> Result<(), Status> {
+        if self.fs.pending() {
+            self.fs.sync().map_err(status)?;
+        }
+        Ok(())
     }
 }

@@ -55,7 +55,7 @@ fn domain_blocks(domains: u64) -> (u64, u64) {
         return (1, 1);
     }
     let data = bytes.div_ceil(BLOCK_SIZE as u64);
-    let tree = extent_tree_nodes(usize::try_from(data).unwrap_or(usize::MAX));
+    let tree = extent_tree_nodes(usize::try_from(data).unwrap_or(usize::MAX), false);
     (
         data.saturating_add(tree).saturating_add(1),
         data.min(2).saturating_add(tree).saturating_add(1),

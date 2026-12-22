@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 ardoise-core = { path = "../ardoise-core" }
 ardoise-format = { path = "../ardoise-format" }
+ardoise-proto = { path = "../ardoise-proto" }
 
 [lints]
 workspace = true

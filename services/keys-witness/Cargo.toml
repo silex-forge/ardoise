@@ -1,0 +1,22 @@
+[package]
+name = "keys-witness"
+description = "Programme d'essai : client des clés d'ardoised sur la partition d'essai, il active le chiffrement, écrit dans son dossier privé chiffré, éteint la machine, puis relit après redémarrage en déverrouillant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "keys-witness"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ardoise-proto = { path = "../../crates/ardoise-proto" }
+ardoise-rt = { path = "../rt" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+
+[lints]
+workspace = true

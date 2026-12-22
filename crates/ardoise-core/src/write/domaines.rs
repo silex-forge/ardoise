@@ -35,6 +35,8 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             kind,
             objects_limit: u64::MAX,
             objects: 0,
+            cipher: ardoise_format::CIPHER_NONE,
+            key_version: 0,
         };
         if index as u64 >= MAX_DOMAINS {
             return Err(Error::TooLarge);
@@ -172,6 +174,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             if !filled && o.node.kind == ObjectKind::Directory && o.node.size != 0 {
                 return Err(Error::NotEmpty);
             }
+            // Un fichier chiffré est lié à la clé de son domaine (0.19.0).
+            let file = o.node.kind == ObjectKind::File;
+            let old = o.node.domain;
+            if file && (w.encrypted_domain(old) || w.encrypted_domain(domain)) {
+                return Err(Error::CrossDomain);
+            }
+            let o = w.obj_mut(id, budget)?;
             let (old, blocks) = (o.node.domain, measure(o).blocks);
             o.node.domain = domain;
             w.usage(old, blocks, 0)?;
@@ -216,11 +225,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     fn read_domain_zero(&self, budget: &mut Budget) -> Result<Domain, Error> {
         let mut record = [0u8; DOMAIN_SIZE];
         if let Some(Obj {
+            node,
             body: Body::File(f),
             ..
         }) = self.dirty.get(&OBJ_DOMAINS)
         {
-            read_exts(&self.fs, OBJ_DOMAINS, &f.exts, 0, &mut record, budget)?;
+            read_exts(&self.fs, node, &f.exts, 0, &mut record, budget)?;
         }
         Ok(Domain::decode(&record)?)
     }

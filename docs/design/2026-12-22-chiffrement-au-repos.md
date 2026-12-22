@@ -1,0 +1,370 @@
+# Chiffrement au repos du volume d'Ardoise — note de conception
+
+*2026-12-22. Note de conception, écrite avant le code ; le reste de la
+conception vit dans [`conception.md`](conception.md) (§5.13). Les
+décisions de l'utilisateur sont en §11, et ce que livre l'étape 1
+(Ardoise 0.19.0) en §12 : là où le code s'écarte de ce qui précède, §12
+fait foi.*
+
+**Pourquoi maintenant.** L'audit de Silex (L7) relève que les phrases Wi-Fi
+de `reseau` sont **en clair au repos** dans `prive/reseau/.reseau`, sur la
+partition d'essai. Depuis 0.17.0, aucun autre service ne les atteint par le
+protocole (QO-7). Mais quiconque lit le disque les lit. Le format v2 a
+réservé la place d'un chiffrement authentifié (conception §5.13, décisions
+du 2026-12-11). Cette note dit comment l'occuper : ce qu'on protège, avec
+quelle clé, à quel coût, et par quels essais on le prouve.
+
+Données d'entrée vérifiées :
+- Ardoise 0.18.0 (`05caa75`) ;
+- Onyx 0.16.1 (`d9b3149`), dont le `README` et `docs/design/feuille-de-route.md` §3 ;
+- Obsidienne 0.2.12, dont la conception D9 (hiérarchie de clés) et D15 (anti-retour).
+
+---
+
+## 1. Ce qu'on protège, et contre qui
+
+| Attaquant | Protégé ? | Comment, ou pourquoi pas |
+|---|---|---|
+| **V1 — vol du disque éteint** (portable perdu, disque retiré, image copiée) | **oui, pour le contenu des domaines chiffrés** | AEAD par étendue, clé jamais écrite en clair |
+| V2 — disque modifié puis rendu (« femme de chambre », hors ligne) | **en partie** | une étendue forgée, déplacée d'un objet, d'un bloc ou d'un volume à l'autre est refusée ; une **version ancienne** d'une étendue, rejouée par ses métadonnées, ne l'est pas (§4.3) |
+| V3 — retour du disque entier à une image ancienne | **non** | aucun état hors du disque n'existe pour le voir ; il faudra un compteur monotone matériel (TPM, plus tard), comme Obsidienne D15 |
+| V4 — noyau, `ardoised` ou pilote compromis **pendant** que le volume est ouvert | **non** | ils tiennent les clés ou le clair ; hors champ par construction |
+| V5 — mémoire lue à froid, canaux auxiliaires | **non** | hors champ d'Onyx (son `README`, « ce qu'Onyx ne garantit pas ») |
+| M1 à M4 (conception §2.1) | inchangé | le chiffrement **ajoute** à ces défenses, il n'en retire aucune : sans clé, `check` vérifie toujours tout ce qui n'est pas chiffré |
+
+La promesse tient en une phrase. **Un voleur du disque éteint ne lit ni le
+contenu des fichiers d'un domaine chiffré, ni la phrase, ni la clé ; il ne
+peut pas y glisser un contenu de son choix sans que la lecture le refuse.**
+Il voit toujours la forme du volume (§7).
+
+## 2. Trois variantes
+
+### A — Volume entier, sous Ardoise (couche bloc)
+
+Un relais entre `quartz-partd` et `ardoised` chiffrerait chaque secteur,
+comme dm-crypt et LUKS.
+- *Pour* : tout est caché, métadonnées et noms compris. Ardoise ne change pas.
+- *Contre* :
+  - **Pas de place pour un nonce ni pour une étiquette** dans un bloc de 4 Kio. Il faut donc un chiffrement qui garde la longueur (XTS, Adiantum). C'est un chiffrement **non authentifié et malléable**, à nonce dérivé du numéro de secteur. Onyx 0.16.1 n'offre ni l'un ni l'autre. Il interdit même par construction un nonce choisi.
+  - Il faudrait une **nouvelle primitive non auditée** dans Onyx, ou bien une zone d'étiquettes à part, à journaliser (dm-integrity), qui double les écritures.
+  - Une seule clé pour tout. Le volume est illisible **avant** le déverrouillage, système compris.
+  - Cela contredit la décision du 2026-12-11 : chiffrement authentifié, par couple utilisateur × application.
+
+### B — Par domaine, étendue par étendue (format réservé) — **recommandée**
+
+C'est ce que le format v2 a préparé (§5.13).
+- Chaque **domaine** porte son algorithme (octet 33) et sa version de clé (octets 36..40).
+- Chaque **objet** porte son drapeau `ENCRYPTED` et son nonce d'objet (octets 80..96).
+- Chaque **étendue** chiffrée fait 72 octets : les 32 octets de §5.8, puis un nonce aléatoire de 24 octets, puis une étiquette de 16 octets (XChaCha20-Poly1305).
+- La clé de domaine est **dérivée**, jamais écrite.
+
+Le détail suit en §3 à §6.
+
+- *Pour* :
+  - authentifié ;
+  - le nonce ne dépend que de l'aléa, ce qui résiste au retour arrière, à l'image copiée et à la panne ;
+  - seules primitives : `aead`, `kdf`, `random` et `password` d'Onyx, déjà vérifiées par Wycheproof ;
+  - un domaine = une clé, dans le prolongement des bacs à sable ;
+  - le système (domaine 0) reste lisible sans clé.
+- *Contre* :
+  - les métadonnées restent visibles (§7) ;
+  - une réécriture partielle coûte la relecture et la réécriture de l'étendue entière ;
+  - il faut une interface détachée, sur place, qui n'est pas encore dans Onyx (§8).
+
+### C — Par service, dans l'application
+
+`reseau` chiffrerait lui-même `.reseau`, ou confierait ses phrases à
+Obsidienne. Ardoise ne change pas.
+- *Pour* : le plus court chemin pour le seul Wi-Fi.
+- *Contre* :
+  - chaque service refait la cryptographie, sa clé et son déverrouillage ;
+  - `home` n'est pas protégé ;
+  - Obsidienne n'est pas prête : jalon O.2 en cours, et elle attend la clé d'utilisateur d'`accountd`. Sa conception (§6.1) **compte d'ailleurs sur B** : son domaine « chiffré par `fs` sous la clé de domaine ». C ne la remplace pas, elle la précède.
+
+### Recommandation : B. Ce que ça coûte si elle est fausse
+
+- **Si les métadonnées visibles deviennent inacceptables** (tailles, dates, forme de l'arborescence), A se **pose sous** B sans toucher au format d'Ardoise. On paie alors A en plus ; rien de B n'est perdu.
+- **Si la dérivation de la clé de domaine doit changer** à l'arrivée des utilisateurs (§5.4), la version de clé du domaine existe pour cela. Le coût est la réécriture des domaines concernés : un passage de copie (§6), borné par leur quota.
+- **Si le nonce aléatoire rangé s'avérait trop cher en place** (+40 octets par étendue), le revers coûterait un format v3. Cette décision est déjà prise par l'écrivain d'Onyx et par celui d'Ardoise ; cette note ne la rouvre pas.
+
+## 3. Granularité, et ce qu'elle change au format
+
+**Unité de clé : le domaine.** **Unité authentifiée : l'étendue**, 1 à 16 blocs.
+Une **sous-clé par fichier** est dérivée de la clé de domaine et du nonce
+d'objet, comme le propose Onyx (feuille de route §3.1) : une faute ne porte
+que sur un fichier.
+
+**Quels domaines sont chiffrés.**
+- **Étape 1** : tous les dossiers privés `prive/<nom>` (genre Config), donc `prive/reseau`.
+- **Étape 2** : le domaine `home` et le domaine `partage` (genre User).
+- **Jamais** : le domaine 0 (système). Le chiffrement est un état du domaine, choisi à sa création. Il change seulement par le passage de §6.
+
+**Copie sur écriture et générations.**
+- Chaque écriture d'étendue tire un **nonce neuf** et l'écrit avec le pointeur, dans la même génération.
+- Une panne avant la validation laisse l'ancien pointeur, avec son ancien nonce et son ancienne étiquette, intacts : rien n'est rejoué.
+- Les blocs libérés gardent un chiffré, illisible sans la clé.
+- Les **instantanés** (objet 3, futurs) partagent les étendues, donc la clé. Une rotation de clé devra les compter (§5.5).
+
+**Réécriture partielle.**
+- 4 Kio au milieu d'une étendue de 16 blocs coûtent la relecture, le déchiffrement, le rechiffrement et la réécriture des 64 Kio, soit 16 fois l'écriture demandée (déjà chiffré en §5.13).
+- Les fichiers réécrits au hasard (`.reseau`, petits) tiennent en une étendue courte ou en données en ligne.
+
+**Quotas.** Tout se compte au domaine, comme aujourd'hui (5.11).
+- Les étendues de 72 octets font plus de feuilles d'arbre : un fichier de 1 Gio prend +0,06 %, un fichier de 1 Mio aucun bloc de plus.
+- Les données en ligne passent de 3 072 à 3 032 octets : un fichier de 3 033 à 3 072 octets prend un bloc.
+- **La réserve d'une écriture** doit se calculer sur l'étendue réécrite, et non sur la seule demande : 16 blocs pour 1 bloc demandé. Sinon, une réécriture au ras du quota passerait la vérification puis échouerait au milieu. La garde (2 × le quota libre) couvre déjà ce pire cas pour les domaines gardés.
+- La table des clés (§5.2) compte au domaine 0.
+
+**Taille du moteur.**
+- `write.rs` + `commit.rs` sont plafonnés à 2 600 lignes. Ils en font 2 514.
+- Le chiffrement va dans un sous-module, `write/chiffre.rs`, et dans `ardoise-format` (étendue de 72 octets, table des clés). Il ne va pas dans le cœur du moteur.
+
+## 4. Intégrité
+
+### 4.1 Construction
+
+- **XChaCha20-Poly1305**, nonce de 24 octets **tiré de l'aléa** à chaque écriture d'étendue, rangé dans le pointeur (décidé, §5.13 ; Onyx §3.1).
+- `aead::Nonce` ne naît que du générateur d'Onyx et se consomme. Réutiliser un nonce ne compile pas.
+- **Données associées** de l'étendue :
+  ```
+  « ardoise.extent.v1 » ‖ UUID du volume ‖ id du domaine ‖ version de clé ‖ id de l'objet ‖ bloc logique ‖ longueur
+  ```
+  Chaque morceau a une longueur fixe. Une étendue déplacée vers un autre volume, domaine, objet ou décalage est refusée.
+- **Échec d'ouverture** : le tampon est remis à zéro avant le retour, et l'erreur `Integrity` est rendue au client. Ni panique ni clair partiel.
+- **Sans aléa**, l'écriture est refusée, jamais faite avec un nonce faible. Onyx refuse déjà ; Ardoise rend `NoEntropy` et le volume reste à sa génération.
+
+### 4.2 Noms
+
+La place des noms chiffrés est réservée (312 octets). **Recommandation :**
+- les noms des dossiers chiffrés viennent à l'**étape 2**, avec `home` ;
+- ils suivent la construction E d'Onyx (feuille de route §3.2) : hachage à clé de 16 octets pour la recherche, puis XChaCha20-Poly1305 à nonce rangé ;
+- elle n'ajoute aucune primitive.
+
+À l'étape 1, les noms de `prive/*` restent en clair. Ce sont des noms fixés par les services (`.reseau`), pas des secrets.
+
+### 4.3 Anti-retour : ce qu'on ne promet pas, et pourquoi
+
+Les pointeurs et les nœuds ne portent qu'une somme CRC32C, non authentifiée
+(§5.14). Une somme cryptographique de l'arbre entier coûterait un format
+nouveau et environ 75 % de métadonnées en plus. C'est écarté.
+
+Conséquence : un attaquant hors ligne peut **remettre l'ancien pointeur
+d'une étendue**, avec son ancien nonce et son ancienne étiquette, tant que
+l'ancien chiffré est sur le disque. Il peut aussi **tronquer ou supprimer**
+un fichier, ou rendre une image ancienne entière.
+
+- Lier la génération dans les données associées ne change rien : l'ancien pointeur porte sa propre naissance.
+- Sceller le seul superbloc ne change rien non plus : une somme CRC se forge, et l'arbre dessous n'est pas lié au sceau.
+
+**Décision proposée.** L'anti-retour hors ligne est **hors champ** jusqu'au
+compteur monotone matériel. Un **essai de limite** (§9) le rend visible au
+lieu de le taire. Les secrets qui l'exigent ont leur propre anti-retour
+(Obsidienne D15).
+
+## 5. La clé
+
+### 5.1 Hiérarchie
+
+```
+phrase ──Argon2id(sel, paramètres de l'emplacement)──▶ KEK de l'emplacement
+                                                          └─ enveloppe AEAD ─▶ VMK (256 bits aléatoires, propre au volume)
+VMK ──HKDF-SHA-512, Domain « ardoise.domain-key.v1 »,
+      contexte = UUID ‖ id du domaine ‖ utilisateur ‖ application ‖ version de clé──▶ clé de domaine
+clé de domaine ──HKDF-SHA-512, Domain « ardoise.file-key.v1 », contexte = nonce d'objet (16 octets)──▶ sous-clé du fichier
+```
+
+- La clé de domaine reste **dérivée, jamais écrite**, comme le veut §5.13. Seule la VMK est écrite, **enveloppée**, au niveau du volume.
+- L'enveloppe par domaine reste écartée.
+- Toutes les primitives sont dans Onyx 0.16.1 :
+  - `password::argon2id` (paramètres bornés : 64 à 256 Mio, t = 3 ou 4, p = 1 à 4) ;
+  - `kdf::hkdf_sha512` (domaine obligatoire) ;
+  - `aead::seal` et `aead::open` ;
+  - `Key32`, effacée à la libération.
+
+### 5.2 Table des clés : objet 4, réservé
+
+- C'est un objet du domaine 0, d'identifiant **4** : les identifiants inférieurs à 16 sont réservés ; 1 est la table des domaines, 2 la racine, 3 les instantanés.
+- Elle n'existe que sous le bit incompatible `ENCRYPTION`.
+- Elle contient **8 emplacements** de 128 octets, que voici :
+
+| Octets | Champ |
+|---|---|
+| 0 | genre : 0 vide, 1 phrase, 2 clé de secours (3, TPM, reste à définir : refusé aujourd'hui) |
+| 1..4 | réservé, 0 |
+| 4..8 | version de la VMK enveloppée |
+| 8..20 | Argon2id : m (Kio), t, p, en 32 bits chacun (0 pour la clé de secours) ; **vérifiés par `KdfParams::new` avant tout calcul** (un en-tête forgé ne fait pas allouer 4 Gio) |
+| 20..24 | réservé, 0 |
+| 24..40 | sel, 16 octets aléatoires |
+| 40..64 | nonce de l'enveloppe, 24 octets |
+| 64..112 | VMK enveloppée (32) ‖ étiquette (16) |
+| 112..128 | réservé, 0 |
+
+Les données associées d'une enveloppe sont :
+```
+« ardoise.keyslot.v1 » ‖ UUID ‖ indice ‖ octets 0..64 de l'emplacement (genre, version, paramètres, sel, nonce)
+```
+Un emplacement copié vers une autre place, d'une autre version, ou dont on baisse les paramètres, ne s'ouvre pas.
+
+### 5.3 Saisie de la phrase : au bureau, pas dans Galet (recommandé)
+
+Le volume d'Ardoise n'est **pas nécessaire au démarrage** : le bureau démarre
+sans disque, et un `ardoised` en mémoire le sert. Le domaine 0 reste en clair.
+
+- **Où.** Un dialogue de déverrouillage de Jaspe, au bureau, transmet la phrase à `ardoised` par une demande nouvelle, `Unlock`.
+- **Qui peut la faire.** Seul le rang désigné dans la table des clients (comme `prive`), jamais un autre.
+- **Ce que fait `ardoised`.** Il calcule Argon2id, ouvre la VMK, dérive les clés de domaine, puis efface la phrase et la KEK.
+- **Avant le déverrouillage.** Une demande vers un domaine chiffré rend `Locked` :
+  - `reseau` démarre sans réseau enregistré et le dit ;
+  - le bureau marche.
+- **À l'arrêt et au verrouillage**, les clés sont effacées (`Key32`).
+- **La phrase ne va jamais dans un journal.** Ni `ardoised`, ni le dialogue, ni le protocole ne la formatent. Un essai le prouve sur le journal série (§9).
+
+Ce choix est la question 1 (§11).
+
+Galet, par contraste, exigerait :
+- Argon2id (64 Mio au moins) avant le noyau ;
+- puis une remise de la clé par Basalte à `ardoised` ;
+- donc une clé qui traverse toute la chaîne de démarrage.
+
+Galet ne deviendra utile qu'avec l'écran de connexion (§5.4) ou avec un domaine système chiffré : ni l'un ni l'autre n'est demandé.
+
+### 5.4 Utilisateurs, TPM, plusieurs emplacements
+
+- **Aujourd'hui** (aucun utilisateur), les domaines portent l'utilisateur de la machine, et la VMK tient lieu de clé d'utilisateur.
+- **Avec `accountd`** :
+  - la clé d'un domaine d'utilisateur se dérivera de la clé maîtresse de cet utilisateur (UMK, comme Obsidienne D9) ;
+  - la connexion remplacera le dialogue ;
+  - le passage d'une clé à l'autre est une **version de clé** de plus pour ces domaines (§6).
+- **TPM** : genre d'emplacement 3, réservé, rien avant le démarrage mesuré par Galet.
+- **Changer de phrase** se fait en **une génération** : un emplacement neuf est écrit et vérifié par une ouverture, puis l'ancien est vidé. Une coupure laisse l'ancienne phrase ou la nouvelle, jamais aucune.
+- **Limite** : l'ancien bloc de la table peut survivre, libre, sur le support. Une phrase **compromise** demande donc une **rotation de la VMK** (§5.5), pas un simple changement.
+- **Plusieurs emplacements** : 8. Plus de 8 est refusé.
+- **Retirer le dernier emplacement** est refusé, sauf effacement voulu du volume.
+
+### 5.5 Rotation (livrée en 0.19.0)
+
+- Une VMK neuve et la version de clé + 1 se posent par domaine.
+- Chaque fichier chiffré est relu sous l'ancienne clé et réécrit sous la nouvelle, **dans la même génération** que la table neuve : une coupure laisse tout l'ancien ou tout le neuf. Ce qui ne tient pas en une génération (borne des modifications en attente) est refusé sans rien changer (`PendingLimit`) ; un passage par morceaux viendra avec de grands dossiers privés.
+- La rotation rend une **clé de secours neuve** : l'ancienne n'ouvre plus rien.
+- Les instantanés (futurs) qui citeraient l'ancienne version devront garder l'ancienne clé dérivable tant qu'ils vivent.
+
+## 6. Migration d'un volume 0.18 en clair
+
+> **Décidé le 2026-12-22 (§11, question 3) : la partition d'essai est
+> reformatée en volume chiffré neuf.** Aucune conversion sur place n'est
+> écrite ; ce qui suit reste pour mémoire. L'activation remet à zéro
+> chaque bloc de la partition avant de construire le volume neuf (§12).
+
+1. Un volume 0.18 lu par l'écrivain suivant reste tel quel tant qu'on ne demande rien.
+2. **Créer la phrase** :
+   - pose le bit `ENCRYPTION` ;
+   - crée la table des clés ;
+   - marque les domaines `prive/*` comme chiffrés ;
+   - le tout dans une génération.
+
+   **À partir de là, un `ardoised` 0.18 refuse le volume** (`Unsupported`). L'assemblage doit donc livrer le nouvel `ardoised` avant.
+3. **Passage de copie**, fichier par fichier :
+   - chaque fichier est relu en clair, réécrit chiffré, puis validé ;
+   - le drapeau `ENCRYPTED` est **par objet**, et un domaine en cours de passage mêle donc légitimement les deux ;
+   - une coupure laisse chaque fichier soit ancien et en clair, soit neuf et chiffré.
+4. **Rémanence.** Les blocs libérés gardent l'**ancien clair** jusqu'à leur réemploi, et un SSD peut en garder des copies remappées. Un `discard` des blocs libérés est fait au mieux, sans rien garantir.
+   - **Une phrase Wi-Fi écrite en clair avant la migration doit être tenue pour exposée** à qui a lu le disque avant ou lit les blocs libres après.
+   - Pour la partition d'essai, **reformater** (volume neuf, chiffré dès sa naissance) est plus sûr et plus simple. C'est la question 3 (§11).
+
+## 7. Ce qui reste en clair
+
+**Sur le volume :**
+- le superbloc ;
+- la carte d'espace ;
+- la table des objets ;
+- la **table des domaines** : limites, usages, utilisateur, application, genre, algorithme, compte d'objets ;
+- la table des clés, sans rien de secret : sels, paramètres, enveloppes ;
+- tout le domaine 0 ;
+- à l'étape 1, les **noms** de `prive/*` et toute la **forme** : arborescence, nombre d'entrées, tailles, dates, genres, nombre et longueur des étendues.
+
+**Hors d'Ardoise, toujours en clair :**
+- l'image de démarrage sur l'ESP, y compris l'entrée `reseau-wifi` d'une clé construite avec `SILEX_WIFI_RESEAU`. Ardoise n'y peut rien. **Proposé** : retirer cette option de construction dès que l'étape 1 est livrée ;
+- le journal ;
+- la partition ext4, en lecture seule.
+
+## 8. Coût
+
+**Estimations, non mesurées.** Aucun banc d'essai n'existe dans Onyx ni dans Ardoise.
+
+| Poste | Estimation | Pourquoi |
+|---|---|---|
+| XChaCha20-Poly1305 portable (`*_backend="soft"`, **sans AES-NI ni SIMD exigés**) | ≈ 4 à 6 cycles/octet, soit **≈ 0,5 à 0,8 Go/s par cœur** à 3 à 4 GHz ; 10 à 50 × moins sous QEMU sans KVM | ChaCha20 portable 64 bits plus Poly1305 portable ; ordre de grandeur courant pour ces implantations |
+| Effacement de pile d'Onyx | 48 Kio réécrits par opération (≈ 2 à 5 µs) : ≈ 3 % sur une étendue de 64 Kio, **≈ 50 % et plus sur une étendue de 4 Kio** | `scrub_stack`, mesuré par Onyx en taille, pas en temps |
+| Tirage d'aléa | 1 par étendue écrite (32 octets de la source, réensemencement) | Onyx §3.1 |
+| Sous-clé de fichier | 1 HKDF-SHA-512 par ouverture de fichier | négligeable devant une E/S |
+| Déverrouillage | Argon2id à 64 Mio, t = 3 : ≈ 0,2 à 0,6 s sur matériel réel, plusieurs secondes sans KVM ; **64 Mio de mémoire en plus pour `ardoised`** pendant ce temps | plancher d'Onyx |
+| Place | +40 octets par étendue ; +40 octets de données en ligne ; 1 bloc pour la table des clés | §3 |
+
+Le disque NVMe va plus vite que ce débit : un gros fichier séquentiel sera
+**borné par le processeur**. Pour `prive/*` (des fichiers de quelques Kio),
+le coût est dominé par l'effacement de pile et par la réécriture d'étendue.
+
+**Prérequis :**
+- **Onyx** (version mineure) : `seal_detached` / `open_detached` sur place, sans allocation, avec remise à zéro sur échec, déjà prévus (feuille de route §3.1) ; puis un **banc de mesure** (hôte, QEMU avec et sans KVM), dont le seuil d'acceptation est à fixer avant le code.
+- **Silex** : une `EntropySource` pour `ardoised`. Aujourd'hui la seule source est l'instruction `rdrand` exposée par Basalte, sans service d'entropie. Onyx ne voit qu'une panne franche de la source.
+
+## 9. Essais qui prouveront chaque propriété
+
+| Propriété | Essai |
+|---|---|
+| Confidentialité | écrire un témoin aléatoire de 32 octets dans `prive/x`, démonter, chercher le témoin (et ses 16 premiers octets) dans l'image brute : **absent** ; le même dans un domaine en clair : **présent** (témoin) ; la phrase absente de l'image |
+| Phrase jamais journalisée | scénario Silex : saisir la phrase, puis chercher la phrase dans le journal série et dans tout fichier du volume : absente |
+| Authenticité | retourner chaque bit (échantillonné) du chiffré, du nonce et de l'étiquette d'une étendue : lecture refusée (`Integrity`), tampon nul, aucune panique ; cible `ardoise-fuzz` avec clé |
+| Pas de transplantation | échanger deux pointeurs d'étendue entre objets, décalages, domaines, et entre deux volumes de même phrase : refusé |
+| Nonces uniques | réécrire 10 000 fois la même étendue, recharger un ancien superbloc et réécrire : tous les nonces de l'image distincts ; source d'aléa qui refuse : `NoEntropy`, image identique à l'octet |
+| Emplacements | mauvaise phrase refusée ; paramètres hors bornes dans l'en-tête refusés **avant** calcul ; emplacement copié vers un autre indice refusé ; 9ᵉ emplacement refusé ; dernier emplacement non retirable |
+| Changement de phrase sous coupure | `ardoise-sim` coupe à chaque écriture : toujours l'ancienne ou la nouvelle phrase, jamais aucune |
+| Verrouillé | avant `Unlock` : `Locked` pour un domaine chiffré, domaine 0 servi ; `check` sans clé valide le volume ; suppression sans clé : quota rendu |
+| Quotas | usage exact au bloc avec étendues de 72 octets et données en ligne de 3 032 ; réécriture partielle au ras du quota refusée **avant** toute écriture |
+| Compatibilité | un lecteur 0.18 refuse un volume `ENCRYPTION` (`Unsupported`) ; un volume 0.18 relu et réécrit sans chiffrement reste lisible par 0.18 |
+| Activation, changement de phrase, rotation sous coupure | `ardoise-sim` : chaque état d'une coupure est sain, d'une génération validée, ouvert par la clé de cette génération et non par une autre (la migration sur place n'est pas écrite : §6) |
+| Limite anti-retour | restaurer une image ancienne puis remettre un ancien pointeur d'étendue : **accepté**, et l'essai l'affirme (la limite est écrite, pas cachée) |
+| Bout en bout (Silex) | QEMU, avec KVM et sans : créer la phrase, enregistrer un réseau (scénario `reseau`), redémarrer, déverrouiller, réseau retrouvé ; sans déverrouillage, `reseau` dit « verrouillé » et le bureau marche |
+| Absence de défaut mémoire | Miri sur `ardoise-format` (étendue chiffrée, table des clés) et sur le chemin de lecture ; vecteurs Wycheproof XChaCha20-Poly1305 rejoués sur l'interface détachée (côté Onyx) |
+
+## 10. Découpage proposé (pour mémoire, sans engagement de version)
+
+1. **Onyx** : interface détachée, puis banc de mesure.
+2. **Ardoise** :
+   - format (étendue de 72 octets, objet 4, lecture refusée sans clé) ;
+   - puis l'écrivain (`write/cles.rs`) ;
+   - puis `Unlock`/`Locked` dans le protocole ;
+   - puis la migration.
+3. **Silex** :
+   - `EntropySource` ;
+   - dialogue de Jaspe ;
+   - droits du manifeste (seul le dialogue appelle `Unlock`) ;
+   - scénario de bout en bout ;
+   - retrait de `SILEX_WIFI_RESEAU`.
+4. **Étape 2** : `home`, puis les noms chiffrés.
+
+## 11. Décisions de l'utilisateur (2026-12-22)
+
+**Variante B retenue.**
+
+1. **La phrase se saisit au bureau**, après le démarrage, par un dialogue de Jaspe qui l'envoie à `ardoised` (`Unlock`) ; réseaux enregistrés et dossiers privés restent indisponibles jusque-là.
+2. **Oui, une clé de secours** est créée à l'activation : 256 bits aléatoires, montrés une fois, dans un emplacement de genre 2.
+3. **La partition d'essai est reformatée** en volume chiffré neuf : pas de conversion sur place à écrire.
+
+Les questions telles qu'elles étaient posées :
+
+1. **Où saisir la phrase.** Au bureau après le démarrage (recommandé), en acceptant que les réseaux Wi-Fi enregistrés et les dossiers privés restent indisponibles jusqu'au déverrouillage ? Ou dans Galet, avant le noyau, au prix d'une clé qui traverse la chaîne de démarrage ?
+2. **Une clé de récupération ?** Une clé aléatoire de 256 bits, montrée une fois, dans l'emplacement de genre 2. Sans elle, **une phrase oubliée rend les domaines chiffrés irrécupérables**. Avec elle, il y a un second secret à garder hors de la machine.
+3. **Migration de `silex-essai`.** Reformater la partition en volume chiffré neuf (recommandé : rien de clair ne survit, les réseaux sont à ressaisir) ? Ou convertir en place, avec l'ancien clair qui reste dans les blocs libres (§6) ?
+
+## 12. Ce que livre l'étape 1 (Ardoise 0.19.0)
+
+- **Format** : bit incompatible 0 (`ENCRYPTION`) ; drapeau `ENCRYPTED` et nonce d'objet de 16 octets (nœud, octets 80..96) ; étendue scellée de 72 octets (drapeau 1) ; données en ligne scellées (3 032 octets au plus, sceau de 40 octets à la suite) ; 42 étendues scellées par nœud, 56 par feuille ; algorithme (octet 33) et version de clé (36..40) dans l'enregistrement de domaine, le domaine 0 jamais chiffré ; objet 4, table des clés (§5.2).
+- **Moteur** (`crypt.rs`, `cles.rs`, `write/cles.rs`) : tout scellement se fait avant la première écriture d'une validation ; sans aléa, `NoEntropy`, image identique et volume toujours inscriptible ; verrouillé, un fichier chiffré se liste, se supprime (quota rendu) mais ne se lit ni ne s'écrit (`Locked`), **avant toute lecture au-delà de son nœud** ; un fichier chiffré ne change pas de domaine (`CrossDomain`) ; activation, changement de phrase et rotation valident aussitôt, en une génération, et exigent qu'il n'y ait rien en attente.
+- **Activer reformate** (`reformat_encrypted`) : superblocs effacés puis vidés, **chaque bloc du périphérique remis à zéro**, volume neuf (UUID tiré de l'aléa), puis activation. Coupé en route, le volume n'a plus de superbloc et `ardoised` le reformate en clair au démarrage suivant : à réactiver. Une mémoire flash peut garder des copies anciennes hors d'atteinte de l'hôte.
+- **Seuls les dossiers privés des clients `prive`** (genre Config) sont chiffrés. Le dossier privé d'un client `partage` (le bureau) est dans le compte commun de `home`, en clair : étape 2.
+- **Protocole** : demandes 16 à 21 (`KeyState`, `Activate`, `Unlock`, `ChangePassphrase`, `Rotate`, `Lock`), réservées au client des clés de la table (`+cles`, un seul), jamais à une poignée dérivée ; statuts `Locked` (21), `BadSecret` (22), `NoEntropy` (23), `Integrity` (24). Les secrets voyagent dans `Hidden`, dont le `Debug` ne montre rien. La clé de secours se lit en 16 groupes de 4 chiffres hexadécimaux.
+- **`ardoised`** (avec `partition`) : aléa de `rdrand` par Basalte, filtré (mot nul, plein ou répété refusé), mêlé à chaque tirage par le générateur d'Onyx ; sans lui, rien de chiffré ne s'écrit et le journal le dit. Tas de 96 Mio (Argon2id), quota du manifeste à 104 Mio. Après une activation, l'admission se refait avant la demande suivante.
+- **Outil de l'hôte** : `ardoise mkfs --chiffre` (phrase sur l'entrée standard, clé de secours sur la sortie), `ardoise cat … --phrase | --secours`.
+- **Ce qui manque** : un service d'entropie du noyau (une seule source, l'instruction du processeur) ; la rotation par morceaux ; les noms et `home` (étape 2) ; un essai sur matériel réel.
+

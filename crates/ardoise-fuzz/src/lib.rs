@@ -10,6 +10,7 @@
     clippy::cast_possible_truncation
 )]
 
+pub mod chiffre;
 pub mod derive;
 pub mod foreign;
 pub mod layout;

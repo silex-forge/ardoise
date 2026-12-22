@@ -1,0 +1,53 @@
+# Le chiffrement au repos sur la partition d'essai de Silex : comme
+# `partition.silex`, `ardoised` construit avec `partition` et la table des
+# clients
+#   ARDOISE_CLIENTS=4:bureau:prive+cles:1M/64
+# (rangs : devmgr 0, nvme 1, partition 2, fs 3, witness 4). Le témoin
+# active le chiffrement, écrit dans son dossier privé, éteint ; au
+# démarrage suivant, il déverrouille, relit, change la phrase.
+# La réserve couvre les quotas fixes, dont les 104 Mio d'`ardoised`.
+[system]
+reserve = 128M
+
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[nvme]
+source = boot:quartz-nvmed
+after = [devmgr]
+caps = [receive, registry:0x2, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[partition]
+source = boot:quartz-partd
+after = [nvme]
+caps = [receive, endpoint:nvme, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[fs]
+source = boot:ardoised
+after = [partition]
+caps = [receive+tag, endpoint:partition, log]
+# Le tas d'`ardoised` sur la partition (96 Mio, dont les 64 Mio
+# d'Argon2id que la phrase demande) et son code.
+quota = 104M
+priority = service
+restart = 5/30s
+
+# Rang 4 : le témoin, client `prive` et client des clés de la table
+# (posée par scripts/services.sh chiffre).
+[witness]
+source = boot:keys-witness
+after = [fs]
+caps = [endpoint:fs, power, log]
+quota = 2M
+priority = session
+restart = never

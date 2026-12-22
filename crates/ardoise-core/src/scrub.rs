@@ -160,7 +160,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                     c.next();
                     return Ok(());
                 };
-                match self.fs.read_extent(&e, id, budget) {
+                match self.fs.read_raw_extent(&e, id, budget) {
                     Err(Error::WorkLimit) => return Err(Error::WorkLimit),
                     Err(err) => report(step, err),
                     Ok(_) => {}

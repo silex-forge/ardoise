@@ -39,6 +39,16 @@
 //! servir. Un compte qui ne peut pas être rangé est dit au journal
 //! (`FAILED`) ; le service sert quand même.
 //!
+//! **Le chiffrement au repos** (0.19.0) : le client des clés de la table
+//! (`+cles`, le bureau) active le chiffrement — la partition est
+//! reformatée en volume chiffré neuf, l'admission refaite —, déverrouille
+//! par la phrase ou la clé de secours, change la phrase, tourne la clé
+//! maîtresse. Les dossiers privés des clients `prive` sont alors chiffrés.
+//! L'aléa vient du processeur (`rdrand`, par Basalte), filtré (un mot nul,
+//! plein ou répété est refusé) puis passé au générateur d'Onyx qui le
+//! mêle à chaque tirage ; sans lui, rien de chiffré ne s'écrit et le
+//! service le dit. Aucun secret ne va au journal.
+//!
 //! **Sans table**, comme avant : tout appelant que le manifeste autorise
 //! reçoit `home` en écriture, aucun dossier privé ; le service le dit au
 //! journal. Le dossier `system` n'est donné à personne. Un client peut
@@ -65,8 +75,13 @@ use ardoise_serve::{Accounted, Adoption, SHARED_DIR, Server, Space, Volume, pars
 use basalte_sys::heap::{ProcessHeap, heap_words};
 use basalte_sys::{clock_now, process_exit};
 
-/// Borne du tas : le volume, ses modifications en attente, les tables.
+/// Borne du tas : le volume, ses modifications en attente, les tables ;
+/// sur la partition, en plus, les 64 Mio d'Argon2id (dérivation de la
+/// phrase, 0.19.0).
+#[cfg(not(feature = "partition"))]
 const HEAP_BYTES: usize = 20 << 20;
+#[cfg(feature = "partition")]
+const HEAP_BYTES: usize = 96 << 20;
 
 #[global_allocator]
 static HEAP: ProcessHeap<{ heap_words(HEAP_BYTES) }> = ProcessHeap::new();
@@ -83,6 +98,31 @@ const EXIT_VOLUME: u64 = 2;
 /// La table des clients, donnée par l'assemblage à la construction ;
 /// absente, `home` à tout appelant (comme avant 0.17.0).
 const CLIENTS: Option<&str> = option_env!("ARDOISE_CLIENTS");
+
+/// L'aléa du processeur (`rdrand`), mot par mot. Un mot nul, plein ou
+/// égal au précédent est refusé : un générateur matériel en panne rend
+/// souvent l'un d'eux, et le générateur d'Onyx ne doit pas s'y fier.
+#[cfg(feature = "partition")]
+struct HardwareEntropy {
+    last: u64,
+}
+
+#[cfg(feature = "partition")]
+impl ardoise_core::EntropySource for HardwareEntropy {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), ardoise_core::RandomError> {
+        for chunk in out.chunks_mut(8) {
+            let word = basalte_sys::hardware_random().ok_or(ardoise_core::RandomError)?;
+            if word == 0 || word == u64::MAX || word == self.last {
+                return Err(ardoise_core::RandomError);
+            }
+            self.last = word;
+            for (byte, value) in chunk.iter_mut().zip(word.to_le_bytes()) {
+                *byte = value;
+            }
+        }
+        Ok(())
+    }
+}
 
 fn fail(why: &[u8], code: u64) -> ! {
     Line::new().text(b"ardoised: FAILED ").text(why).say();
@@ -237,7 +277,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             allow_volatile: false,
             max_pending: PENDING_BYTES,
         };
-        Server::new(ArdoiseVolume::new(partition::volume(&buffer, now, options)))
+        let mut writer = partition::volume(&buffer, now, options);
+        let entropy = alloc::boxed::Box::new(HardwareEntropy { last: 0 });
+        if writer.set_entropy(entropy).is_ok() {
+            say(b"ardoised: hardware random ready, private folders can be encrypted\n");
+        } else {
+            say(b"ardoised: no hardware random, nothing encrypted can be written\n");
+        }
+        Server::new(ArdoiseVolume::new(writer))
     };
     admit(&mut server, now);
 
@@ -245,5 +292,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);
     #[cfg(not(feature = "essai-mort"))]
     let spy = |_: [u64; 4], _: &[u8]| {};
-    serve_derivable(b"ardoised", ENDPOINT, &buffer, &mut server, spy)
+    let readmit = |server: &mut Server<_>| {
+        say(b"ardoised: volume reformatted encrypted, clients admitted again\n");
+        let now = clock_now(0).unwrap_or(now);
+        admit(server, now);
+    };
+    serve_derivable(b"ardoised", ENDPOINT, &buffer, &mut server, spy, readmit)
 }

@@ -2,9 +2,9 @@
 //! image.
 //!
 //! ```text
-//! ardoise mkfs <dossier> <image> [--blocks N] [--uuid HEX32] [--time NS]
+//! ardoise mkfs <dossier> <image> [--blocks N] [--uuid HEX32] [--time NS] [--chiffre]
 //! ardoise ls <image> [chemin]
-//! ardoise cat <image> <chemin>
+//! ardoise cat <image> <chemin> [--phrase | --secours]
 //! ardoise check <image>
 //! ardoise mkdir <image> <chemin>
 //! ardoise put <image> <fichier de l'hôte> <chemin>
@@ -15,6 +15,14 @@
 //! Chaque commande qui écrit valide une génération avant de répondre :
 //! interrompue, elle laisse l'image d'avant ou celle d'après. `put` valide
 //! tous les 32 Mio : un fichier plus gros arrive en plusieurs générations.
+//!
+//! **Chiffrement** (0.19.0) : `mkfs --chiffre` lit la phrase sur l'entrée
+//! standard (une ligne), chiffre le volume neuf et écrit **une fois** la
+//! clé de secours sur la sortie ; les dossiers privés qu'`ardoised` y
+//! créera seront chiffrés. `cat --phrase` (ou `--secours`, la clé de
+//! secours en texte) lit le secret sur l'entrée standard pour lire un
+//! fichier chiffré. Le secret n'est jamais affiché ni écrit ailleurs ;
+//! l'aléa vient du système de l'hôte.
 //!
 //! Une image est une entrée hostile : l'outil s'appuie sur le cœur, qui
 //! vérifie tout, et **échappe** à l'affichage tout caractère de contrôle ou
@@ -30,10 +38,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ardoise_core::{
     BlockDevice, BlockDeviceMut, Budget, BuildError, BuildOptions, CheckLimits, ContentSource,
-    CopyState, Dir, Entry, Error, Filesystem, FsWriter, IoError, MAX_LIST, ScrubCursor,
-    WriteOptions, build_with, check, default_reserve,
+    CopyState, Dir, EntropySource, Entry, Error, Filesystem, FsWriter, IoError, MAX_LIST,
+    RandomError, ScrubCursor, Secret, WriteOptions, build_with, check, default_reserve,
 };
 use ardoise_format::{BLOCK_SIZE, BLOCK_SIZE_U64, Block, MIN_VOLUME_BLOCKS, ObjectKind};
+use ardoise_proto::{parse_recovery, recovery_text};
 
 /// Budget d'une commande : de quoi lire 64 Gio de données vérifiées.
 const COMMAND_BUDGET: u64 = 1 << 24;
@@ -120,9 +129,10 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "usage :
-  ardoise mkfs <dossier> <image> [--blocks N] [--uuid HEX32] [--time NS]
+  ardoise mkfs <dossier> <image> [--blocks N] [--uuid HEX32] [--time NS] [--chiffre]
+               (--chiffre : phrase sur l'entrée standard, clé de secours sur la sortie)
   ardoise ls <image> [chemin]
-  ardoise cat <image> <chemin>
+  ardoise cat <image> <chemin> [--phrase | --secours]     (secret sur l'entrée standard)
   ardoise check <image>     (sortie : 0 sain, 1 corrompu, 2 erreur, 3 superblocs dégradés)
   ardoise mkdir <image> <chemin>
   ardoise put <image> <fichier de l'hôte> <chemin>
@@ -159,7 +169,70 @@ fn describe(e: Error) -> String {
         Error::BatchTooLarge => "lot trop grand".into(),
         Error::UnknownDomain => "domaine de quota inconnu".into(),
         Error::PendingLimit => "trop de modifications en attente".into(),
+        Error::Locked => "contenu chiffré, volume verrouillé (--phrase ou --secours)".into(),
+        Error::NoEntropy => "aucun aléa : rien de chiffré ne s'écrit".into(),
+        Error::Integrity { object } => {
+            format!("contenu chiffré refusé (objet {object}) : modifié ou déplacé")
+        }
+        Error::BadSecret => "le secret n'ouvre aucun emplacement".into(),
+        Error::NotEncrypted => "volume en clair".into(),
     }
+}
+
+/// L'aléa de l'hôte, pour les nonces et les clés.
+struct HostEntropy(File);
+
+impl EntropySource for HostEntropy {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        self.0.read_exact(out).map_err(|_| RandomError)
+    }
+}
+
+fn host_entropy() -> Result<Box<dyn EntropySource>, String> {
+    let f = File::open("/dev/urandom").map_err(|e| format!("aléa de l'hôte : {e}"))?;
+    Ok(Box::new(HostEntropy(f)))
+}
+
+/// Chiffre le volume que `mkfs` vient de construire ; rend la clé de
+/// secours.
+fn encrypt_new(dev: FileDevice, time: u64, phrase: &[u8]) -> Result<[u8; 32], String> {
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).map_err(describe)?;
+    w.set_clock(time);
+    w.set_entropy(host_entropy()?).map_err(describe)?;
+    w.activate(phrase).map_err(describe)
+}
+
+/// Une ligne de l'entrée standard, sans sa fin : un secret, jamais
+/// affiché.
+fn secret_line() -> Result<Vec<u8>, String> {
+    let mut line = Vec::new();
+    for byte in io::stdin().lock().bytes() {
+        match byte.map_err(|e| e.to_string())? {
+            b'\n' => break,
+            b => line.push(b),
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err("secret vide sur l'entrée standard".into());
+    }
+    Ok(line)
+}
+
+/// Déverrouille `fs` selon `flag` (`--phrase` ou `--secours`).
+fn unlock(fs: &mut Filesystem<FileDevice>, flag: &str) -> Result<(), String> {
+    let line = secret_line()?;
+    let r = match flag {
+        "--phrase" => fs.unlock(Secret::Passphrase(&line)),
+        "--secours" => {
+            let key = parse_recovery(&line).ok_or("clé de secours illisible")?;
+            fs.unlock(Secret::Recovery(&key))
+        }
+        _ => return Err(format!("option inconnue : {flag}")),
+    };
+    r.map_err(describe)
 }
 
 fn mount(path: &str) -> Result<Filesystem<FileDevice>, String> {
@@ -256,7 +329,13 @@ fn cat(args: &[String]) -> Result<ExitCode, String> {
     let (Some(image), Some(path)) = (args.first(), args.get(1)) else {
         return Err(USAGE.into());
     };
-    let fs = mount(image)?;
+    let mut fs = mount(image)?;
+    if let Some(flag) = args.get(2) {
+        unlock(&mut fs, flag)?;
+    }
+    if args.len() > 3 {
+        return Err(USAGE.into());
+    }
     let mut budget = Budget::new(COMMAND_BUDGET);
     let (id, _) = fs
         .resolve(path.as_bytes(), &mut budget)
@@ -447,8 +526,13 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
     let mut blocks: Option<u64> = None;
     let mut uuid: Option<[u8; 16]> = None;
     let mut time: Option<u64> = None;
+    let mut encrypt = false;
     let mut rest = args.get(2..).unwrap_or(&[]).iter();
     while let Some(flag) = rest.next() {
+        if flag == "--chiffre" {
+            encrypt = true;
+            continue;
+        }
         let value = rest.next().ok_or(format!("{flag} : valeur manquante"))?;
         match flag.as_str() {
             "--blocks" => blocks = Some(value.parse().map_err(|_| "--blocks : entier attendu")?),
@@ -483,6 +567,8 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
         Some(u) => u,
         None => random_uuid()?,
     };
+    // La phrase avant l'image : sans elle, rien n'est créé.
+    let phrase = if encrypt { Some(secret_line()?) } else { None };
     let mut dev =
         FileDevice::create(Path::new(image), total).map_err(|e| format!("{image} : {e}"))?;
     let report = build_with(
@@ -510,6 +596,20 @@ fn mkfs(args: &[String]) -> Result<ExitCode, String> {
             report.used_blocks
         ),
     )?;
+    if let Some(phrase) = phrase {
+        // Un volume qui devait être chiffré et ne l'est pas n'est pas
+        // laissé derrière.
+        let key = encrypt_new(dev, time, &phrase).map_err(|e| {
+            let _ = std::fs::remove_file(image);
+            format!("{image} : {e}")
+        })?;
+        say(
+            out,
+            format_args!("{image} : chiffré ; clé de secours, à garder hors de la machine :"),
+        )?;
+        let text = recovery_text(&key);
+        say(out, format_args!("{}", String::from_utf8_lossy(&text)))?;
+    }
     let free = total.saturating_sub(report.used_blocks);
     if free < report.floor_blocks {
         say(

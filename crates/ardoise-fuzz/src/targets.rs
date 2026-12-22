@@ -3,11 +3,13 @@
 //! invariant est violé (le banc affiche alors la graine et la commande qui
 //! rejoue le cas).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ardoise_core::{
     BlockDevice, Budget, BuildOptions, CheckLimits, CopyState, Dir, Entry, Error, Filesystem,
-    FsWriter, IoError, MemDevice, Op, ScrubCursor, WriteOptions, build, check, memory_bound,
+    FsWriter, IoError, MemDevice, Op, ScrubCursor, Secret, WriteOptions, build, check,
+    memory_bound,
 };
 use ardoise_format::{
     BLOCK_SIZE, Block, DirNode, ExtentNode, MAX_DOMAINS, OBJ_ROOT, ObjectKind, ObjectNode,
@@ -32,6 +34,7 @@ pub const TARGETS: &[&str] = &[
     "gpt",
     "ext4",
     "derive",
+    "sealed",
 ];
 
 /// Issue d'un cas : nom de l'issue et, pour `image`, le champ muté et s'il a
@@ -72,6 +75,7 @@ pub fn run(name: &str, seed: u64) -> Outcome {
         "gpt" => crate::foreign::gpt(seed),
         "ext4" => crate::foreign::ext4(seed),
         "derive" => crate::derive::derive(seed),
+        "sealed" => sealed(seed),
         _ => panic!("cible inconnue : {name}"),
     }
 }
@@ -160,6 +164,44 @@ fn image(seed: u64) -> Outcome {
     }
     Outcome {
         label,
+        field: Some(field_name(&m.field)),
+        detected,
+    }
+}
+
+/// Image chiffrée mutée (0.19.0) : montée et vérifiée sans clé, puis lue
+/// entière une fois déverrouillée par la clé de secours ; jamais de
+/// panique, travail borné, mutation stricte détectée. L'image de base
+/// (une activation, donc un Argon2id) est faite une fois par processus.
+fn sealed(seed: u64) -> Outcome {
+    static BASE: OnceLock<(MemDevice, [u8; 32])> = OnceLock::new();
+    let (base, key) = BASE.get_or_init(|| crate::chiffre::encrypted_image(&mut Rng::new(0x5EA1)));
+    let mut rng = Rng::new(seed);
+    let mut dev = base.clone();
+    let layout = Layout::of(&dev);
+    let next = Filesystem::mount(&dev).map_or(16, |fs| fs.superblock().next_object);
+    let m = mutate(&mut rng, &mut dev, &layout, next);
+    // Sans clé : montage, vérification et liste de la racine bornés.
+    let (mut issue, mut detected) = inspect(&dev, &Dir::new());
+    if let Ok(mut fs) = Filesystem::mount(&dev) {
+        let opened = fs.unlock(Secret::Recovery(key));
+        let read = opened.and_then(|()| crate::vectors::try_listing(&fs));
+        if let Err(e) = read {
+            detected = true;
+            if issue == "accepted" {
+                issue = format!("unlocked:{}", label(&e));
+            }
+        }
+    }
+    if m.changed && (m.field.strict || !m.fixup) {
+        assert!(
+            detected,
+            "mutation non détectée (chiffré) : {:?} au bloc {} (sommes recalculées : {})",
+            m.field, m.block, m.fixup
+        );
+    }
+    Outcome {
+        label: issue,
         field: Some(field_name(&m.field)),
         detected,
     }

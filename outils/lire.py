@@ -13,6 +13,14 @@ sain doit être lu ici à l'identique. Deux lectures écrites séparément qui
 s'accordent, y compris sur ce qu'elles refusent : la spécification dit ce
 que le code fait.
 
+Chiffrement au repos (0.19.0, conception 5.13) : sous la fonction
+incompatible 0, un fichier peut porter le drapeau ENCRYPTED et son nonce
+d'objet ; ses données en ligne gardent 40 octets de sceau, ses étendues en
+font 72 (nonce et étiquette). Sans clé, ce lecteur vérifie la forme et les
+sommes du chiffré, et liste le fichier avec `chiffre` à la place de la
+somme du contenu ; comme Ardoise verrouillé, il ne lit rien au-delà de
+leur nœud.
+
 Usage : outils/lire.py IMAGE | outils/lire.py --corpus DOSSIER
 Sortie : 0 liste imprimée ; 1 volume refusé (règle enfreinte) ; 3 format
 non pris en charge (version ou fonction incompatible inconnue) ; 4 lecture
@@ -24,7 +32,7 @@ import sys
 
 BS = 4096
 VERSION = 2
-KNOWN_INCOMPAT = 0
+KNOWN_INCOMPAT = 1  # bit 0 : chiffrement (0.19.0)
 RADIX = 127
 HEADER = 32
 MIN_BLOCKS = 64
@@ -34,13 +42,24 @@ FIRST_USER = 16
 BITMAP_BITS = 32512
 MAX_INLINE = 3072
 MAX_NODE_EXTENTS = 96
+SEAL = 40  # nonce (24) et étiquette (16)
+SEALED_EXTENT = 72
 MAX_FILE_BLOCKS = 1 << 32
 MAX_DIR_ENTRIES = 65536
 LEAF_EXTENTS = 127
+LEAF_EXTENTS_SEALED = 56
 INNER_EXTENTS = 101
 # Genres de blocs (5.3) et d'objets (5.9).
 K_TABLE, K_NODE, K_EXT, K_DIR, K_MAP, K_BITS = 2, 3, 4, 5, 6, 7
-O_FILE, O_DIR, O_DOMAINS = 1, 2, 3
+O_FILE, O_DIR, O_DOMAINS, O_KEYS = 1, 2, 3, 4
+
+
+def max_inline(sealed):
+    return MAX_INLINE - SEAL if sealed else MAX_INLINE
+
+
+def ext_size(sealed):
+    return SEALED_EXTENT if sealed else 32
 
 
 def _table():
@@ -118,13 +137,15 @@ def pointer(raw):
     return blk, birth, s, k, lv
 
 
-def extent(raw):
+def extent(raw, sealed=False):
     """Étendue (5.8), bien formée : (logique, longueur, physique,
-    naissance, somme)."""
+    naissance, somme). Scellée (5.13), elle porte le drapeau 1 et 40
+    octets de plus, que seule la clé vérifie."""
     logical, length, flags = u32(raw, 0), u16(raw, 4), u16(raw, 6)
     phys, birth = u64(raw, 8), u64(raw, 16)
     s = sum64(raw, 24)
-    need(1 <= length <= 16 and flags == 0, "étendue mal formée")
+    need(1 <= length <= 16 and flags == (1 if sealed else 0), "étendue mal formée")
+    need(len(raw) == ext_size(sealed), "étendue : taille")
     return logical, length, phys, birth, s
 
 
@@ -302,21 +323,29 @@ class Volume:
 
     def decode_node(self, oid, b, gen, count):
         kind, storage = b[32], b[33]
-        need(kind in (O_FILE, O_DIR, O_DOMAINS), "genre d'objet")
-        need(u16(b, 34) == 0, "drapeaux")
+        need(kind in (O_FILE, O_DIR, O_DOMAINS, O_KEYS), "genre d'objet")
+        flags = u16(b, 34)
+        need(flags in (0, 1), "drapeaux")
+        sealed = flags == 1
         domain, size = u32(b, 36), u64(b, 40)
         created, modified, parent, blocks = u64(b, 48), u64(b, 56), u64(b, 64), u64(b, 72)
-        zeros(b, 80, 96, "réservé (nonce)")
+        if sealed:
+            # Seul un fichier se chiffre, sous un nonce d'objet non nul.
+            need(kind == O_FILE and any(b[80:96]), "drapeaux")
+        else:
+            zeros(b, 80, 96, "réservé (nonce)")
         zeros(b, 3168, BS, "réservé")
         pay = b[96:3168]
+        stride = ext_size(sealed)
         if storage == 0:
-            need(count == 0 and size <= MAX_INLINE, "en ligne : taille")
-            zeros(pay, size, len(pay), "en ligne : reste non nul")
-            content = ("inline", bytes(pay[:size]))
+            need(count == 0 and size <= max_inline(sealed), "en ligne : taille")
+            stored = size + (SEAL if sealed else 0)
+            zeros(pay, stored, len(pay), "en ligne : reste non nul")
+            content = ("inline", bytes(pay[:stored]))
         elif storage == 1:
-            need(count <= MAX_NODE_EXTENTS, "liste : nombre")
-            exts = [extent(pay[32 * i:32 * i + 32]) for i in range(count)]
-            zeros(pay, 32 * count, len(pay), "liste : reste non nul")
+            need(count <= (MAX_NODE_EXTENTS * 32) // stride, "liste : nombre")
+            exts = [extent(pay[stride * i:stride * (i + 1)], sealed) for i in range(count)]
+            zeros(pay, stride * count, len(pay), "liste : reste non nul")
             content = ("list", exts)
         elif storage in (2, 3):
             need(count == 0, "arbre : nombre")
@@ -330,7 +359,7 @@ class Volume:
         if oid == 2:
             need(kind == O_DIR and domain == 0 and parent == 0, "racine")
         else:
-            need(kind != O_DOMAINS, "genre table hors de l'objet 1")
+            need(kind not in (O_DOMAINS, O_KEYS), "genre table hors des objets 1 et 4")
             need(parent != oid and (parent == 2 or FIRST_USER <= parent < ID_LIMIT), "parent")
         need(modified >= created, "heures")
         need(blocks != 0, "blocs comptés nuls")
@@ -344,14 +373,14 @@ class Volume:
         elif content[0] != "inline" and content[1] is not None:
             need(content[1][1] <= gen, "racine plus jeune que son nœud")
         if content[0] == "list":
-            need(size > MAX_INLINE, "liste : taille")
+            need(size > max_inline(sealed), "liste : taille")
             end = 0
             for e in content[1]:
                 need(e[0] >= end, "étendues qui se chevauchent")
                 end = e[0] + e[1]
                 need(end <= nblocks, "étendue au-delà de la taille")
         elif content[0] == "tree":
-            need(size > MAX_INLINE, "arbre : taille")
+            need(size > max_inline(sealed), "arbre : taille")
             need(content[1][3] == K_EXT and content[1][4] < 8, "racine d'arbre d'étendues")
         elif content[0] == "dir":
             need(size <= MAX_DIR_ENTRIES and (content[1] is None) == (size == 0),
@@ -359,7 +388,7 @@ class Volume:
             if content[1] is not None:
                 need(content[1][3] == K_DIR and content[1][4] < 8, "racine d'arbre de dossier")
         return {"kind": kind, "size": size, "parent": parent, "content": content,
-                "nblocks": nblocks}
+                "nblocks": nblocks, "sealed": sealed}
 
     # -- Arbres B+ (5.10) ---------------------------------------------------
 
@@ -376,13 +405,16 @@ class Volume:
         need(keys[0] >= lower and (not exact or keys[0] == lower), "clé hors bornes")
         need(upper is None or keys[-1] < upper, "clé hors bornes")
 
-    def extents(self, p, level, oid, bounds, limit, out):
+    def extents(self, p, level, oid, bounds, limit, out, sealed=False):
         lower, upper, exact = bounds
         b, birth, count = self.tree_node(p, K_EXT, level, oid)
         if level == 0:
-            need(count <= LEAF_EXTENTS, "feuille d'étendues pleine")
-            exts = [extent(b[32 + 32 * i:64 + 32 * i]) for i in range(count)]
-            zeros(b, 32 + 32 * count, BS, "feuille : reste non nul")
+            stride = ext_size(sealed)
+            need(count <= (LEAF_EXTENTS_SEALED if sealed else LEAF_EXTENTS),
+                 "feuille d'étendues pleine")
+            exts = [extent(b[32 + stride * i:32 + stride * (i + 1)], sealed)
+                    for i in range(count)]
+            zeros(b, 32 + stride * count, BS, "feuille : reste non nul")
             need(all(e[3] <= birth for e in exts), "étendue plus jeune que sa feuille")
             end = 0
             for e in exts:
@@ -409,7 +441,7 @@ class Volume:
         self.check_keys(keys, lower, upper, exact)
         for i, (k, child) in enumerate(items):
             up = keys[i + 1] if i + 1 < len(keys) else upper
-            self.extents(child, level - 1, oid, (k, up, True), limit, out)
+            self.extents(child, level - 1, oid, (k, up, True), limit, out, sealed)
 
     def entries(self, p, level, oid, bounds, out):
         lower, upper, exact = bounds
@@ -461,6 +493,10 @@ class Volume:
         if n["size"] > self.img.n * BS:
             raise WorkLimit(f"objet {oid} : {n['size']} octets")
         kind, c = n["content"]
+        # Scellé et sans clé : rien au-delà du nœud ne se lit, comme pour
+        # Ardoise verrouillé.
+        if n["sealed"]:
+            return None if n["size"] else b""
         if kind == "inline":
             return c
         if kind == "list":
@@ -497,8 +533,9 @@ class Volume:
                     lines.append(f"{path}/\td\t{cn['size']}\t-")
                     walk(path + "/", child, cn)
                 else:
-                    crc = crc32c(self.content(child, cn))
-                    lines.append(f"{path}\tf\t{cn['size']}\t{crc:08x}")
+                    data = self.content(child, cn)
+                    crc = "chiffre" if data is None else f"{crc32c(data):08x}"
+                    lines.append(f"{path}\tf\t{cn['size']}\t{crc}")
 
         walk("", 2, self.node(2))
         return "".join(line + "\n" for line in lines)

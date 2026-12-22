@@ -28,11 +28,18 @@
 
 mod client;
 mod path;
+mod secours;
 mod wire;
 
 pub use client::{Client, Entry, Error, Link, Opened, REPLACE_PATH_MAX, REPLACE_SUFFIX};
 pub use path::{components, split_last, valid_name, valid_path};
-pub use wire::{Expect, Reply, Request};
+pub use secours::{RECOVERY_TEXT_LEN, parse_recovery, recovery_text};
+pub use wire::{Expect, Hidden, KeyState, Reply, Request};
+
+/// Longueur d'une phrase, au plus (deux tiennent dans un message).
+pub const PHRASE_MAX: usize = DATA_MAX / 2;
+/// Longueur d'une clé de secours.
+pub const RECOVERY_LEN: usize = 32;
 
 /// Étiquette du protocole dans le mot `info` d'un message : `SFS1`.
 pub const LABEL: u32 = 0x5346_5331;
@@ -234,6 +241,16 @@ pub enum Status {
     /// Le volume (étranger) porte ce que le service ne sait pas lire :
     /// fonctionnalité inconnue, chiffrement, journal à rejouer.
     Unsupported,
+    /// Le contenu est chiffré et le volume verrouillé (0.19.0) : rien ne
+    /// s'en lit ni ne s'y écrit avant [`Request::Unlock`].
+    Locked,
+    /// La phrase ou la clé de secours n'ouvre rien.
+    BadSecret,
+    /// Le service n'a pas d'aléa : rien de chiffré ne s'écrit.
+    NoEntropy,
+    /// Un contenu chiffré ne s'authentifie pas : refusé, rien n'en est
+    /// rendu.
+    Integrity,
 }
 
 impl Status {
@@ -261,6 +278,10 @@ impl Status {
             Self::InvalidMove => 18,
             Self::NotALink => 19,
             Self::Unsupported => 20,
+            Self::Locked => 21,
+            Self::BadSecret => 22,
+            Self::NoEntropy => 23,
+            Self::Integrity => 24,
         }
     }
 
@@ -288,6 +309,10 @@ impl Status {
             18 => Self::InvalidMove,
             19 => Self::NotALink,
             20 => Self::Unsupported,
+            21 => Self::Locked,
+            22 => Self::BadSecret,
+            23 => Self::NoEntropy,
+            24 => Self::Integrity,
             _ => return None,
         })
     }

@@ -12,13 +12,15 @@ use alloc::vec::Vec;
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DirNode, Extent, FormatError, HEADER_SIZE,
-    MAX_INLINE, MAX_NODE_EXTENTS, NodeContent, OBJ_DOMAINS, Pointer, RADIX_FANOUT,
-    RO_COMPAT_OBJECT_COUNTS, Superblock, bitmap_get, bitmap_set, check_radix, encode_radix,
+    NodeContent, OBJ_DOMAINS, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS, Superblock,
+    bitmap_get, bitmap_set, check_radix, encode_radix, max_inline, max_node_extents,
     radix_capacity, radix_digit, radix_entry, radix_height_for, seal_bitmap,
 };
 
+use crate::crypt::Rng;
 use crate::fs::corrupt;
 use crate::tree::{dir_levels, extent_tree, extent_tree_nodes};
+use crate::write::cles::{seal_inline, seal_piece};
 use crate::write::{
     Body, Ext, FsWriter, LeafState, Obj, SyncReport, load_body, measure, read_exts,
 };
@@ -62,6 +64,9 @@ struct Commit {
     lists: BTreeMap<u64, Vec<Extent>>,
     /// Données neuves à écrire : premier bloc, tampon, plage du tampon.
     writes: Vec<(u64, Rc<Vec<u8>>, usize, usize)>,
+    /// Données en ligne scellées d'avance, par objet : tout l'aléa se tire
+    /// avant la première écriture.
+    inline: BTreeMap<u64, Vec<u8>>,
     leaves: BTreeMap<u64, MapLeaf>,
     plan: BTreeMap<(u8, u64), Planned>,
     cursor: u64,
@@ -254,12 +259,24 @@ impl Commit {
     /// liste d'étendues ; rend ses blocs comptés. Une étendue neuve
     /// qu'aucune plage libre ne contient d'un seul tenant est coupée : le
     /// fichier compte alors plus d'étendues que prévu à l'opération.
-    fn place<D: BlockDeviceMut>(&mut self, fs: &mut Filesystem<D>, o: &Obj) -> Result<u64, Error> {
+    fn place<D: BlockDeviceMut>(
+        &mut self,
+        fs: &mut Filesystem<D>,
+        o: &Obj,
+        rng: &mut Option<Rng>,
+    ) -> Result<u64, Error> {
         let counted = measure(o).blocks;
         let Body::File(f) = &o.body else {
             return Ok(counted);
         };
-        if o.removed || o.node.size <= MAX_INLINE as u64 {
+        let sealed = o.node.object_nonce.is_some();
+        if o.removed || o.node.size <= max_inline(sealed) as u64 {
+            if sealed && !o.removed {
+                let mut data = vec![0u8; usize::try_from(o.node.size).map_err(|_| bug())?];
+                read_exts(fs, &o.node, &f.exts, 0, &mut data, &mut self.budget)?;
+                let stored = seal_inline(fs, rng, &o.node, data)?;
+                self.inline.insert(o.node.id, stored);
+            }
             return Ok(counted);
         }
         let mut list = Vec::new();
@@ -276,21 +293,27 @@ impl Commit {
                         let len = usize::try_from(n).map_err(|_| bug())?;
                         let to = from.saturating_add(len.saturating_mul(BLOCK_SIZE));
                         let done = u32::try_from(from / BLOCK_SIZE).map_err(|_| bug())?;
+                        let first = logical.saturating_add(done);
+                        // Une étendue d'un fichier chiffré est scellée ici,
+                        // une fois sa longueur connue (0.19.0).
+                        let (out, a, b, seal) =
+                            seal_piece(fs, rng, &o.node, first, bytes, from, to)?;
                         list.push(Extent {
-                            logical: logical.saturating_add(done),
+                            logical: first,
                             length: u16::try_from(n).map_err(|_| bug())?,
                             physical: at,
                             birth: self.generation,
-                            checksum: crc32c(bytes.get(from..to).ok_or_else(bug)?),
+                            checksum: crc32c(out.get(a..b).ok_or_else(bug)?),
+                            seal,
                         });
-                        self.writes.push((at, bytes.clone(), from, to));
+                        self.writes.push((at, out, a, b));
                         data = data.saturating_add(n);
                         from = to;
                     }
                 }
             }
         }
-        let blocks = extent_tree_nodes(list.len())
+        let blocks = extent_tree_nodes(list.len(), o.node.object_nonce.is_some())
             .saturating_add(1)
             .saturating_add(data);
         self.lists.insert(o.node.id, list);
@@ -328,10 +351,11 @@ impl Commit {
         let mut node = o.node.clone();
         node.generation = self.generation;
         node.blocks = blocks;
-        let inline = node.size <= MAX_INLINE as u64;
+        let sealed = node.object_nonce.is_some();
+        let inline = node.size <= max_inline(sealed) as u64;
         let loaded;
         let body = match &o.body {
-            Body::Clean if o.removed => {
+            Body::Clean if o.removed && !matches!(o.node.content, NodeContent::Inline(_)) => {
                 let mut dead = Vec::new();
                 loaded = load_body(fs, &o.node, &mut dead, &mut self.budget)?;
                 for (start, n) in dead {
@@ -352,11 +376,13 @@ impl Commit {
                 let list = self.lists.remove(&id).unwrap_or_default();
                 node.content = if o.removed {
                     node.content
+                } else if let Some(stored) = self.inline.remove(&id) {
+                    NodeContent::Inline(stored)
                 } else if inline {
                     let mut data = vec![0u8; usize::try_from(node.size).map_err(|_| bug())?];
-                    read_exts(fs, id, &f.exts, 0, &mut data, &mut self.budget)?;
+                    read_exts(fs, &o.node, &f.exts, 0, &mut data, &mut self.budget)?;
                     NodeContent::Inline(data)
-                } else if list.len() <= MAX_NODE_EXTENTS {
+                } else if list.len() <= max_node_extents(sealed) {
                     NodeContent::Extents(list)
                 } else {
                     let generation = self.generation;
@@ -686,7 +712,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         }
         let r = self.commit();
         match r {
-            Ok(_) | Err(Error::NoSpace | Error::QuotaExceeded) => {}
+            // Sans aléa, rien n'est écrit (tout se scelle avant) : le
+            // volume reste en écriture, les modifications en attente.
+            Ok(_) | Err(Error::NoSpace | Error::QuotaExceeded | Error::NoEntropy) => {}
             Err(_) => {
                 self.read_only = true;
                 // Sans effet si la table des domaines est illisible :
@@ -701,7 +729,11 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// leur avait ajouté : une nouvelle tentative le recomptera.
     fn commit(&mut self) -> Result<SyncReport, Error> {
         let mut late = Vec::new();
-        let r = self.commit_with(&mut late);
+        // Le générateur sort du moteur le temps de la validation, et y
+        // revient quoi qu'il arrive.
+        let mut rng = self.rng.take();
+        let r = self.commit_with(&mut late, &mut rng);
+        self.rng = rng;
         if r.is_err() {
             for (domain, n) in late {
                 if let Some(d) = self.domains.get_mut(domain) {
@@ -712,7 +744,11 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         r
     }
 
-    fn commit_with(&mut self, added: &mut Vec<(usize, u64)>) -> Result<SyncReport, Error> {
+    fn commit_with(
+        &mut self,
+        added: &mut Vec<(usize, u64)>,
+        rng: &mut Option<Rng>,
+    ) -> Result<SyncReport, Error> {
         let sb = self.fs.sb;
         // La génération 2⁶⁴ − 1 est la dernière (5.4).
         let generation = sb.generation.checked_add(1).ok_or(Error::ReadOnly)?;
@@ -720,6 +756,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             generation,
             lists: BTreeMap::new(),
             writes: Vec::new(),
+            inline: BTreeMap::new(),
             leaves: BTreeMap::new(),
             plan: BTreeMap::new(),
             cursor: self.cursor,
@@ -732,7 +769,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         // plus, portés à l'usage de son domaine, dans sa limite.
         let mut blocks = BTreeMap::new();
         for (id, o) in self.dirty.iter().filter(|(id, _)| **id != OBJ_DOMAINS) {
-            let counted = c.place(&mut self.fs, o)?;
+            let counted = c.place(&mut self.fs, o, rng)?;
             let late = counted.saturating_sub(measure(o).blocks);
             let domain = usize::try_from(o.node.domain).map_err(|_| bug())?;
             if let (true, Some(d)) = (late > 0, self.domains.get_mut(domain)) {
@@ -749,7 +786,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         if let Some(table) = self.dirty.get(&OBJ_DOMAINS) {
             // La table se compte elle-même : coupée au point de changer de
             // forme, son propre usage serait faux.
-            let counted = c.place(&mut self.fs, table)?;
+            let counted = c.place(&mut self.fs, table, rng)?;
             if counted != measure(table).blocks {
                 return Err(Error::NoSpace);
             }
@@ -770,6 +807,8 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             // Les domaines comptent leurs objets (0.18.0) : dit dès la
             // première validation, un volume d'avant compris.
             ro_compat: sb.ro_compat | RO_COMPAT_OBJECT_COUNTS,
+            // Le chiffrement, posé par `activate` (0.19.0).
+            incompat: sb.incompat | self.incompat,
             generation,
             object_table,
             space_map,

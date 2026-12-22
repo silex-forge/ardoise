@@ -12,9 +12,14 @@ use crate::{
 pub const MAGIC: [u8; 8] = *b"ARDOISE\0";
 /// Version du format.
 pub const VERSION: u16 = 2;
-/// Fonctions incompatibles connues de ce lecteur (aucune en v2) : un bit
-/// inconnu interdit de monter le volume.
-pub const KNOWN_INCOMPAT: u32 = 0;
+/// Fonction incompatible 0 (0.19.0) : le volume porte la table des clés
+/// (objet 4) et peut porter des domaines chiffrés. Un lecteur qui l'ignore
+/// lirait du chiffré comme du clair, ou écrirait sans sceller : il ne
+/// monte pas.
+pub const INCOMPAT_ENCRYPTION: u32 = 1;
+/// Fonctions incompatibles connues de ce lecteur : un bit inconnu interdit
+/// de monter le volume.
+pub const KNOWN_INCOMPAT: u32 = INCOMPAT_ENCRYPTION;
 /// Fonction « lecture seule compatible » 0 (0.18.0) : chaque domaine
 /// autre que le système compte ses objets (fichiers et dossiers) dans son
 /// enregistrement, octets 40..56. Un écrivain qui l'ignore ne les tiendrait
@@ -35,6 +40,8 @@ const GENERATION_OFFSET: usize = 40;
 pub struct Superblock {
     /// Copie miroir (blocs N − 2, N − 1) plutôt que primaire (0, 1).
     pub mirror: bool,
+    /// Fonctions incompatibles (toutes connues : [`KNOWN_INCOMPAT`]).
+    pub incompat: u32,
     /// Fonctions « lecture seule compatible » (bits inconnus permis : le
     /// volume se lit, ne s'écrit pas).
     pub ro_compat: u32,
@@ -67,6 +74,12 @@ impl Superblock {
         (self.generation % 2) as u8
     }
 
+    /// Le volume porte la table des clés et peut chiffrer des domaines.
+    #[must_use]
+    pub const fn encrypted(&self) -> bool {
+        self.incompat & INCOMPAT_ENCRYPTION != 0
+    }
+
     /// Le volume porte une fonction que ce lecteur ne sait pas écrire.
     #[must_use]
     pub const fn read_only_features(&self) -> bool {
@@ -95,6 +108,9 @@ impl Superblock {
         }
         if self.generation == 0 {
             return Err(FormatError::BadGeneration);
+        }
+        if self.incompat & !KNOWN_INCOMPAT != 0 {
+            return Err(FormatError::UnknownFeatures);
         }
         if self.reserved_blocks > self.total_blocks / 2 {
             return Err(FormatError::BadReservedBlocks);
@@ -137,7 +153,7 @@ impl Superblock {
         w.u8(1)?;
         w.u16(0)?;
         w.u32(4096)?;
-        w.u32(0)?;
+        w.u32(self.incompat)?;
         w.u32(self.ro_compat)?;
         w.u32(self.compat)?;
         w.u64(self.total_blocks)?;
@@ -191,7 +207,8 @@ impl Superblock {
         if r.u32()? != 4096 {
             return Err(FormatError::BadBlockSize);
         }
-        if r.u32()? & !KNOWN_INCOMPAT != 0 {
+        let incompat = r.u32()?;
+        if incompat & !KNOWN_INCOMPAT != 0 {
             return Err(FormatError::UnknownFeatures);
         }
         let ro_compat = r.u32()?;
@@ -222,6 +239,7 @@ impl Superblock {
         }
         let s = Self {
             mirror: want_mirror,
+            incompat,
             ro_compat,
             compat,
             total_blocks,

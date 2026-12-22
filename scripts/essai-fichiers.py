@@ -4,7 +4,7 @@ client isolé, le témoin, qui tient la place de l'explorateur.
 
 Usage : essai-fichiers.py <partition de démarrage> <dossier de travail>
         [fichiers|mort|disque|disque-mort|disque-panique|disque-sale|disque-superbloc|
-         disque-inodes|partition|partition-etrangere|partition-autre-type|prive]
+         disque-inodes|partition|partition-etrangere|partition-autre-type|prive|chiffre]
 
 La partition vient de `scripts/services.sh fichiers` (avec
 `ardoised/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -58,6 +58,18 @@ partition d'essai porte un volume ext4 : refusée, sans une écriture.
 n'accorde rien, `ardoised` refuse. Après chaque variante, tout ce qui est
 hors de la partition est comparé à l'octet à ce qu'il était (et, pour les
 refus, la partition aussi).
+
+`chiffre` (partition de `scripts/services.sh chiffre`) : le chiffrement
+au repos, deux démarrages sur une partition vierge. Le témoin, client
+`prive` et client des clés, active le chiffrement : la partition est
+reformatée (chaque bloc remis à zéro), l'admission refaite ; il écrit
+dans son dossier privé, chiffré, un fichier en ligne et un fichier
+d'étendues, et éteint. Au second démarrage, verrouillé, la lecture et une
+mauvaise phrase sont refusées ; la phrase ouvre, les fichiers sont relus,
+la phrase est changée. Sur l'hôte : `ardoise check` sain, ni les deux
+fichiers, ni les phrases, ni l'accueil du volume d'avant dans l'image ;
+`ardoise cat --phrase` relit les deux fichiers avec la nouvelle phrase,
+et sans phrase les refuse.
 
 Ce que cela ne prouve pas : un disque réel (QEMU ne ment pas, et le pilote
 NVMe de Quartz n'a tourné sur aucune machine), que le cache d'un vrai
@@ -629,15 +641,113 @@ def private(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+# Le scénario `chiffre` : phrases d'essai (publiques) et contenu des
+# fichiers du témoin (`services/keys-witness`).
+CHIFFRE_PHRASE = b"phrase d'essai du scenario chiffre"
+CHIFFRE_NEW_PHRASE = b"nouvelle phrase d'essai du scenario"
+CHIFFRE_FILES = ((".reseau", 1, 600), ("grand.bin", 2, 20_000))
+
+
+def witness_byte(seed: int, i: int) -> int:
+    return (i * 197 + seed * 41 + (i >> 7)) % 251
+
+
+def encrypted(esp: pathlib.Path, work: pathlib.Path) -> int:
+    image = partition_image(work, "partition")
+    before = image.read_bytes()
+    lines = []
+    machine = partition_machine(esp, work / "demarrage-1", image)
+    try:
+        machine.refused = ["FAILED", *REFUSED_ALWAYS]
+        at = machine.expect(GRANTED).end()
+        at = machine.expect(r"^fs: blank partition formatted, generation 1$", at).end()
+        at = machine.expect(r"^fs: hardware random ready, private folders can be encrypted$", at).end()
+        at = machine.expect(r"^fs: serving 1 clients of the table, private folders under prive/$", at).end()
+        at = machine.expect(r"^witness: clear volume, activating encryption$", at).end()
+        start = time.monotonic()
+        at = machine.expect(r"^fs: volume reformatted encrypted, clients admitted again$", at).end()
+        at = machine.expect(r"^fs: serving 1 clients of the table, private folders under prive/$", at).end()
+        at = machine.expect(
+            r"^witness: activated, recovery key of 32 bytes received, not logged$", at).end()
+        activation = time.monotonic() - start
+        found = machine.expect(
+            r"^witness: private files written encrypted, synced generation (\d+)$", at)
+        machine.expect(r"^witness: powering off$", found.end())
+        wait_power_off(machine)
+        lines.append(f"démarrage 1 : vierge, formatée, chiffrement activé (partition reformatée, "
+                     f"admission refaite, {activation:.1f} s), deux fichiers privés validés "
+                     f"(génération {found[1]}), machine éteinte")
+    finally:
+        machine.close()
+    if outside(image.read_bytes()) != outside(before):
+        raise SystemExit("hors de la partition, le disque a changé (démarrage 1)")
+    machine = partition_machine(esp, work / "demarrage-2", image)
+    try:
+        machine.refused = ["FAILED", *REFUSED_ALWAYS]
+        at = machine.expect(GRANTED).end()
+        at = machine.expect(r"^fs: Ardoise volume mounted, generation \d+$", at).end()
+        for pattern in (r"^witness: locked, encrypted content refused$",
+                        r"^witness: wrong phrase and wrong recovery key refused$",
+                        r"^witness: unlocked by the phrase, both files identical$",
+                        r"^witness: phrase changed, old one refused, new one opens$",
+                        r"^witness: powering off$"):
+            at = machine.expect(pattern, at).end()
+        wait_power_off(machine)
+        lines.append("démarrage 2 : verrouillé, lecture et mauvais secrets refusés, la phrase "
+                     "ouvre, fichiers identiques, phrase changée (l'ancienne refusée)")
+    finally:
+        machine.close()
+    data = image.read_bytes()
+    if outside(data) != outside(before):
+        raise SystemExit("hors de la partition, le disque a changé (démarrage 2)")
+    log = machine.log() + "\n" + (work / "demarrage-1" / "serie.log").read_text(errors="replace")
+    for secret in (CHIFFRE_PHRASE, CHIFFRE_NEW_PHRASE):
+        if secret in data or secret.decode() in log:
+            raise SystemExit(f"phrase {secret!r} dans l'image ou au journal")
+    volume = work / "partition.img"
+    volume.write_bytes(data[PARTITION_FIRST * 512:(PARTITION_FIRST + PARTITION_SECTORS) * 512])
+    if b"Bienvenue dans Silex" in volume.read_bytes():
+        raise SystemExit("l'accueil du volume d'avant le chiffrement survit sur la partition")
+    tool = ardoise_tool()
+    checked = subprocess.run([tool, "check", volume], capture_output=True, text=True)
+    if checked.returncode not in (0, 3):
+        raise SystemExit(f"ardoise check : {checked.returncode}\n{checked.stdout}{checked.stderr}")
+    for name, seed, size in CHIFFRE_FILES:
+        want = bytes(witness_byte(seed, i) for i in range(size))
+        if want[:64] in data:
+            raise SystemExit(f"{name} en clair dans l'image")
+        path = f"prive/bureau/{name}"
+        locked = subprocess.run([tool, "cat", volume, path], capture_output=True, input=b"")
+        if locked.returncode != 2 or "verrouillé" not in locked.stderr.decode():
+            raise SystemExit(f"{name} lu sans phrase : {locked}")
+        got = subprocess.run([tool, "cat", volume, path, "--phrase"], capture_output=True,
+                             input=CHIFFRE_NEW_PHRASE + b"\n")
+        if got.returncode != 0 or got.stdout != want:
+            raise SystemExit(f"{name} relu sur l'hôte : différent ({got.returncode}, "
+                             f"{got.stderr.decode()})")
+    lines.append("sur l'hôte : ardoise check "
+                 + ("sain" if checked.returncode == 0 else "sain, superblocs dégradés")
+                 + ", ni fichiers ni phrases ni accueil d'avant dans l'image, fichiers refusés "
+                 "sans phrase et relus avec la nouvelle ; hors de la partition, "
+                 f"{len(outside(before))} octets inchangés")
+    print("essai-fichiers (chiffre) : " + " ; ".join(lines))
+    for line in log.splitlines():
+        if line.startswith(("fs: ", "witness: ")):
+            print("  " + line)
+    return 0
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "fichiers"
-    if variant not in ("fichiers", "mort", "sous-arbre", "prive", *DISKS, *PARTITIONS):
+    if variant not in ("fichiers", "mort", "sous-arbre", "prive", "chiffre", *DISKS, *PARTITIONS):
         raise SystemExit(f"variante inconnue : {variant}")
     if variant == "sous-arbre":
         return subtree(pathlib.Path(sys.argv[1]), work)
     if variant == "prive":
         return private(pathlib.Path(sys.argv[1]), work)
+    if variant == "chiffre":
+        return encrypted(pathlib.Path(sys.argv[1]), work)
     if variant in PARTITIONS:
         return partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant in DISKS:

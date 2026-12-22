@@ -1,0 +1,526 @@
+//! Les clés en écriture (0.19.0) : activer le chiffrement, changer de
+//! phrase, tourner la clé maîtresse, créer un domaine chiffré ; sceller ce
+//! que la validation écrit.
+//!
+//! Sous-module du moteur d'écriture (il en lit les champs privés). Activer,
+//! changer de phrase et tourner valident aussitôt, et n'admettent aucune
+//! modification en attente : une génération porte la table des clés et
+//! tout ce qu'elle scelle, ou rien.
+
+use alloc::boxed::Box;
+
+use ardoise_format::{
+    DomainKind, FIRST_USER_OBJECT, INCOMPAT_ENCRYPTION, KeySlot, KeyTable, OBJ_KEYS,
+    OBJECT_NONCE_LEN, Seal, SlotKind, positions,
+};
+use onyx_crypto::EntropySource;
+use onyx_crypto::Key32;
+
+use super::*;
+use crate::build::{BuildOptions, Dir, build};
+use crate::crypt::{self, Keyring, RECOVERY_KEY_LEN, Rng, Secret, draw, new_vmk, unwrap, wrap};
+
+/// Indice de l'emplacement de la phrase, puis de la clé de secours, dans
+/// une table neuve.
+const PHRASE_SLOT: usize = 0;
+const RECOVERY_SLOT: usize = 1;
+
+/// Un morceau prêt à écrire : tampon, plage, sceau s'il est chiffré.
+pub(crate) type Piece = (Rc<Vec<u8>>, usize, usize, Option<Seal>);
+
+/// Scelle, pour un fichier chiffré, le morceau `bytes[from..to]` (premier
+/// bloc logique `logical`) ; rend le tampon à écrire, sa plage et le sceau.
+/// Un fichier en clair passe tel quel.
+pub(crate) fn seal_piece<D: BlockDevice>(
+    fs: &Filesystem<D>,
+    rng: &mut Option<Rng>,
+    node: &ObjectNode,
+    logical: u32,
+    bytes: &Rc<Vec<u8>>,
+    from: usize,
+    to: usize,
+) -> Result<Piece, Error> {
+    let Some(place) = fs.place(node) else {
+        return Ok((bytes.clone(), from, to, None));
+    };
+    let keys = fs.keyring()?;
+    let rng = rng.as_mut().ok_or(Error::NoEntropy)?;
+    let mut buf = bytes.get(from..to).ok_or(Error::TooLarge)?.to_vec();
+    let seal = place.seal_extent(keys, rng, logical, &mut buf)?;
+    let len = buf.len();
+    Ok((Rc::new(buf), 0, len, Some(seal)))
+}
+
+/// Les données en ligne d'un fichier telles qu'elles s'écrivent : scellées
+/// s'il est chiffré.
+pub(crate) fn seal_inline<D: BlockDevice>(
+    fs: &Filesystem<D>,
+    rng: &mut Option<Rng>,
+    node: &ObjectNode,
+    plain: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    let Some(place) = fs.place(node) else {
+        return Ok(plain);
+    };
+    let rng = rng.as_mut().ok_or(Error::NoEntropy)?;
+    place.seal_inline(fs.keyring()?, rng, &plain)
+}
+
+/// Remplace chaque étendue validée du fichier `o` par son clair en
+/// mémoire : la validation le scellera sous les clés du moment.
+fn unseal_all<D: BlockDevice>(
+    fs: &Filesystem<D>,
+    o: &mut Obj,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    let Obj {
+        node, body, dead, ..
+    } = o;
+    let Body::File(f) = body else {
+        return Err(Error::NotAFile);
+    };
+    for e in &mut f.exts {
+        if let Ext::Old(x) = e {
+            let plain = fs.read_extent(x, node, budget)?;
+            dead.push((x.physical, u64::from(x.length)));
+            f.fresh = f.fresh.saturating_add(u64::from(x.length));
+            *e = Ext::New(x.logical, Rc::new(plain));
+        }
+    }
+    Ok(())
+}
+
+impl<D: BlockDeviceMut> FsWriter<D> {
+    /// Donne au moteur sa source d'aléa (nonces, clés, sels). Sans elle,
+    /// rien de chiffré ne s'écrit ([`Error::NoEntropy`]).
+    ///
+    /// # Errors
+    /// [`Error::NoEntropy`] si la source refuse dès le premier tirage.
+    pub fn set_entropy(&mut self, source: Box<dyn EntropySource>) -> Result<(), Error> {
+        self.rng = Some(crypt::rng(source)?);
+        Ok(())
+    }
+
+    /// Le domaine `domain` chiffre-t-il ?
+    pub(crate) fn encrypted_domain(&self, domain: u32) -> bool {
+        usize::try_from(domain)
+            .ok()
+            .and_then(|i| self.domains.get(i))
+            .is_some_and(Domain::encrypted)
+    }
+
+    /// Nonce d'un fichier neuf du domaine `domain` : aucun en clair ; tiré
+    /// de l'aléa, déverrouillé, dans un domaine chiffré.
+    pub(crate) fn new_object_nonce(
+        &mut self,
+        domain: u32,
+    ) -> Result<Option<[u8; OBJECT_NONCE_LEN]>, Error> {
+        if !self.encrypted_domain(domain) {
+            return Ok(None);
+        }
+        self.fs.keyring()?;
+        let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        crypt::object_nonce(rng).map(Some)
+    }
+
+    /// État du chiffrement du volume.
+    ///
+    /// # Errors
+    /// Table des clés illisible.
+    pub fn key_state(&self) -> Result<crate::KeyState, Error> {
+        self.fs.key_state()
+    }
+
+    /// Déverrouille le volume : voir [`Filesystem::unlock`]. Les domaines
+    /// chiffrés créés depuis la dernière validation reçoivent aussi leur
+    /// clé.
+    ///
+    /// # Errors
+    /// Celles de [`Filesystem::unlock`].
+    pub fn unlock(&mut self, secret: Secret<'_>) -> Result<(), Error> {
+        let table = self.fs.key_table()?.ok_or(Error::NotEncrypted)?;
+        let (version, vmk) = unwrap(&self.fs.sb.uuid, &table, secret)?;
+        let mut ring = Keyring::new(self.fs.sb.uuid, version, vmk);
+        self.derive(&mut ring)?;
+        self.fs.keys = Some(ring);
+        Ok(())
+    }
+
+    /// Reverrouille le volume ; les modifications en attente d'un fichier
+    /// chiffré ne pourraient plus se valider : refusé s'il y en a.
+    ///
+    /// # Errors
+    /// [`Error::NotEmpty`] si des modifications attendent.
+    pub fn lock(&mut self) -> Result<(), Error> {
+        if self.pending() {
+            return Err(Error::NotEmpty);
+        }
+        self.fs.lock();
+        Ok(())
+    }
+
+    /// Dérive dans `ring` la clé de chaque domaine chiffré, ceux en
+    /// attente compris.
+    fn derive(&self, ring: &mut Keyring) -> Result<(), Error> {
+        for (i, d) in self.domains.iter().enumerate() {
+            if !d.encrypted() {
+                continue;
+            }
+            if d.key_version != ring.version() {
+                return Err(corrupt(0, OBJ_DOMAINS)(FormatError::CipherMismatch));
+            }
+            ring.add_domain(u32::try_from(i).map_err(|_| Error::TooLarge)?, d)?;
+        }
+        Ok(())
+    }
+
+    /// Crée un domaine de quota chiffré vide ; rend son numéro. Ce qui y
+    /// sera créé sera chiffré sous sa clé. Verrouillé, le domaine se crée
+    /// (il ne porte que la version de la clé maîtresse) ; sa clé se dérive
+    /// au déverrouillage.
+    ///
+    /// # Errors
+    /// [`Error::NotEncrypted`] (volume en clair), et celles de
+    /// [`FsWriter::create_domain`].
+    pub fn create_encrypted_domain(
+        &mut self,
+        limit: u64,
+        user: u64,
+        application: u64,
+        kind: DomainKind,
+    ) -> Result<u32, Error> {
+        let table = self.fs.key_table()?.ok_or(Error::NotEncrypted)?;
+        let version = table.version().ok_or(Error::NotEncrypted)?;
+        let index = self.create_domain(limit, user, application, kind)?;
+        let i = usize::try_from(index).map_err(|_| Error::TooLarge)?;
+        let d = self.domains.get_mut(i).ok_or(Error::UnknownDomain)?;
+        d.cipher = ardoise_format::CIPHER_XCHACHA20_POLY1305;
+        d.key_version = version;
+        let d = *d;
+        if let Some(ring) = self.fs.keys.as_mut() {
+            ring.add_domain(index, &d)?;
+        }
+        Ok(index)
+    }
+
+    /// Active le chiffrement d'un volume en clair : clé maîtresse neuve,
+    /// un emplacement pour la phrase, un pour la clé de secours, tirée de
+    /// l'aléa et rendue **une seule fois** ; le volume reste déverrouillé.
+    /// Valide aussitôt. Ce qui existait reste en clair : on active un
+    /// volume neuf (le serveur reformate la partition d'abord), puis les
+    /// domaines privés se créent chiffrés.
+    ///
+    /// # Errors
+    /// [`Error::Exists`] (déjà chiffré), [`Error::NotEmpty`]
+    /// (modifications en attente), [`Error::BadSecret`] (phrase vide),
+    /// [`Error::NoEntropy`], et celles de [`FsWriter::sync`].
+    pub fn activate(&mut self, phrase: &[u8]) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
+        if self.fs.sb.encrypted() {
+            return Err(Error::Exists);
+        }
+        self.quiet()?;
+        let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        let version = 1;
+        let vmk = new_vmk(rng)?;
+        let recovery = draw::<RECOVERY_KEY_LEN>(rng)?;
+        let table = self.fresh_table(version, &vmk, phrase, &recovery)?;
+        let r = self.put_table(&table, true).and_then(|()| {
+            self.incompat = INCOMPAT_ENCRYPTION;
+            self.sync()
+        });
+        self.incompat = 0;
+        if let Err(e) = r {
+            self.discard()?;
+            return Err(e);
+        }
+        self.fs.keys = Some(Keyring::new(self.fs.sb.uuid, version, vmk));
+        Ok(recovery)
+    }
+
+    /// Reformate le périphérique en volume **neuf** (UUID tiré de l'aléa,
+    /// réserve par défaut, heure `time`) puis l'active ([`Self::activate`]) :
+    /// tout ce que tenait le volume est perdu, modifications en attente
+    /// comprises, et chaque bloc du périphérique est remis à zéro avant
+    /// la construction (un temps proportionnel à sa taille). C'est ce que
+    /// fait le serveur à l'activation (décision du 2026-12-22 : la
+    /// partition d'essai est reformatée, pas convertie).
+    /// Passé le début de l'écriture, un échec laisse le moteur en lecture
+    /// seule : l'ancien volume n'est plus, le nouveau n'est pas sûr.
+    ///
+    /// # Errors
+    /// [`Error::ReadOnly`], [`Error::BadSecret`] (phrase vide),
+    /// [`Error::NoEntropy`], [`Error::Io`] (construction refusée), et
+    /// celles de [`Self::activate`].
+    pub fn reformat_encrypted(
+        &mut self,
+        phrase: &[u8],
+        time: u64,
+    ) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if phrase.is_empty() {
+            return Err(Error::BadSecret);
+        }
+        let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        let opts = BuildOptions {
+            total_blocks: self.fs.dev.block_count(),
+            uuid: draw::<16>(rng)?,
+            time,
+            reserved_blocks: None,
+        };
+        self.read_only = true;
+        // Les superblocs de l'ancien volume d'abord : la construction n'en
+        // écrit que deux, et une génération plus haute l'emporterait.
+        for at in positions(opts.total_blocks) {
+            self.fs
+                .dev
+                .write_block(at, &[0; BLOCK_SIZE])
+                .map_err(|_| Error::Io)?;
+        }
+        self.fs.dev.flush().map_err(|_| Error::Io)?;
+        // Puis tout le reste : ce que l'ancien volume tenait en clair
+        // (fichiers, versions remplacées, blocs libérés) ne survit pas sur
+        // la partition. Coupé ici, le volume n'a plus de superbloc : vierge,
+        // il est reformaté au montage suivant. Une mémoire flash peut garder
+        // des copies anciennes hors d'atteinte de l'hôte.
+        for at in 0..opts.total_blocks {
+            self.fs
+                .dev
+                .write_block(at, &[0; BLOCK_SIZE])
+                .map_err(|_| Error::Io)?;
+        }
+        self.fs.dev.flush().map_err(|_| Error::Io)?;
+        build(&mut self.fs.dev, &Dir::default(), &opts).map_err(|_| Error::Io)?;
+        let (sb, report) = Filesystem::find(&self.fs.dev)?;
+        self.fs.sb = sb;
+        self.fs.report = report;
+        self.fs.keys = None;
+        self.domains = self.fs.load_domains()?;
+        self.committed_domains = self.domains.len();
+        self.dirty.clear();
+        self.dirty_domains.clear();
+        self.guarded.clear();
+        self.next_object = sb.next_object;
+        self.clock = time.max(sb.commit_time);
+        self.cursor = 2;
+        self.gross = 0;
+        self.mem = 0;
+        self.read_only = false;
+        self.activate(phrase)
+    }
+
+    /// Change la phrase : l'emplacement que `current` ouvre reçoit la
+    /// clé maîtresse sous `new`. La clé de secours ne change pas. Valide
+    /// aussitôt.
+    ///
+    /// # Errors
+    /// [`Error::NotEncrypted`], [`Error::BadSecret`] (`current` n'ouvre
+    /// rien, ou `new` vide), [`Error::NotEmpty`], [`Error::NoEntropy`], et
+    /// celles de [`FsWriter::sync`].
+    pub fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Error> {
+        let mut table = self.fs.key_table()?.ok_or(Error::NotEncrypted)?;
+        self.quiet()?;
+        let uuid = self.fs.sb.uuid;
+        let (index, version, vmk) = phrase_slot(&uuid, &table, current)?;
+        let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        let slot = wrap(&uuid, index, version, &vmk, Secret::Passphrase(new), rng)?;
+        // L'emplacement neuf est vérifié par une ouverture avant d'être
+        // écrit : une phrase qui n'ouvrirait rien ne remplace pas l'autre.
+        let mut one = KeyTable::default();
+        put_slot(&mut one, index, slot);
+        let (_, _, check) = phrase_slot(&uuid, &one, new)?;
+        if check.expose() != vmk.expose() {
+            return Err(Error::BadSecret);
+        }
+        put_slot(&mut table, index, slot);
+        self.write_table(&table)
+    }
+
+    /// Tourne la clé maîtresse : clé neuve (version suivante), table neuve
+    /// (phrase `new`, clé de secours neuve, rendue une seule fois), et
+    /// chaque fichier chiffré relu puis rescellé, le tout en **une**
+    /// génération ; un refus (mémoire en attente, place, quota) n'écrit
+    /// rien et garde les anciennes clés. Le volume reste déverrouillé.
+    ///
+    /// # Errors
+    /// [`Error::NotEncrypted`], [`Error::BadSecret`], [`Error::NotEmpty`],
+    /// [`Error::NoEntropy`], [`Error::PendingLimit`], [`Error::NoSpace`],
+    /// et celles de [`FsWriter::sync`].
+    pub fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
+        let table = self.fs.key_table()?.ok_or(Error::NotEncrypted)?;
+        self.quiet()?;
+        let uuid = self.fs.sb.uuid;
+        let (old, vmk) = unwrap(&uuid, &table, Secret::Passphrase(current))?;
+        let mut ring = Keyring::new(uuid, old, vmk);
+        self.derive(&mut ring)?;
+        let version = old.checked_add(1).ok_or(Error::TooLarge)?;
+        let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        let vmk = new_vmk(rng)?;
+        let recovery = draw::<RECOVERY_KEY_LEN>(rng)?;
+        let fresh = self.fresh_table(version, &vmk, new, &recovery)?;
+        let previous = self.fs.keys.replace(ring);
+        let r = self.rekey(version, vmk, &fresh);
+        if let Err(e) = r {
+            self.fs.keys = previous;
+            self.discard()?;
+            return Err(e);
+        }
+        Ok(recovery)
+    }
+
+    /// Relit en clair chaque fichier chiffré sous les anciennes clés, passe
+    /// les domaines à `version`, prend les clés neuves, écrit la table et
+    /// valide.
+    fn rekey(&mut self, version: u32, vmk: Key32, table: &KeyTable) -> Result<(), Error> {
+        let budget = &mut Budget::new(u64::MAX);
+        self.atomically(|w| {
+            for id in FIRST_USER_OBJECT..w.next_object {
+                let node = match w.fs.node_any(id, budget) {
+                    Ok(n) => n,
+                    Err(Error::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                if node.object_nonce.is_some() {
+                    w.edit(id, Class::Grow, budget, unseal_all)?;
+                }
+            }
+            Ok(())
+        })?;
+        for (i, d) in self.domains.iter_mut().enumerate() {
+            if d.encrypted() {
+                d.key_version = version;
+                self.dirty_domains.insert(i);
+            }
+        }
+        let mut ring = Keyring::new(self.fs.sb.uuid, version, vmk);
+        self.derive(&mut ring)?;
+        self.fs.keys = Some(ring);
+        self.put_table(table, false)?;
+        self.sync().map(|_| ())
+    }
+
+    /// Table neuve : la phrase en 0, la clé de secours en 1.
+    fn fresh_table(
+        &mut self,
+        version: u32,
+        vmk: &Key32,
+        phrase: &[u8],
+        recovery: &[u8; RECOVERY_KEY_LEN],
+    ) -> Result<KeyTable, Error> {
+        let uuid = self.fs.sb.uuid;
+        let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        let mut table = KeyTable::default();
+        let p = wrap(
+            &uuid,
+            PHRASE_SLOT,
+            version,
+            vmk,
+            Secret::Passphrase(phrase),
+            rng,
+        )?;
+        let r = wrap(
+            &uuid,
+            RECOVERY_SLOT,
+            version,
+            vmk,
+            Secret::Recovery(recovery),
+            rng,
+        )?;
+        put_slot(&mut table, PHRASE_SLOT, p);
+        put_slot(&mut table, RECOVERY_SLOT, r);
+        Ok(table)
+    }
+
+    /// Écrit la table des clés et valide ; abandonne tout sur un refus.
+    fn write_table(&mut self, table: &KeyTable) -> Result<(), Error> {
+        let r = self
+            .put_table(table, false)
+            .and_then(|()| self.sync().map(|_| ()));
+        if r.is_err() {
+            self.discard()?;
+        }
+        r
+    }
+
+    /// Écrit `table` dans l'objet 4, créé d'abord si `create`.
+    fn put_table(&mut self, table: &KeyTable, create: bool) -> Result<(), Error> {
+        let bytes = table.encode()?;
+        self.atomically(|w| {
+            if create {
+                w.new_key_object()?;
+            }
+            w.file_set(OBJ_KEYS, None, Some((0, &bytes)), &mut Budget::new(64))
+        })
+    }
+
+    /// Crée la table des clés (objet 4), vide, dans le domaine système.
+    fn new_key_object(&mut self) -> Result<(), Error> {
+        let node = ObjectNode {
+            id: OBJ_KEYS,
+            generation: 0,
+            kind: ObjectKind::KeyTable,
+            domain: 0,
+            size: 0,
+            created: self.clock,
+            modified: self.clock,
+            parent: 0,
+            blocks: 1,
+            object_nonce: None,
+            content: NodeContent::Inline(Vec::new()),
+        };
+        self.log(OBJ_KEYS);
+        self.dirty.insert(
+            OBJ_KEYS,
+            Obj {
+                node,
+                old: None,
+                removed: false,
+                body: Body::File(FileBody::default()),
+                dead: Vec::new(),
+            },
+        );
+        self.admit(OBJ_KEYS, Counts::default(), Class::Grow)
+    }
+
+    /// Les opérations sur les clés valident seules : rien ne doit attendre.
+    fn quiet(&self) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if self.pending() {
+            return Err(Error::NotEmpty);
+        }
+        Ok(())
+    }
+}
+
+/// Pose `slot` à l'indice `index` de `table`.
+fn put_slot(table: &mut KeyTable, index: usize, slot: KeySlot) {
+    if let Some(s) = table.slots.get_mut(index) {
+        *s = Some(slot);
+    }
+}
+
+/// L'emplacement de phrase que `phrase` ouvre : son indice, la version et
+/// la clé maîtresse.
+fn phrase_slot(
+    uuid: &[u8; 16],
+    table: &KeyTable,
+    phrase: &[u8],
+) -> Result<(usize, u32, Key32), Error> {
+    for (i, slot) in table.slots.iter().enumerate() {
+        let Some(s) = slot else { continue };
+        if !matches!(s.kind, SlotKind::Passphrase { .. }) {
+            continue;
+        }
+        let mut one = KeyTable::default();
+        put_slot(&mut one, i, *s);
+        match unwrap(uuid, &one, Secret::Passphrase(phrase)) {
+            Ok((version, vmk)) => return Ok((i, version, vmk)),
+            Err(Error::BadSecret) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::BadSecret)
+}

@@ -122,6 +122,7 @@ fn pointer_check_bounds() {
 
 fn ext(logical: u32, length: u16, physical: u64) -> Extent {
     Extent {
+        seal: None,
         logical,
         length,
         physical,
@@ -133,7 +134,7 @@ fn ext(logical: u32, length: u16, physical: u64) -> Extent {
 #[test]
 fn extent_round_trip_and_layout() {
     let e = ext(7, 16, 40);
-    let b = e.encode();
+    let b = e.encode().unwrap();
     assert_eq!(&b[0..4], &7u32.to_le_bytes());
     assert_eq!(&b[4..6], &16u16.to_le_bytes());
     assert_eq!(&b[6..8], &[0, 0]);
@@ -146,15 +147,15 @@ fn extent_round_trip_and_layout() {
 #[test]
 fn extent_length_bounds_flags_and_high_sum() {
     for (len, ok) in [(0u16, false), (1, true), (16, true), (17, false)] {
-        let b = ext(0, 1, 10).encode();
+        let b = ext(0, 1, 10).encode().unwrap();
         let mut b2 = b;
         b2[4..6].copy_from_slice(&len.to_le_bytes());
         assert_eq!(Extent::decode(&b2).is_ok(), ok, "longueur {len}");
     }
-    let mut b = ext(0, 1, 10).encode();
+    let mut b = ext(0, 1, 10).encode().unwrap();
     b[6] = 1;
     assert_eq!(Extent::decode(&b), Err(FormatError::BadExtent));
-    let mut b = ext(0, 1, 10).encode();
+    let mut b = ext(0, 1, 10).encode().unwrap();
     b[28] = 1;
     assert_eq!(Extent::decode(&b), Err(FormatError::BadChecksumHigh));
 }
@@ -185,6 +186,8 @@ fn extent_check_against_volume() {
 #[test]
 fn domain_round_trip_layout_and_rules() {
     let d = Domain {
+        cipher: 0,
+        key_version: 0,
         limit: 100,
         usage: 100,
         user: 42,
@@ -224,11 +227,14 @@ fn domain_round_trip_layout_and_rules() {
     let mut b2 = b;
     b2[32] = 5;
     assert_eq!(Domain::decode(&b2), Err(FormatError::BadDomainKind));
-    // Chiffrement : algorithme et emplacement de clé ; seul « aucun » est
-    // connu.
-    for i in [33usize, 36, 39] {
+    // Chiffrement (0.19.0) : algorithme 1 connu, toute version ; sans
+    // algorithme, pas de version ; algorithme 2 inconnu.
+    let mut b2 = b;
+    b2[33] = 1;
+    assert!(Domain::decode(&b2).unwrap().encrypted());
+    for (i, v) in [(33usize, 2u8), (36, 1), (39, 1)] {
         let mut b2 = b;
-        b2[i] = 1;
+        b2[i] = v;
         assert_eq!(
             Domain::decode(&b2),
             Err(FormatError::UnknownCipher),
@@ -273,6 +279,8 @@ fn names() {
 #[test]
 fn domain_zero_is_the_system_and_only_it() {
     let system = Domain {
+        cipher: 0,
+        key_version: 0,
         limit: u64::MAX,
         usage: 3,
         user: 0,
@@ -314,6 +322,8 @@ fn domain_zero_is_the_system_and_only_it() {
         );
     }
     let app = Domain {
+        cipher: 0,
+        key_version: 0,
         limit: 10,
         usage: 0,
         user: 1000,

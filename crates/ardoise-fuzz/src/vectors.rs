@@ -129,6 +129,11 @@ fn walk<D: BlockDevice>(
                 if st.size > fs.superblock().total_blocks * 4096 {
                     return Err(Error::WorkLimit);
                 }
+                // Scellé et sans clé : listé sans son contenu.
+                if st.size > 0 && fs.read_at(e.object, 0, &mut [0; 1], b) == Err(Error::Locked) {
+                    out.push_str(&format!("{path}\tf\t{}\tchiffre\n", st.size));
+                    continue;
+                }
                 let mut buf = vec![0u8; size];
                 let mut done = 0;
                 while let Some(rest) = buf.get_mut(done..).filter(|r| !r.is_empty()) {

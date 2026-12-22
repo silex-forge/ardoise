@@ -10,12 +10,14 @@ use alloc::vec::Vec;
 
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
-    BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Extent, ExtentNode,
-    FIRST_USER_OBJECT, FormatError, MIN_VOLUME_BLOCKS, NodeContent, NodeHeader, OBJ_ROOT,
-    ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, Superblock, Volume, blocks_for, check_bitmap,
-    check_radix, radix_capacity, radix_digit, radix_entry, validate_name,
+    BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DOMAIN_SIZE, DirEntry, DirNode, Domain, Extent,
+    ExtentNode, FIRST_USER_OBJECT, FormatError, MAX_DOMAINS, MIN_VOLUME_BLOCKS, NodeContent,
+    NodeHeader, OBJ_DOMAINS, OBJ_ROOT, ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, Superblock,
+    Volume, blocks_for, check_bitmap, check_radix, radix_capacity, radix_digit, radix_entry,
+    validate_domains, validate_name,
 };
 
+use crate::crypt::Keyring;
 use crate::{BlockDevice, Budget, Error};
 
 /// Une copie lue du superbloc : son état, et son contenu s'il est valide.
@@ -87,6 +89,8 @@ pub struct Filesystem<D> {
     pub(crate) dev: D,
     pub(crate) sb: Superblock,
     pub(crate) report: MountReport,
+    /// Clés du volume, après `unlock` (0.19.0).
+    pub(crate) keys: Option<Keyring>,
 }
 
 /// Fabrique l'erreur `Corrupted` d'un bloc et d'un objet.
@@ -116,6 +120,17 @@ impl<D: BlockDevice> Filesystem<D> {
     /// d'une autre version ou à fonction incompatible inconnue fait refuser
     /// tout le volume ([`Error::Unsupported`]).
     pub fn mount(dev: D) -> Result<Self, Error> {
+        let (sb, report) = Self::find(&dev)?;
+        Ok(Self {
+            dev,
+            sb,
+            keys: None,
+            report,
+        })
+    }
+
+    /// Le superbloc à monter sur `dev`, et ce qu'en disent les copies.
+    pub(crate) fn find(dev: &D) -> Result<(Superblock, MountReport), Error> {
         let n = dev.block_count();
         if n < MIN_VOLUME_BLOCKS {
             return Err(Error::NoValidSuperblock);
@@ -176,14 +191,35 @@ impl<D: BlockDevice> Filesystem<D> {
         // donc la somme) : on compare leurs contenus décodés.
         let differ = |a: Option<Superblock>, b: Option<Superblock>| matches!((a, b), (Some(x), Some(y)) if Superblock { mirror: false, ..x } != Superblock { mirror: false, ..y });
         let disagreement = differ(d0, e0) || differ(d1, e1);
-        Ok(Self {
-            dev,
+        Ok((
             sb,
-            report: MountReport {
+            MountReport {
                 copies: [p0, p1, m0, m1],
                 disagreement,
             },
-        })
+        ))
+    }
+
+    /// La table des domaines, vérifiée.
+    pub(crate) fn load_domains(&self) -> Result<Vec<Domain>, Error> {
+        let budget = &mut Budget::new(8192);
+        let node = self.node_any(OBJ_DOMAINS, budget)?;
+        let bad = corrupt(0, OBJ_DOMAINS);
+        // Borne vérifiée avant d'allouer : 32 768 domaines de 128 octets.
+        let size = usize::try_from(node.size)
+            .ok()
+            .filter(|s| *s as u64 <= MAX_DOMAINS.saturating_mul(DOMAIN_SIZE as u64))
+            .ok_or_else(|| bad(FormatError::BadSize))?;
+        let mut buf = vec![0u8; size];
+        self.read_content(&node, 0, &mut buf, budget)?;
+        let list = buf
+            .chunks_exact(DOMAIN_SIZE)
+            .filter_map(|c| c.first_chunk::<DOMAIN_SIZE>())
+            .map(Domain::decode)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(&bad)?;
+        validate_domains(&list).map_err(&bad)?;
+        Ok(list)
     }
 
     /// Superbloc monté.
@@ -429,8 +465,21 @@ impl<D: BlockDevice> Filesystem<D> {
             return Ok(0);
         };
         let end = offset.saturating_add(len as u64);
+        // Scellé et sans clé : refusé avant toute lecture, quel que soit
+        // le rangement (liste ou arbre).
+        if node.object_nonce.is_some() && len > 0 {
+            self.keyring()?;
+        }
+        let opened;
         match &node.content {
-            NodeContent::Inline(data) => {
+            NodeContent::Inline(stored) => {
+                let data = match self.place(node) {
+                    Some(place) => {
+                        opened = place.open_inline(self.keyring()?, stored)?;
+                        &opened
+                    }
+                    None => stored,
+                };
                 let start = usize::try_from(offset).map_err(|_| Error::NotFound)?;
                 let src = start
                     .checked_add(len)
@@ -452,7 +501,7 @@ impl<D: BlockDevice> Filesystem<D> {
             if e_start >= end {
                 break;
             }
-            let data = self.read_extent(&e, node.id, budget)?;
+            let data = self.read_extent(&e, node, budget)?;
             let from = e_start.max(offset);
             let to = e.logical_end().saturating_mul(BLOCK_SIZE_U64).min(end);
             copy_range(&data, e_start, from, to, out, offset);
@@ -542,8 +591,31 @@ impl<D: BlockDevice> Filesystem<D> {
         }
     }
 
-    /// Lit une étendue entière et vérifie sa somme.
+    /// Lit une étendue entière du fichier `node`, vérifie sa somme et,
+    /// si le fichier est chiffré, l'authentifie et la déchiffre.
     pub(crate) fn read_extent(
+        &self,
+        e: &Extent,
+        node: &ObjectNode,
+        budget: &mut Budget,
+    ) -> Result<Vec<u8>, Error> {
+        let place = self.place(node);
+        let keys = match place {
+            Some(_) => Some(self.keyring()?),
+            None => None,
+        };
+        let mut data = self.read_raw_extent(e, node.id, budget)?;
+        match (place, keys, &e.seal) {
+            (None, _, None) => {}
+            (Some(p), Some(k), Some(seal)) => p.open_extent(k, seal, e.logical, &mut data)?,
+            _ => return Err(corrupt(e.physical, node.id)(FormatError::CipherMismatch)),
+        }
+        Ok(data)
+    }
+
+    /// Lit une étendue entière telle qu'elle est écrite et vérifie sa
+    /// somme (le chiffré, pour une étendue scellée).
+    pub(crate) fn read_raw_extent(
         &self,
         e: &Extent,
         object: u64,

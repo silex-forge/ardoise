@@ -1,7 +1,8 @@
 # Ardoise : système de fichiers de Silex.
 # Les bibliothèques sont pures (`no_std` + `alloc`, sans `unsafe`) et
 # testées sur l'hôte. Aucune dépendance tierce, ni à l'exécution ni pour
-# les tests, hors des briques de Grès, communes à Silex ; seule exception,
+# les tests, hors des briques de Grès et d'Onyx (cryptographie, 0.19.0),
+# communes à Silex, et de ce qu'Onyx épingle ; seule exception,
 # sous la fonctionnalité `rustc-dep-of-std` d'`ardoise-proto` :
 # `rustc-std-workspace-core`, la crate vide du projet Rust que la
 # construction de `std` remplace par son `core`.
@@ -24,13 +25,17 @@ members = [
 ]
 
 # Grès : les briques communes de Silex, à une version publiée (tag).
+# Onyx 0.17.0 (depuis Ardoise 0.19.0) : la couche cryptographique de
+# Silex, seule source de cryptographie d'Ardoise, à une révision exacte ;
+# ses familles `aead`, `kdf`, `password` et `random` seulement.
 [workspace.dependencies]
+onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "a7dd424de2c1ac3245f231a42db2684dde78e072", default-features = false, features = ["aead", "kdf", "password", "random"] }
 gres-crc32 = { git = "https://github.com/silex-forge/gres", tag = "v0.4.1" }
 gres-essai = { git = "https://github.com/silex-forge/gres", tag = "v0.4.1" }
 gres-gpt = { git = "https://github.com/silex-forge/gres", tag = "v0.4.1" }
 
 [workspace.package]
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/ardoise"
@@ -71,6 +76,11 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.ardoise-sim]
+opt-level = 3
+
+# Onyx et ses dépendances (0.19.0) : Argon2id à 64 Mio et le chiffrement
+# des étendues, optimisés, gardent les essais de clés courts.
+[profile.dev.package."*"]
 opt-level = 3
 
 [profile.release]

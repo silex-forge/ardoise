@@ -26,6 +26,15 @@
 //! `prive` dans son propre compte, à la place gardée, et `home` avec les
 //! dossiers privés des clients `partage` dans un compte commun. Au-delà,
 //! [`Status::QuotaExceeded`], sans effet.
+//!
+//! **Clés** (0.19.0) : seul le client des clés de la table (`+cles`) active
+//! le chiffrement, déverrouille, change la phrase et tourne la clé
+//! maîtresse ; tout autre appelant, et toute poignée dérivée, reçoit
+//! [`Status::Denied`]. Sur un volume chiffré, le compte de chaque client
+//! `prive` est chiffré. Activer reformate le volume : tous les droits,
+//! poignées et dossiers privés sont oubliés, et le processus du service
+//! refait l'admission ([`Server::take_reformatted`]). Aucun secret ne
+//! s'affiche ni ne se garde ici.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -38,8 +47,8 @@ mod ext4;
 use alloc::vec::Vec;
 
 use ardoise_proto::{
-    DATA_MAX, HANDLES_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, REPLACE_SUFFIX, Reply,
-    Request, Status, Words, components, split_last, valid_name,
+    DATA_MAX, HANDLES_MAX, Handle, KeyState, Kind, Metadata, NAME_MAX, OpenFlags, RECOVERY_LEN,
+    REPLACE_SUFFIX, Reply, Request, Status, Words, components, split_last, valid_name,
 };
 
 pub use ardoise::{ArdoiseVolume, REQUEST_BUDGET};
@@ -187,6 +196,59 @@ pub trait Volume {
         let _ = (dirs, quota, guard, taken, now);
         Err(Status::Unsupported)
     }
+
+    /// L'état du chiffrement ; un volume qui ne chiffre pas est en clair.
+    ///
+    /// # Errors
+    /// Le refus du volume.
+    fn key_state(&mut self) -> Result<KeyState, Status> {
+        Ok(KeyState::Clear)
+    }
+
+    /// Reformate en volume neuf et chiffré sous `phrase` ; rend la clé de
+    /// secours.
+    ///
+    /// # Errors
+    /// [`Status::Unsupported`], ou le refus du volume.
+    fn activate(&mut self, phrase: &[u8], now: u64) -> Result<[u8; RECOVERY_LEN], Status> {
+        let _ = (phrase, now);
+        Err(Status::Unsupported)
+    }
+
+    /// Déverrouille par la phrase, ou par la clé de secours si `recovery`.
+    ///
+    /// # Errors
+    /// [`Status::Unsupported`], [`Status::BadSecret`]…
+    fn unlock(&mut self, recovery: bool, secret: &[u8]) -> Result<(), Status> {
+        let _ = (recovery, secret);
+        Err(Status::Unsupported)
+    }
+
+    /// Change la phrase.
+    ///
+    /// # Errors
+    /// [`Status::Unsupported`], [`Status::BadSecret`]…
+    fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Status> {
+        let _ = (current, new);
+        Err(Status::Unsupported)
+    }
+
+    /// Tourne la clé maîtresse ; rend la clé de secours neuve.
+    ///
+    /// # Errors
+    /// [`Status::Unsupported`], [`Status::BadSecret`]…
+    fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<[u8; RECOVERY_LEN], Status> {
+        let _ = (current, new);
+        Err(Status::Unsupported)
+    }
+
+    /// Reverrouille.
+    ///
+    /// # Errors
+    /// [`Status::Unsupported`], [`Status::NotEmpty`]…
+    fn lock(&mut self) -> Result<(), Status> {
+        Err(Status::Unsupported)
+    }
 }
 
 /// Un compte du volume, tel que l'a laissé [`Volume::account`].
@@ -286,6 +348,10 @@ pub struct Server<V> {
     given: Option<u64>,
     /// Étiquettes à révoquer partout.
     revoked: Vec<u64>,
+    /// Le client des clés (`+cles`), s'il y en a un.
+    keys: Option<u64>,
+    /// Le volume vient d'être reformaté : l'admission est à refaire.
+    reformatted: bool,
 }
 
 /// Numéros d'ouverture : 24 bits, jamais 0.
@@ -307,6 +373,90 @@ impl<V: Volume> Server<V> {
             last_derived: 0,
             given: None,
             revoked: Vec::new(),
+            keys: None,
+            reformatted: false,
+        }
+    }
+
+    /// Le volume a-t-il été reformaté (activation du chiffrement) depuis
+    /// le dernier appel ? Alors droits, poignées et dossiers privés sont
+    /// oubliés (les poignées dérivées sont à révoquer) : au processus du
+    /// service de refaire l'admission avant de servir à nouveau.
+    pub const fn take_reformatted(&mut self) -> bool {
+        core::mem::replace(&mut self.reformatted, false)
+    }
+
+    /// Oublie tout ce qui désignait l'ancien volume ; le client des clés
+    /// le reste.
+    fn reset(&mut self) {
+        self.grants.clear();
+        self.private.clear();
+        self.others = None;
+        self.sessions.clear();
+        let tags: Vec<u64> = self.derived.iter().map(|d| d.tag).collect();
+        self.derived.clear();
+        self.revoked.extend(tags);
+        self.reformatted = true;
+    }
+
+    /// Les demandes de clés, réservées au client des clés.
+    fn keys<'b>(
+        &mut self,
+        caller: u64,
+        request: &Request<'_>,
+        now: u64,
+        scratch: &'b mut [u8; DATA_MAX],
+    ) -> Result<Reply<'b>, Status> {
+        if caller & DERIVED != 0 || self.keys != Some(caller) {
+            return Err(Status::Denied);
+        }
+        let recovery = |scratch: &'b mut [u8; DATA_MAX], key: [u8; RECOVERY_LEN]| {
+            let out = scratch.get_mut(..RECOVERY_LEN).ok_or(Status::Io)?;
+            out.copy_from_slice(&key);
+            Ok(Reply::Data(out))
+        };
+        match *request {
+            Request::KeyState => {
+                let out = scratch.get_mut(..1).ok_or(Status::Io)?;
+                out.fill(self.volume.key_state()?.code());
+                Ok(Reply::Data(out))
+            }
+            Request::Activate { phrase } => {
+                // Déjà chiffré : refusé sans rien oublier.
+                if self.volume.key_state()? != KeyState::Clear {
+                    return Err(Status::Exists);
+                }
+                let key = self.volume.activate(phrase.0, now);
+                // Reformaté, ou coupé en route (le volume reste alors en
+                // lecture seule) : plus rien de l'ancien volume ne se sert
+                // sans refaire l'admission.
+                if key.is_ok() || self.volume.key_state() != Ok(KeyState::Clear) {
+                    self.reset();
+                }
+                let key = key?;
+                // Le volume neuf est vide : l'espace partagé y est refait,
+                // durable avant que la clé de secours ne soit rendue.
+                let root = self.volume.root();
+                self.volume.create(root, SHARED_DIR, Kind::Directory, now)?;
+                self.volume.sync()?;
+                recovery(scratch, key)
+            }
+            Request::Unlock { recovery, secret } => {
+                self.volume.unlock(recovery, secret.0)?;
+                Ok(Reply::Done)
+            }
+            Request::ChangePassphrase { current, new } => {
+                self.volume.change_passphrase(current.0, new.0)?;
+                Ok(Reply::Done)
+            }
+            Request::Rotate { current, new } => {
+                recovery(scratch, self.volume.rotate(current.0, new.0)?)
+            }
+            Request::Lock => {
+                self.volume.lock()?;
+                Ok(Reply::Done)
+            }
+            _ => Err(Status::BadRequest),
         }
     }
 
@@ -465,6 +615,9 @@ impl<V: Volume> Server<V> {
         self.private
             .retain(|(caller, _)| *caller != admission.caller);
         self.private.push((admission.caller, dir));
+        if admission.keys {
+            self.keys = Some(admission.caller);
+        }
         Ok(())
     }
 
@@ -697,6 +850,17 @@ impl<V: Volume> Server<V> {
         now: u64,
         scratch: &'b mut [u8; DATA_MAX],
     ) -> Result<Reply<'b>, Status> {
+        if matches!(
+            request,
+            Request::KeyState
+                | Request::Activate { .. }
+                | Request::Unlock { .. }
+                | Request::ChangePassphrase { .. }
+                | Request::Rotate { .. }
+                | Request::Lock
+        ) {
+            return self.keys(caller, request, now, scratch);
+        }
         let grant = self.grant_of(caller)?;
         let writer = |allowed: bool| if allowed { Ok(()) } else { Err(Status::Denied) };
         match *request {
@@ -837,6 +1001,12 @@ impl<V: Volume> Server<V> {
                 self.private(caller, write)?;
                 Ok(Reply::Derived)
             }
+            Request::KeyState
+            | Request::Activate { .. }
+            | Request::Unlock { .. }
+            | Request::ChangePassphrase { .. }
+            | Request::Rotate { .. }
+            | Request::Lock => Err(Status::BadRequest),
         }
     }
 

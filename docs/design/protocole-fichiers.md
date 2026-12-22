@@ -182,6 +182,32 @@ million) ; ni l'un ni l'autre nul. Exemple :
   rien de plus n'y entre, et le journal le dit.
 - Sans table : aucun quota, comme avant.
 
+### 2.2.2 Clés du chiffrement au repos (0.19.0)
+
+- La table des clients peut désigner **un** client des clés : le suffixe
+  `+cles` sur son espace (`9:bureau:partage+cles:1G/100000`) ; deux :
+  table refusée. Seul ce client envoie les demandes 16 à 21 ; tout autre
+  appelant, et toute poignée dérivée (même du client des clés), reçoit
+  `Denied`. Ces demandes passent avant tout droit de dossier.
+- **Activer** (17) reformate le volume en volume chiffré neuf (tout ce
+  qu'il tenait est perdu, chaque bloc remis à zéro), recrée `home`, et
+  rend la **clé de secours** (32 octets, à montrer une fois) ; droits,
+  dossiers privés, sessions et poignées dérivées sont oubliés, et le
+  service refait l'admission avant la demande suivante. Sur un volume déjà
+  chiffré : `Exists`, sans rien oublier.
+- **Verrouillé** (au démarrage, ou après la demande 21), un fichier d'un
+  dossier privé chiffré se liste, se décrit et se supprime, mais l'ouvrir
+  pour écrire, le lire ou le créer rend `Locked`. Déverrouiller (18) prend
+  la phrase (mot 1 = 0) ou la clé de secours (mot 1 = 1, 32 octets) ; un
+  secret qui n'ouvre rien : `BadSecret`. Sur un volume en clair :
+  `Unsupported`.
+- Changer la phrase (19) garde la clé de secours ; tourner la clé
+  maîtresse (20) réécrit tout le contenu chiffré sous une clé neuve et rend
+  une clé de secours neuve (l'ancienne n'ouvre plus rien). Les deux
+  valident aussitôt ce qui était en attente, puis eux-mêmes.
+- Les secrets ne sont jamais journalisés : le client et le service les
+  tiennent dans `Hidden`, dont le `Debug` ne montre rien.
+
 ### 2.3 Poignées d'objets
 
 Une **poignée** désigne un objet ouvert : un nombre de 32 bits non nul,
@@ -214,6 +240,12 @@ absente, sinon `BadRequest`.
 | 13 | dériver | 1 : écriture | | | chemin d'un dossier, ou rien | dérivé, une poignée du noyau jointe |
 | 14 | renoncer | | | | | fait |
 | 15 | dossier privé (0.17.0) | 1 : écriture | | | | dérivé, une poignée du noyau jointe |
+| 16 | état des clés (0.19.0) | | | | | octets : 0 en clair, 1 verrouillé, 2 déverrouillé |
+| 17 | activer le chiffrement | | | | phrase, 1 à 128 octets | octets : la clé de secours (32) |
+| 18 | déverrouiller | 1 : clé de secours | | | phrase (1 à 128 octets), ou la clé (32) | fait |
+| 19 | changer la phrase | longueur de l'actuelle | | | actuelle puis nouvelle, accolées, chacune non vide | fait |
+| 20 | tourner la clé maîtresse | longueur de la phrase actuelle | | | actuelle puis nouvelle | octets : la clé de secours neuve (32) |
+| 21 | verrouiller | | | | | fait |
 
 Drapeaux d'ouverture : `CREATE` 1, `EXCLUSIVE` 2, `TRUNCATE` 4,
 `DIRECTORY` 8, `WRITE` 16. `DIRECTORY` s'emploie seul (ouvrir un dossier
@@ -290,7 +322,11 @@ dossier. Date : dernière modification, à l'horloge du service (ns).
 | 17 | `Limit` | la demande coûterait trop de travail ou de mémoire |
 | 18 | `InvalidMove` | dossier déplacé dans son sous-arbre, ou vers un autre domaine |
 | 19 | `NotALink` | un lien symbolique était attendu |
-| 20 | `Unsupported` | le volume (étranger) porte ce que le service ne sait pas lire |
+| 20 | `Unsupported` | le volume (étranger) porte ce que le service ne sait pas lire ; ou volume en clair pour une demande de clés |
+| 21 | `Locked` | contenu chiffré, volume verrouillé (0.19.0) |
+| 22 | `BadSecret` | le secret n'ouvre aucun emplacement de clé |
+| 23 | `NoEntropy` | pas d'aléa : rien de chiffré ne s'écrit (rien n'est perdu, le service reste inscriptible) |
+| 24 | `Integrity` | contenu chiffré modifié ou déplacé : refusé, rien n'en est rendu |
 
 ## 5. Le client
 
@@ -449,3 +485,8 @@ Limites, dites :
   table, un client `prive` voit son dossier privé à la place de `home` :
   c'est la table, choix de l'assemblage, qui change ce qu'il voit, pas le
   protocole.
+- Ajouts de la 0.19.0, sans changer ce qui précédait : demandes 16 à 21,
+  refus 21 à 24, suffixe `+cles` de la table. Un service d'avant les
+  refuse (`BadRequest`) ; un client d'avant ne les envoie pas, et ne
+  rencontre `Locked` que sur un volume chiffré, qu'un `ardoised` d'avant
+  refuse de toute façon (bit incompatible).

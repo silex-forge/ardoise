@@ -34,10 +34,11 @@ use alloc::vec::Vec;
 
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DOMAIN_SIZE, DirNode, Domain, Extent, ExtentNode,
-    FIRST_USER_OBJECT, FormatError, MAX_DOMAINS, NodeContent, OBJ_DOMAINS, OBJ_ROOT, ObjectKind,
-    ObjectNode, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS, blocks_for, check_bitmap,
-    check_domain, check_radix, positions, radix_capacity, radix_entry,
+    FIRST_USER_OBJECT, FormatError, KeyTable, MAX_DOMAINS, NodeContent, OBJ_DOMAINS, OBJ_KEYS,
+    OBJ_ROOT, ObjectKind, ObjectNode, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS, SlotKind,
+    blocks_for, check_bitmap, check_domain, check_radix, positions, radix_capacity, radix_entry,
 };
+use onyx_crypto::KdfParams;
 
 use crate::fs::{check_bounds, corrupt};
 use crate::{BlockDevice, Budget, Error, Filesystem};
@@ -137,6 +138,8 @@ struct DomRec {
     counted: u64,
     declared_objects: u64,
     counted_objects: u64,
+    /// Version de clé d'un domaine chiffré (0.19.0).
+    key_version: Option<u32>,
 }
 
 struct Ctx<'a, D> {
@@ -150,6 +153,9 @@ struct Ctx<'a, D> {
     objects: Vec<Rec>,
     dirs: Vec<DirRec>,
     domains: Option<Vec<DomRec>>,
+    /// Version de la table des clés, une fois lue (`Some(None)` : table
+    /// vide).
+    key_version: Option<Option<u32>>,
 }
 
 impl<D: BlockDevice> Ctx<'_, D> {
@@ -302,6 +308,7 @@ pub fn check<D: BlockDevice>(fs: &Filesystem<D>, limits: &CheckLimits) -> CheckR
         objects: Vec::new(),
         dirs: Vec::new(),
         domains: None,
+        key_version: None,
     };
     if let Err(e) = run(&mut c) {
         c.error(e);
@@ -323,6 +330,7 @@ fn run<D: BlockDevice>(c: &mut Ctx<'_, D>) -> Result<(), Error> {
             c.error(corrupt(0, required)(FormatError::MissingObject));
         }
     }
+    keys_agree(c);
     let dirs = core::mem::take(&mut c.dirs);
     for d in &dirs {
         directory(c, d)?;
@@ -375,7 +383,8 @@ fn object_table<D: BlockDevice>(c: &mut Ctx<'_, D>) -> Result<(), Error> {
 /// Un objet désigné par la feuille du radix : identifiant, nœud, contenu.
 fn stack_object<D: BlockDevice>(c: &mut Ctx<'_, D>, id: u64, ptr: &Pointer) -> Result<(), Error> {
     let sb = *c.fs.superblock();
-    if id == 0 || (id > OBJ_ROOT && id < FIRST_USER_OBJECT) || id >= sb.next_object {
+    let keys = id == OBJ_KEYS && sb.encrypted();
+    if id == 0 || (id > OBJ_ROOT && id < FIRST_USER_OBJECT && !keys) || id >= sb.next_object {
         c.error(corrupt(ptr.block, id)(FormatError::BadObjectId));
         return Ok(());
     }
@@ -406,6 +415,11 @@ fn stack_object<D: BlockDevice>(c: &mut Ctx<'_, D>, id: u64, ptr: &Pointer) -> R
         c.soft(r)?;
         let r = domain_table(c, &node);
         c.soft(r)?;
+    } else if id == OBJ_KEYS {
+        let r = file(c, &node);
+        c.soft(r)?;
+        let r = key_table(c, &node);
+        c.soft(r)?;
     } else if node.kind == ObjectKind::Directory {
         c.report.directories = c.report.directories.saturating_add(1);
         c.push_dir(DirRec { id, node: *ptr })?;
@@ -416,7 +430,61 @@ fn stack_object<D: BlockDevice>(c: &mut Ctx<'_, D>, id: u64, ptr: &Pointer) -> R
         c.soft(r)?;
     }
     count_domain(c, &node);
+    cipher_agrees(c, &node);
     Ok(())
+}
+
+/// Un fichier est chiffré si et seulement si son domaine chiffre (le
+/// domaine système jamais) ; un dossier ne l'est jamais (noms en clair).
+fn cipher_agrees<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) {
+    let Some(list) = c.domains.as_ref() else {
+        return;
+    };
+    let domain = usize::try_from(node.domain)
+        .ok()
+        .and_then(|i| list.get(i))
+        .is_some_and(|d| d.key_version.is_some());
+    let file = node.kind == ObjectKind::File && node.id >= FIRST_USER_OBJECT;
+    if node.object_nonce.is_some() != (domain && file) {
+        c.error(corrupt(0, node.id)(FormatError::CipherMismatch));
+    }
+}
+
+/// Table des clés (objet 4) : forme, paramètres d'Argon2id dans les bornes
+/// d'Onyx, sans clé (rien ne s'ouvre ici).
+fn key_table<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) -> Result<(), Error> {
+    let bad = corrupt(0, OBJ_KEYS);
+    let NodeContent::Inline(data) = &node.content else {
+        return Err(bad(FormatError::BadKeyTable));
+    };
+    let table = KeyTable::decode(data).map_err(&bad)?;
+    for slot in table.slots.iter().flatten() {
+        if let SlotKind::Passphrase { m_kib, t, p } = slot.kind
+            && KdfParams::new(m_kib, t, p).is_err()
+        {
+            return Err(bad(FormatError::BadKeyTable));
+        }
+    }
+    c.key_version = Some(table.version());
+    Ok(())
+}
+
+/// Les domaines chiffrés ne vivent que sur un volume qui chiffre, sous la
+/// version de sa table des clés ; la table est là si et seulement si le
+/// volume le dit.
+fn keys_agree<D: BlockDevice>(c: &mut Ctx<'_, D>) {
+    let sb = *c.fs.superblock();
+    if sb.encrypted() && c.key_version.is_none() {
+        c.error(corrupt(0, OBJ_KEYS)(FormatError::MissingObject));
+    }
+    let table = c.key_version.flatten();
+    let stray = c.domains.as_ref().is_some_and(|list| {
+        list.iter()
+            .any(|d| d.key_version.is_some() && d.key_version != table)
+    });
+    if stray {
+        c.error(corrupt(0, OBJ_DOMAINS)(FormatError::CipherMismatch));
+    }
 }
 
 /// Ajoute les blocs comptés d'un objet à son domaine.
@@ -448,6 +516,7 @@ fn file<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) -> Result<(), Err
         blocks: 1,
         end: 0,
         limit,
+        sealed: node.object_nonce.is_some(),
     };
     match &node.content {
         NodeContent::Extents(list) => {
@@ -472,6 +541,8 @@ struct Stream {
     end: u64,
     /// Blocs logiques du fichier.
     limit: u64,
+    /// Le fichier est chiffré : chacune de ses étendues est scellée.
+    sealed: bool,
 }
 
 /// Une étendue : ordre, bornes, partage, lecture et somme.
@@ -483,6 +554,9 @@ fn extent<D: BlockDevice>(
 ) -> Result<(), Error> {
     if u64::from(e.logical) < s.end {
         return Err(corrupt(0, id)(FormatError::ExtentsOverlap));
+    }
+    if e.seal.is_some() != s.sealed {
+        return Err(corrupt(e.physical, id)(FormatError::CipherMismatch));
     }
     s.end = e.logical_end();
     if s.end > s.limit {
@@ -496,7 +570,7 @@ fn extent<D: BlockDevice>(
     if !c.mark(e.physical, u64::from(e.length), id)? {
         return Ok(());
     }
-    match c.fs.read_extent(e, id, &mut c.budget) {
+    match c.fs.read_raw_extent(e, id, &mut c.budget) {
         Ok(_) => Ok(()),
         Err(Error::WorkLimit) => Err(Error::WorkLimit),
         Err(err) => {
@@ -574,6 +648,7 @@ fn domain_table<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) -> Result
                 counted: 0,
                 declared_objects: d.objects,
                 counted_objects: 0,
+                key_version: d.encrypted().then_some(d.key_version),
             });
         }
         if n == 0 {

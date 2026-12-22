@@ -49,6 +49,8 @@ pub enum ObjectKind {
     Directory = 2,
     /// Table des domaines (objet 1).
     DomainTable = 3,
+    /// Table des clés (objet 4, 0.19.0).
+    KeyTable = 4,
 }
 
 impl ObjectKind {
@@ -58,6 +60,7 @@ impl ObjectKind {
             1 => Self::File,
             2 => Self::Directory,
             3 => Self::DomainTable,
+            4 => Self::KeyTable,
             _ => return Err(FormatError::BadObjectKind),
         })
     }

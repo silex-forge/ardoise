@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
-    BITMAP_BITS, BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, DirEntry, DirNode, Domain,
-    DomainKind, Extent, FIRST_USER_OBJECT, FormatError, MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS,
+    BITMAP_BITS, BLOCK_SIZE, BLOCK_SIZE_U64, Block, BlockKind, CIPHER_NONE, DirEntry, DirNode,
+    Domain, DomainKind, Extent, FIRST_USER_OBJECT, FormatError, MAX_DIR_ENTRIES, MAX_EXTENT_BLOCKS,
     MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS, MIN_VOLUME_BLOCKS,
     NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode, Pointer,
     RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for, dir_leaf_entry_size,
@@ -218,6 +218,7 @@ impl<D: BlockDeviceMut> Writer<'_, D> {
                 physical: at,
                 birth: BUILD_GENERATION,
                 checksum: sum.finish(),
+                seal: None,
             });
         }
         Ok(out)
@@ -386,6 +387,7 @@ pub fn build_with<D: BlockDeviceMut>(
             modified: opts.time,
             parent: p.parent,
             blocks,
+            object_nonce: None,
             content,
         };
         let ptr = w.meta(&node.encode()?, BlockKind::ObjectNode, 0)?;
@@ -405,6 +407,8 @@ pub fn build_with<D: BlockDeviceMut>(
         kind: DomainKind::System,
         objects_limit: 0,
         objects: 0,
+        cipher: CIPHER_NONE,
+        key_version: 0,
     };
     let domains = Pending {
         id: OBJ_DOMAINS,
@@ -429,6 +433,9 @@ pub fn build_with<D: BlockDeviceMut>(
         // Un seul domaine, le système, qui ne compte pas ses objets : les
         // comptes sont justes sans le dire ; la première validation le dit
         // (0.18.0). L'image construite reste celle des vecteurs figés.
+        // Elle est en clair : le chiffrement s'active par l'écrivain
+        // (`FsWriter::activate`, 0.19.0).
+        incompat: 0,
         ro_compat: 0,
         compat: 0,
         total_blocks: total,

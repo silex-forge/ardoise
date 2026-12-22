@@ -214,7 +214,7 @@ peut être bien formé qu'à un seul endroit.
 | 13 | copies des métadonnées | 1 (Q-A3 ; 2 réservé) |
 | 14..16 | réservé | 0 |
 | 16..20 | taille de bloc | 4 096 |
-| 20..24 | fonctions **incompatibles** | bits connus : aucun en v2 (bit 0 réservé au chiffrement, 5.13) |
+| 20..24 | fonctions **incompatibles** | bit 0 (`ENCRYPTION`, 0.19.0) : le volume chiffre des domaines et porte la table des clés (objet 4, 5.13) ; tout autre bit : volume refusé |
 | 24..28 | fonctions **compatibles en lecture seule** | bit 0 (`RO_COMPAT_OBJECT_COUNTS`, 0.18.0) : chaque domaine autre que le système compte ses objets (5.11) ; posé par toute validation d'un écrivain 0.18.0 |
 | 28..32 | fonctions **compatibles** | bits connus : aucun en v2 |
 | 32..40 | `total_blocks` | 64 ≤ N ≤ 2⁴⁰, N ≤ taille de la partition |
@@ -342,7 +342,7 @@ même (une position, un bloc) et borne `check` (section 7).
 |---|---|---|
 | 0..4 | bloc logique | premier bloc du fichier couvert |
 | 4..6 | longueur | 1 à 16 blocs |
-| 6..8 | drapeaux | 0 (bit 0 réservé à la compression future) |
+| 6..8 | drapeaux | 0 ; 1 = étendue scellée de 72 octets, sous `ENCRYPTION` (0.19.0, 5.13) ; autres bits refusés |
 | 8..16 | bloc physique | l'étendue entière est dans le volume, hors superblocs |
 | 16..24 | naissance | 1 ≤ naissance ≤ génération d'écriture du bloc qui la contient |
 | 24..32 | somme | CRC32C des `longueur × 4096` octets |
@@ -361,16 +361,16 @@ rangement 1, sinon 0), puis :
 
 | Octets | Champ | Règle |
 |---|---|---|
-| 32 | genre d'objet | 1 fichier, 2 dossier, 3 table des domaines |
+| 32 | genre d'objet | 1 fichier, 2 dossier, 3 table des domaines, 4 table des clés (0.19.0) |
 | 33 | rangement | 0 en ligne, 1 liste d'étendues, 2 arbre d'étendues, 3 arbre de dossier |
-| 34..36 | drapeaux | 0 (bit 0 réservé : objet chiffré, 5.13) |
+| 34..36 | drapeaux | 0 ; bit 0 (`ENCRYPTED`, 0.19.0) : contenu chiffré, fichier seulement, sous `ENCRYPTION` (5.13) ; un dossier aux noms chiffrés reste refusé |
 | 36..40 | domaine | indice dans la table des domaines |
 | 40..48 | taille | octets (fichier, table) ; entrées (dossier) |
 | 48..56 | création | ns UTC |
 | 56..64 | modification | ns UTC, ≥ création |
 | 64..72 | parent | identifiant du dossier parent ; 0 pour la racine et les objets 1 et 3 |
 | 72..80 | blocs comptés | blocs dont l'objet est le père : nœud, données, nœuds d'arbre |
-| 80..96 | réservé | 0 (nonce de l'objet chiffré, 5.13) |
+| 80..96 | nonce de l'objet | 0 en clair ; non nul et aléatoire pour un objet `ENCRYPTED` (dérivation de la clé du fichier, 5.13) |
 | 96..3168 | charge | 3 072 octets, selon le rangement |
 | 3168..4096 | réservé | 0 |
 
@@ -431,7 +431,8 @@ l'affichage qui échappe).
 | 1 | table des domaines (genre d'objet 3) : suite d'enregistrements de 128 octets, indice = numéro de domaine |
 | 2 | dossier racine (genre 2, parent 0) |
 | 3 | table des instantanés : **nul** en v2 (Q-A4) |
-| 4 à 15 | réservés, nuls |
+| 4 | table des clés (genre 4, domaine 0), sous `ENCRYPTION` seulement (0.19.0, 5.13) |
+| 5 à 15 | réservés, nuls |
 | ≥ 16 | objets ordinaires |
 
 Enregistrement de domaine (128 octets) :
@@ -443,9 +444,9 @@ Enregistrement de domaine (128 octets) :
 | 16..24 | utilisateur | identité attribuée par `permd` ; 0 pour le système |
 | 24..32 | application | identité attribuée par `permd` ; 0 pour le système |
 | 32 | genre | 0 système, 1 `config`, 2 `cache`, 3 `data`, 4 `user` |
-| 33 | chiffrement | 0 = aucun (seule valeur v2, 5.13) |
+| 33 | chiffrement | 0 = aucun ; 1 = XChaCha20-Poly1305 (0.19.0, 5.13), jamais pour le domaine 0 ; autre : refusé |
 | 34..36 | réservé | 0 |
-| 36..40 | version de clé | 0 en v2 (rotation des clés, 5.13) |
+| 36..40 | version de clé | 0 en clair ; celle de la clé maîtresse pour un domaine chiffré, égale à celle des emplacements de la table des clés (5.13) |
 | 40..48 | limite d'objets (0.18.0) | fichiers et dossiers ; `u64::MAX` = sans limite ; 0 pour le système |
 | 48..56 | objets (0.18.0) | fichiers et dossiers du domaine ; ≤ limite d'objets ; 0 pour le système, qui ne compte pas les siens |
 | 56..128 | réservé | 0 |
@@ -561,7 +562,27 @@ antérieure à 0.4.2 et déjà plein.
 | Entrées d'un dossier | 65 536 | `MAX_DIR_ENTRIES` |
 | Domaines | 32 768 (table de 4 Mio) | `MAX_DOMAINS` |
 
-### 5.13 Réservé au chiffrement authentifié (non implémenté)
+### 5.13 Chiffrement authentifié (étape 1 en 0.19.0)
+
+**Depuis 0.19.0**, le contenu des fichiers des domaines chiffrés l'est
+(note de conception [`2026-12-22-chiffrement-au-repos.md`](2026-12-22-chiffrement-au-repos.md),
+§12 pour ce qui est livré). Sous le bit incompatible 0 : drapeau
+`ENCRYPTED` et nonce d'objet sur les nœuds de fichier, étendues de 72
+octets (drapeau 1), données en ligne scellées (3 032 octets au plus,
+chiffré ‖ nonce ‖ étiquette), domaines à l'algorithme 1
+(XChaCha20-Poly1305, Onyx) et à la version de la clé maîtresse, table des
+clés en objet 4 (huit emplacements de 128 octets : phrase par Argon2id, ou
+clé de secours par HKDF, qui enveloppent la clé maîtresse ; les clés de
+domaine et de fichier en sont dérivées, jamais écrites). Les données
+associées d'une étendue lient « ardoise.extent.v1 », l'UUID, le domaine,
+la version de clé, l'objet, le bloc logique et la longueur ; celles des
+données en ligne, « ardoise.inline.v1 » et la position 0. Sans clé,
+`check` vérifie la forme et les sommes du chiffré ; la lecture d'un
+fichier chiffré est refusée (`Locked`) avant toute lecture au-delà de son
+nœud. Les noms chiffrés restent réservés (ci-dessous), refusés.
+
+Ce que réservait le v2 avant 0.19.0 :
+
 
 La conception « utilisateurs et connexion » demande, plus tard, un
 chiffrement **authentifié** par couple utilisateur × application. Le v2 ne

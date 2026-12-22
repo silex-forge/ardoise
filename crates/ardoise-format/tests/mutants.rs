@@ -10,6 +10,7 @@ use ardoise_format::*;
 
 fn file_node() -> ObjectNode {
     ObjectNode {
+        object_nonce: None,
         id: 20,
         generation: 3,
         kind: ObjectKind::File,
@@ -102,6 +103,7 @@ fn ptr(block: u64, kind: BlockKind, level: u8) -> Pointer {
 
 fn ext(logical: u32) -> Extent {
     Extent {
+        seal: None,
         logical,
         length: 1,
         physical: 100 + u64::from(logical),
@@ -202,6 +204,7 @@ fn radix_height_is_the_smallest_that_fits() {
 #[test]
 fn next_object_may_reach_the_identifier_limit() {
     let s = Superblock {
+        incompat: 0,
         mirror: false,
         ro_compat: 0,
         compat: 0,
@@ -273,6 +276,7 @@ fn a_dir_leaf_may_fill_its_block_exactly() {
 #[test]
 fn superblock_slot_must_match_generation_parity() {
     let s = Superblock {
+        incompat: 0,
         mirror: false,
         ro_compat: 0,
         compat: 0,
@@ -362,7 +366,8 @@ fn every_object_kind_decodes() {
     assert_eq!(ObjectKind::from_byte(1), Ok(ObjectKind::File));
     assert_eq!(ObjectKind::from_byte(2), Ok(ObjectKind::Directory));
     assert_eq!(ObjectKind::from_byte(3), Ok(ObjectKind::DomainTable));
-    for b in [0u8, 4, 255] {
+    assert_eq!(ObjectKind::from_byte(4), Ok(ObjectKind::KeyTable));
+    for b in [0u8, 5, 255] {
         assert_eq!(ObjectKind::from_byte(b), Err(FormatError::BadObjectKind));
     }
 }
@@ -371,6 +376,7 @@ fn every_object_kind_decodes() {
 #[test]
 fn the_largest_volume_is_accepted() {
     let s = Superblock {
+        incompat: 0,
         mirror: false,
         ro_compat: 0,
         compat: 0,
@@ -408,6 +414,7 @@ fn setting_a_bit_twice_keeps_it_set() {
 #[test]
 fn a_superblock_read_elsewhere_is_refused() {
     let s = Superblock {
+        incompat: 0,
         mirror: true,
         ro_compat: 0,
         compat: 0,
@@ -459,6 +466,8 @@ fn tree_nodes_beyond_the_depth_limit_are_refused() {
 #[test]
 fn domain_table_holds_one_to_32768_domains() {
     let system = Domain {
+        cipher: 0,
+        key_version: 0,
         limit: u64::MAX,
         usage: 0,
         user: 0,
