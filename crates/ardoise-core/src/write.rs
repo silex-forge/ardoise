@@ -16,10 +16,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use ardoise_format::{
-    BLOCK_SIZE, BLOCK_SIZE_U64, BlockKind, DOMAIN_SIZE, DirEntry, DirNode, Domain, DomainKind,
-    Extent, FormatError, MAX_DIR_ENTRIES, MAX_DOMAINS, MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS,
-    MAX_INLINE, NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind,
-    ObjectNode, Pointer, blocks_for, check_domain, dir_leaf_entry_size, validate_domains,
+    BLOCK_SIZE, BLOCK_SIZE_U64, BlockKind, DOMAIN_SIZE, DirEntry, DirNode, Domain, Extent,
+    FormatError, MAX_DIR_ENTRIES, MAX_DOMAINS, MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, MAX_INLINE,
+    NODE_SPACE, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode,
+    Pointer, RO_COMPAT_OBJECT_COUNTS, blocks_for, dir_leaf_entry_size, validate_domains,
     validate_name,
 };
 
@@ -27,6 +27,8 @@ use crate::floor::{Shape, dir_allowance, floor, growth};
 use crate::fs::{check_bounds, copy_range, corrupt, public_id};
 use crate::tree::{dir_inner_nodes, extent_tree_nodes};
 use crate::{BlockDevice, BlockDeviceMut, Budget, Error, Filesystem, MAX_LIST, MAX_PATH_LEN, Stat};
+
+mod domaines;
 
 /// Opérations d'un lot [`FsWriter::apply`], au plus.
 pub const MAX_BATCH_OPS: usize = 64;
@@ -718,7 +720,8 @@ fn edit_file<D: BlockDevice>(
 #[derive(Debug, Default)]
 struct Undo {
     objects: Vec<(u64, Option<Obj>)>,
-    usage: Vec<(usize, u64)>,
+    /// Enregistrements de domaine d'avant l'opération (usage et objets).
+    usage: Vec<(usize, Domain)>,
 }
 
 /// Volume Ardoise monté en écriture.
@@ -738,6 +741,9 @@ pub struct FsWriter<D> {
     pub(crate) mem: u64,
     /// Nombre de domaines de la génération validée.
     pub(crate) committed_domains: usize,
+    /// Domaines dont la place est gardée ([`FsWriter::guard`]) : rien
+    /// d'un autre domaine ne la prend.
+    guarded: BTreeSet<u32>,
     undo: Option<Undo>,
 }
 
@@ -774,8 +780,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let volatile = !dev.durable() && !opts.allow_volatile;
         let fs = Filesystem::mount(dev)?;
         let domains = load_domains(&fs)?;
+        // Un volume d'avant 0.18.0 ne compte pas les objets de ses
+        // domaines : avec le seul domaine système (qui ne les compte pas),
+        // ses comptes sont justes et la prochaine validation le dit ; avec
+        // d'autres, ils ne le sont pas, et il ne s'écrit pas.
+        let uncounted = fs.sb.ro_compat & RO_COMPAT_OBJECT_COUNTS == 0 && domains.len() > 1;
         Ok(Self {
-            read_only: volatile || fs.sb.read_only_features(),
+            read_only: volatile || fs.sb.read_only_features() || uncounted,
             next_object: fs.sb.next_object,
             clock: fs.sb.commit_time,
             cursor: 2,
@@ -785,6 +796,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             committed_domains: domains.len(),
             domains,
             dirty_domains: BTreeSet::new(),
+            guarded: BTreeSet::new(),
             gross: 0,
             mem: 0,
             undo: None,
@@ -870,9 +882,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                     None => self.dirty.remove(&id),
                 };
             }
-            for (d, usage) in undo.usage.into_iter().rev() {
+            for (d, record) in undo.usage.into_iter().rev() {
                 if let Some(dom) = self.domains.get_mut(d) {
-                    dom.usage = usage;
+                    *dom = record;
                 }
             }
             (self.next_object, self.gross, self.mem) = saved;
@@ -923,11 +935,47 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             return Err(Error::QuotaExceeded);
         }
         if let Some(u) = &mut self.undo {
-            u.usage.push((d, dom.usage));
+            u.usage.push((d, *dom));
         }
         dom.usage = usage;
         self.dirty_domains.insert(d);
         Ok(())
+    }
+
+    /// Un objet de plus (`arrives`) ou de moins dans le domaine `domain`.
+    /// Le domaine système ne compte pas les siens.
+    fn count(&mut self, domain: u32, arrives: bool) -> Result<(), Error> {
+        let d = usize::try_from(domain).map_err(|_| Error::UnknownDomain)?;
+        let dom = self.domains.get_mut(d).ok_or(Error::UnknownDomain)?;
+        if d == 0 {
+            return Ok(());
+        }
+        let objects = if arrives {
+            // Refusé : un compte qui monte au-delà de la limite.
+            if dom.objects >= dom.objects_limit {
+                return Err(Error::QuotaExceeded);
+            }
+            dom.objects.saturating_add(1)
+        } else {
+            dom.objects.saturating_sub(1)
+        };
+        if let Some(u) = &mut self.undo {
+            u.usage.push((d, *dom));
+        }
+        dom.objects = objects;
+        self.dirty_domains.insert(d);
+        Ok(())
+    }
+
+    /// Place gardée pour les domaines de [`FsWriter::guard`] autres que
+    /// `domain` : deux fois la limite de chacun, de quoi y récrire tout ce
+    /// qu'il tient et grandir jusqu'à sa limite en une validation.
+    fn guarded_for(&self, domain: u32) -> u64 {
+        self.guarded
+            .iter()
+            .filter(|&&g| g != domain)
+            .filter_map(|&g| self.domains.get(usize::try_from(g).ok()?))
+            .fold(0u64, |sum, d| sum.saturating_add(d.limit.saturating_mul(2)))
     }
 
     /// Blocs libres fermés à ce qui ne libère rien (conception, 5.11) : le
@@ -964,6 +1012,19 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         keep: Keep,
         system: bool,
     ) -> Result<(), Error> {
+        self.total_beside(before, after, keep, system, 0)
+    }
+
+    /// [`Self::total`], en laissant de plus `guarded` blocs libres (la
+    /// place gardée des autres domaines).
+    fn total_beside(
+        &mut self,
+        before: Counts,
+        after: Counts,
+        keep: Keep,
+        system: bool,
+        guarded: u64,
+    ) -> Result<(), Error> {
         let gross = self
             .gross
             .saturating_sub(before.gross)
@@ -975,8 +1036,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let sb = &self.fs.sb;
         let kept = match keep {
             Keep::Nothing => None,
-            Keep::Floor => Some(self.floor_blocks()),
-            Keep::Reserve => Some(self.floor_blocks().max(sb.reserved_blocks)),
+            Keep::Floor => Some(self.floor_blocks().saturating_add(guarded)),
+            Keep::Reserve => Some(
+                self.floor_blocks()
+                    .max(sb.reserved_blocks)
+                    .saturating_add(guarded),
+            ),
         };
         if let Some(kept) = kept
             && after.gross > before.gross
@@ -1011,7 +1076,14 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         }
         let system = id == OBJ_DOMAINS;
         let keep = keep_for(class, system, domain != 0, grows, over);
-        self.total(before, after, keep, system)
+        // Hors du domaine système, ce qui garde quelque chose garde aussi
+        // la place des domaines gardés.
+        let guarded = if domain == 0 {
+            0
+        } else {
+            self.guarded_for(domain)
+        };
+        self.total_beside(before, after, keep, system, guarded)
     }
 
     /// Applique `f` au contenu modifiable de l'objet `id`, chargé au
@@ -1128,6 +1200,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             Some(_) => self.dirty.get(&id).map(measure).unwrap_or_default(),
         };
         self.usage(domain, before.blocks, 0)?;
+        self.count(domain, false)?;
         self.total(before, after, Keep::Nothing, true)
     }
 
@@ -1166,6 +1239,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             Err(e) => return Err(e),
         }
         self.next_object = id.saturating_add(1);
+        self.count(dir.domain, true)?;
         let (content, body) = match kind {
             ObjectKind::File => (
                 NodeContent::Inline(Vec::new()),
@@ -1266,6 +1340,8 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 o.node.domain = target.domain;
                 self.usage(old, blocks, 0)?;
                 self.usage(target.domain, 0, blocks)?;
+                self.count(old, false)?;
+                self.count(target.domain, true)?;
             }
         }
         Ok(())
@@ -1389,136 +1465,6 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             }
             Ok(())
         })
-    }
-
-    /// Crée un domaine de quota vide ; rend son numéro.
-    ///
-    /// # Errors
-    /// [`Error::TooLarge`] au-delà de 32 768 domaines ;
-    /// [`Error::UnknownDomain`] pour un genre système ;
-    /// [`Error::NoSpace`] si la table agrandie entamait le plancher des
-    /// libérations.
-    pub fn create_domain(
-        &mut self,
-        limit: u64,
-        user: u64,
-        application: u64,
-        kind: DomainKind,
-    ) -> Result<u32, Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let index = self.domains.len();
-        let d = Domain {
-            limit,
-            usage: 0,
-            user,
-            application,
-            kind,
-        };
-        if index as u64 >= MAX_DOMAINS {
-            return Err(Error::TooLarge);
-        }
-        check_domain(index, &d).map_err(|_| Error::UnknownDomain)?;
-        self.domains.push(d);
-        // Une table des domaines plus grande renchérit toute libération :
-        // le plancher doit rester libre.
-        let sb = &self.fs.sb;
-        let need = sb.used_blocks.saturating_add(self.gross);
-        if need.saturating_add(self.floor_blocks()) > sb.total_blocks {
-            self.domains.pop();
-            return Err(Error::NoSpace);
-        }
-        self.dirty_domains.insert(index);
-        u32::try_from(index).map_err(|_| Error::TooLarge)
-    }
-
-    /// Change la limite d'un domaine (jamais celle du domaine système).
-    ///
-    /// # Errors
-    /// [`Error::QuotaExceeded`] si l'usage la dépasse déjà.
-    pub fn set_limit(&mut self, domain: u32, limit: u64) -> Result<(), Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let d = usize::try_from(domain).map_err(|_| Error::UnknownDomain)?;
-        let dom = self
-            .domains
-            .get_mut(d)
-            .filter(|_| d != 0)
-            .ok_or(Error::UnknownDomain)?;
-        if dom.usage > limit {
-            return Err(Error::QuotaExceeded);
-        }
-        dom.limit = limit;
-        self.dirty_domains.insert(d);
-        Ok(())
-    }
-
-    /// Range un fichier ou un dossier **vide** dans le domaine `domain` :
-    /// ce qui y sera créé ensuite en hérite.
-    ///
-    /// # Errors
-    /// [`Error::NotEmpty`], [`Error::UnknownDomain`],
-    /// [`Error::QuotaExceeded`].
-    pub fn set_domain(&mut self, id: u64, domain: u32, budget: &mut Budget) -> Result<(), Error> {
-        if id < ardoise_format::FIRST_USER_OBJECT {
-            return Err(Error::NotFound);
-        }
-        self.atomically(|w| {
-            let o = w.obj_mut(id, budget)?;
-            if o.node.kind == ObjectKind::Directory && o.node.size != 0 {
-                return Err(Error::NotEmpty);
-            }
-            let (old, blocks) = (o.node.domain, measure(o).blocks);
-            o.node.domain = domain;
-            w.usage(old, blocks, 0)?;
-            w.usage(domain, 0, blocks)
-        })
-    }
-
-    /// Écrit dans la table des domaines (objet 1) les enregistrements
-    /// changés ; elle se compte elle-même dans le domaine système.
-    pub(crate) fn flush_domains(&mut self) -> Result<(), Error> {
-        if self.dirty_domains.is_empty() {
-            return Ok(());
-        }
-        self.atomically(Self::write_domains)
-    }
-
-    fn write_domains(&mut self) -> Result<(), Error> {
-        let budget = &mut Budget::new(u64::MAX);
-        let size = (self.domains.len() as u64).saturating_mul(DOMAIN_SIZE as u64);
-        // Le domaine 0 d'abord et en dernier : écrire la table change son
-        // propre usage, qui ne bouge plus une fois ses granules réécrits.
-        let mut todo: Vec<usize> = core::iter::once(0)
-            .chain(self.dirty_domains.iter().copied())
-            .collect();
-        for _ in 0..4 {
-            todo.push(0);
-            for d in todo.drain(..) {
-                let record = self.domains.get(d).ok_or(Error::UnknownDomain)?.encode();
-                let at = (d as u64).saturating_mul(DOMAIN_SIZE as u64);
-                self.file_set(OBJ_DOMAINS, Some(size), Some((at, &record)), budget)?;
-            }
-            let written = self.read_domain_zero(budget)?;
-            if self.domains.first() == Some(&written) {
-                return Ok(());
-            }
-        }
-        Err(FormatError::UsageMismatch.into())
-    }
-
-    fn read_domain_zero(&self, budget: &mut Budget) -> Result<Domain, Error> {
-        let mut record = [0u8; DOMAIN_SIZE];
-        if let Some(Obj {
-            body: Body::File(f),
-            ..
-        }) = self.dirty.get(&OBJ_DOMAINS)
-        {
-            read_exts(&self.fs, OBJ_DOMAINS, &f.exts, 0, &mut record, budget)?;
-        }
-        Ok(Domain::decode(&record)?)
     }
 }
 

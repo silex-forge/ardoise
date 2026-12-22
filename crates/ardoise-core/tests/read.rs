@@ -371,11 +371,12 @@ fn a_newer_format_or_unknown_incompatible_feature_refuses_the_volume() {
             "bloc {pos}, octet {off}"
         );
     }
-    // Lecture seule compatible inconnue : le volume se monte, et le dit.
+    // Lecture seule compatible inconnue (le bit 0, les objets comptés par
+    // domaine, est connu depuis 0.18.0) : le volume se monte, et le dit.
     let mut d = dev.clone();
     for pos in [1u64, 127] {
         let b = d.block_mut(pos).unwrap();
-        b[24] = 1;
+        b[24] = 2;
         let s = u64::from(crc32c(&b[..4088]));
         b[4088..].copy_from_slice(&s.to_le_bytes());
     }

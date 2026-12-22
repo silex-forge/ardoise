@@ -1,5 +1,5 @@
 # Les dossiers privés : `ardoised` construit avec la table des clients
-#   ARDOISE_CLIENTS=1:bureau:partage;2:reseau:prive:.reseau
+#   ARDOISE_CLIENTS=1:bureau:partage:1G/100000;2:reseau:prive:256K/8:.reseau
 # (posée par scripts/services.sh prive). Les rangs sont ceux de ce
 # manifeste, dans l'ordre de lancement : chaque service y suit le
 # précédent, l'ordre du fichier est celui d'`init`.
@@ -17,8 +17,9 @@ priority = service
 restart = 5/30s
 
 # Rang 1 : le bureau, `partage` : `home`, et son dossier privé par une
-# poignée. Il attend l'appel des deux autres, cherche la phrase de
-# `reseau`, n'en trouve rien, et éteint la machine.
+# poignée, un quota plus grand que le volume. Il remplit le volume quand
+# `reseau` le lui demande, attend l'appel des deux autres, rend la place,
+# cherche la phrase de `reseau`, n'en trouve rien, et éteint la machine.
 [bureau]
 source = boot:private-witness
 after = [fs]
@@ -27,7 +28,8 @@ quota = 2M
 priority = session
 restart = never
 
-# Rang 2 : `reseau`, `prive` : son dossier privé seul, comme racine.
+# Rang 2 : `reseau`, `prive` : son dossier privé seul, comme racine,
+# 256 Kio et 8 fichiers, sa place gardée.
 [reseau]
 source = boot:private-witness
 after = [bureau]

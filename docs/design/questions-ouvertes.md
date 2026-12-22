@@ -79,3 +79,19 @@ format binaire du manifeste de la même version que l'`init` qui tourne :
 service, dans son bloc de départ, le nom de chaque client de son point de
 réception ; la table n'aurait plus que les espaces. **Coût :** aucun pour
 le format.
+
+## QO-8 — Quotas : une place gardée seulement pour les clients `prive`
+
+Depuis 0.18.0, chaque client de la table a un quota d'octets et de
+fichiers (protocole, 2.2.1). Les clients `prive` ont chacun leur compte,
+leur place gardée ; les clients `partage` ont un compte commun, `home`
+et leurs dossiers privés, sans place gardée. Deux limites restent. **Le
+compte commun** : deux clients `partage` se partagent la somme de leurs
+quotas ; l'un peut prendre la part de l'autre (un fichier de `home` n'a
+qu'un compte, celui du dossier où il est). **Recommandation :** un seul
+client `partage` par volume (le bureau, aujourd'hui), ou un dossier
+partagé par client. **La place gardée** n'est pas écrite sur le volume :
+elle vaut tant qu'`ardoised` tourne, redite à chaque démarrage depuis la
+table ; un volume que le bureau a rempli avant 0.18.0 ne la rend qu'à
+mesure que le bureau libère (ce qui grandit ailleurs reste refusé
+d'ici là). **Coût :** aucun pour le format.

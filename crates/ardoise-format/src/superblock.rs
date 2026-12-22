@@ -15,9 +15,14 @@ pub const VERSION: u16 = 2;
 /// Fonctions incompatibles connues de ce lecteur (aucune en v2) : un bit
 /// inconnu interdit de monter le volume.
 pub const KNOWN_INCOMPAT: u32 = 0;
-/// Fonctions « lecture seule compatible » connues (aucune en v2) : un bit
-/// inconnu permet de lire, interdit d'écrire.
-pub const KNOWN_RO_COMPAT: u32 = 0;
+/// Fonction « lecture seule compatible » 0 (0.18.0) : chaque domaine
+/// autre que le système compte ses objets (fichiers et dossiers) dans son
+/// enregistrement, octets 40..56. Un écrivain qui l'ignore ne les tiendrait
+/// pas à jour : il ne doit pas écrire le volume.
+pub const RO_COMPAT_OBJECT_COUNTS: u32 = 1;
+/// Fonctions « lecture seule compatible » connues : un bit inconnu permet
+/// de lire, interdit d'écrire.
+pub const KNOWN_RO_COMPAT: u32 = RO_COMPAT_OBJECT_COUNTS;
 /// Algorithme de somme 1 : CRC32C.
 pub const CHECKSUM_CRC32C: u8 = 1;
 /// Début de la somme du superbloc.

@@ -125,12 +125,62 @@ présent des deux côtés, il est laissé où il est et le service le dit au
 journal ; tout est validé avant de servir. Rien n'est jamais écrasé.
 
 Le service le dit au journal, un client par ligne. Une table douteuse (rang
-répété, nom invalide, espace inconnu, plus de 16 clients ou de 4 fichiers)
-est refusée entière : le service s'arrête sans rien servir.
+répété, nom invalide, espace inconnu, quota absent ou illisible, plus de
+16 clients ou de 4 fichiers) est refusée entière : le service s'arrête
+sans rien servir.
+
+Forme d'une entrée : `rang:nom:espace:quota[:fichier,fichier…]`, entrées
+séparées par `;`, sans blanc.
 
 Limite : un fichier privé est rangé en clair sur le volume ; le service, et
 qui lit le disque, le lisent. Le chiffrement au repos viendra avec
 Obsidienne et Onyx.
+
+### 2.2.1 Quotas (0.18.0)
+
+Chaque client de la table a un **quota** : `<taille>/<nombre>`, la taille
+en octets (décimale, suivie au plus de `K`, `M` ou `G`, puissances de
+1 024 ; au plus 1 Tio), le nombre de fichiers et dossiers (au plus un
+million) ; ni l'un ni l'autre nul. Exemple :
+`17:bureau:partage:2G/200000;15:reseau:prive:256K/16:.reseau`.
+
+- Le dossier privé d'un client `prive` est **son compte** : tout ce qu'il
+  y range s'y compte, au bloc de 4 Kio, métadonnées comprises (nœuds,
+  feuilles de dossier, arbres d'étendues), et chaque fichier ou dossier,
+  le dossier privé lui-même compris. Sa **place est gardée** : tant que
+  le service tourne, rien d'un autre compte ne grandit sans laisser libres,
+  en plus de la réserve du volume, deux fois le quota d'octets de chaque
+  compte gardé — de quoi y récrire tout ce qu'il tient et grandir jusqu'à
+  son quota en une validation. Un client qui remplit le volume ne prive
+  donc pas les autres d'enregistrer.
+- `home` et les dossiers privés des clients `partage` forment **un compte
+  commun**, borné par la somme de leurs quotas, sans place gardée : c'est
+  lui qui remplit le volume, s'il en a le quota.
+- Au-delà de son quota, une demande est refusée par **`QuotaExceeded`**
+  (10), sans effet ; faute de place sur le volume, par `NoSpace` (9). Un
+  refus vaut pour une demande : une écriture faite de plusieurs demandes
+  (un client écrit au plus 256 octets par demande) s'arrête à la première
+  refusée, ce qui précède écrit ; un remplacement (`Client::replace`)
+  reste tout ou rien, et tient le temps de l'écrire deux fois la place du
+  fichier.
+- Le compte est **durable** : il est rangé dans la table des domaines du
+  volume, écrite dans la même génération que ce qu'il compte (une coupure
+  laisse l'un et l'autre d'avant, ou l'un et l'autre d'après) ;
+  `ardoise check` le recompte. Il suit l'arbre, pas les demandes : un
+  fichier supprimé, même ouvert, rend sa place aussitôt (la poignée
+  n'écrit plus rien : `NotFound`) ; renommer dans son compte ne change
+  rien ; tronquer rend les blocs, agrandir par troncature ne coûte rien
+  tant que rien n'y est écrit ; un remplacement par renommage décompte la
+  cible ; il n'y a pas de lien ; une poignée dérivée écrit dans le compte
+  de son origine.
+- Au démarrage, `ardoised` range chaque compte avant de servir : un
+  volume d'avant (tout dans le compte du système) est **repris**, objet par
+  objet, chaque dossier avant ce qu'il contient, des validations au besoin
+  entre deux objets ; coupée, la reprise recommence au démarrage suivant
+  (les limites du compte restent levées jusqu'à la fin). Un compte qui
+  tient déjà plus que son quota (un quota baissé) garde ce qu'il tient,
+  rien de plus n'y entre, et le journal le dit.
+- Sans table : aucun quota, comme avant.
 
 ### 2.3 Poignées d'objets
 
@@ -230,7 +280,7 @@ dossier. Date : dernière modification, à l'horloge du service (ns).
 | 7 | `NotEmpty` | le dossier n'est pas vide |
 | 8 | `InvalidName` | nom ou chemin invalide |
 | 9 | `NoSpace` | plus de place |
-| 10 | `QuotaExceeded` | quota du domaine dépassé |
+| 10 | `QuotaExceeded` | quota du domaine dépassé : octets ou fichiers (0.18.0 : celui du client, § 2.2.1) |
 | 11 | `ReadOnly` | volume en lecture seule |
 | 12 | `TooLarge` | au-delà des limites du format ou de 64 bits |
 | 13 | `TooManyHandles` | 16 poignées déjà tenues, ou 8 clients en tiennent |

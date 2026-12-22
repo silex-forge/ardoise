@@ -23,7 +23,7 @@ use ardoise_core::{
     FsWriter, IoError, MemDevice, Op, WriteOptions, build, check,
 };
 use ardoise_format::{
-    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DomainKind, OBJ_ROOT, ObjectKind, Pointer,
+    BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, Domain, DomainKind, OBJ_ROOT, ObjectKind, Pointer,
     RADIX_FANOUT, Superblock, bitmap_set, crc32c::crc32c, encode_radix, radix_entry, seal_bitmap,
 };
 
@@ -288,10 +288,11 @@ impl<D: BlockDeviceMut> World<D> {
     }
 
     /// Crée à la racine un dossier « quota » dans un domaine neuf limité à
-    /// `limit` blocs : les opérations tirées y rencontrent le quota et les
-    /// déplacements entre domaines.
+    /// `limit` blocs et à 12 objets (0.18.0) : les opérations tirées y
+    /// rencontrent les deux quotas et les déplacements entre domaines.
     pub fn quota(&mut self, limit: u64) -> u64 {
         let domain = self.w.create_domain(limit, 1, 1, DomainKind::Data).unwrap();
+        self.w.set_object_limit(domain, 12).unwrap();
         let dir = self.create(OBJ_ROOT, b"quota", true).unwrap();
         self.set_domain(dir, domain).unwrap();
         dir
@@ -300,6 +301,16 @@ impl<D: BlockDeviceMut> World<D> {
     /// Range un objet vide dans un domaine, au cœur et au modèle.
     pub fn set_domain(&mut self, id: u64, domain: u32) -> Result<(), Error> {
         let real = self.w.set_domain(id, domain, &mut budget());
+        if real.is_ok() {
+            self.m.set_domain(id, domain);
+        }
+        real
+    }
+
+    /// Range un objet, vide ou non, dans un domaine, au cœur et au modèle
+    /// (`FsWriter::move_to_domain`).
+    pub fn move_to_domain(&mut self, id: u64, domain: u32) -> Result<(), Error> {
+        let real = self.w.move_to_domain(id, domain, &mut budget());
         if real.is_ok() {
             self.m.set_domain(id, domain);
         }
@@ -380,8 +391,9 @@ impl<D: BlockDeviceMut> World<D> {
 
     /// Juge un refus du cœur là où le modèle acceptait : il n'est légitime
     /// que si la ressource pouvait manquer, comptée au plus large. `mem` et
-    /// `usage` sont la mémoire en attente et les usages d'avant l'opération.
-    fn judge(&self, refusal: Error, need: &Need, mem: u64, usage: &[(u64, u64)]) {
+    /// `usage` sont la mémoire en attente et les domaines d'avant
+    /// l'opération.
+    fn judge(&self, refusal: Error, need: &Need, mem: u64, usage: &[Domain]) {
         let sb = self.w.committed().superblock();
         let what = format!("{refusal:?} à tort : {need:?}");
         match refusal {
@@ -398,9 +410,15 @@ impl<D: BlockDeviceMut> World<D> {
                 assert!(room || capped, "{what} ; {} blocs libres", self.free());
             }
             Error::QuotaExceeded => {
+                // Faute de blocs, ou d'objets (0.18.0) : un domaine plein
+                // refuse l'objet de plus qu'une création ou un déplacement
+                // y range.
                 let short = need.domains.iter().any(|d| {
-                    let (used, limit) = usage.get(*d as usize).copied().unwrap_or((0, 0));
-                    *d != 0 && used.saturating_add(need.blocks) > limit
+                    usage.get(*d as usize).is_some_and(|dom| {
+                        *d != 0
+                            && (dom.usage.saturating_add(need.blocks) > dom.limit
+                                || dom.objects >= dom.objects_limit)
+                    })
                 });
                 assert!(short, "{what} ; usages {usage:?}");
             }
@@ -429,12 +447,7 @@ impl<D: BlockDeviceMut> World<D> {
         }
         let before = self.m.clone();
         let mem = self.w.pending_memory();
-        let usage: Vec<(u64, u64)> = self
-            .w
-            .domains()
-            .iter()
-            .map(|d| (d.usage, d.limit))
-            .collect();
+        let usage: Vec<Domain> = self.w.domains().to_vec();
         let real = real(&mut self.w);
         let model = model(&mut self.m);
         match (&real, &model) {
@@ -590,11 +603,20 @@ impl<D: BlockDeviceMut> World<D> {
     }
 
     /// L'état en attente du cœur égale le modèle ; aucun domaine ne dépasse
-    /// sa limite.
+    /// ses limites ; chacun compte les objets que le modèle y range (le
+    /// système, aucun).
     pub fn same(&self) {
         assert_eq!(paths_of(&self.w).unwrap(), self.m.paths());
-        for d in self.w.domains() {
+        for (i, d) in self.w.domains().iter().enumerate() {
             assert!(d.usage <= d.limit, "{d:?}");
+            assert!(d.objects <= d.objects_limit, "{d:?}");
+            let modelled = self
+                .m
+                .nodes
+                .keys()
+                .filter(|&&id| i != 0 && self.m.domain(id) as usize == i)
+                .count() as u64;
+            assert_eq!(d.objects, modelled, "domaine {i} : {d:?}");
         }
     }
 

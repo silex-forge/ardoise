@@ -190,6 +190,8 @@ fn domain_round_trip_layout_and_rules() {
         user: 42,
         application: 0x0102_0304_0506_0708,
         kind: DomainKind::Data,
+        objects_limit: 0x1112_1314_1516_1718,
+        objects: 9,
     };
     let b = d.encode();
     assert_eq!(b.len(), 128);
@@ -199,13 +201,26 @@ fn domain_round_trip_layout_and_rules() {
     assert_eq!(&b[16..24], &42u64.to_le_bytes());
     assert_eq!(&b[24..32], &0x0102_0304_0506_0708u64.to_le_bytes());
     assert_eq!(b[32], 3);
-    assert!(b[33..].iter().all(|&x| x == 0));
+    assert!(b[33..40].iter().all(|&x| x == 0));
+    // Objets (0.18.0) : limite, puis compte.
+    assert_eq!(&b[40..48], &0x1112_1314_1516_1718u64.to_le_bytes());
+    assert_eq!(&b[48..56], &9u64.to_le_bytes());
+    assert!(b[56..].iter().all(|&x| x == 0));
     let mut over = d;
     over.usage = 101;
     assert_eq!(
         Domain::decode(&over.encode()),
         Err(FormatError::DomainOverLimit)
     );
+    let mut over = d;
+    over.objects_limit = 8;
+    assert_eq!(
+        Domain::decode(&over.encode()),
+        Err(FormatError::DomainOverLimit)
+    );
+    let mut at = d;
+    at.objects_limit = 9;
+    assert_eq!(Domain::decode(&at.encode()), Ok(at));
     let mut b2 = b;
     b2[32] = 5;
     assert_eq!(Domain::decode(&b2), Err(FormatError::BadDomainKind));
@@ -220,7 +235,7 @@ fn domain_round_trip_layout_and_rules() {
             "octet {i}"
         );
     }
-    for i in [34usize, 35, 40, 47, 48, 100, 127] {
+    for i in [34usize, 35, 56, 63, 64, 100, 127] {
         let mut b2 = b;
         b2[i] = 1;
         assert_eq!(
@@ -263,6 +278,8 @@ fn domain_zero_is_the_system_and_only_it() {
         user: 0,
         application: 0,
         kind: DomainKind::System,
+        objects_limit: 0,
+        objects: 0,
     };
     assert_eq!(check_domain(0, &system), Ok(()));
     for bad in [
@@ -279,6 +296,16 @@ fn domain_zero_is_the_system_and_only_it() {
             limit: u64::MAX - 1,
             ..system
         },
+        // Le système ne compte ni ne limite ses objets.
+        Domain {
+            objects_limit: u64::MAX,
+            ..system
+        },
+        Domain {
+            objects_limit: 1,
+            objects: 1,
+            ..system
+        },
     ] {
         assert_eq!(
             check_domain(0, &bad),
@@ -292,6 +319,8 @@ fn domain_zero_is_the_system_and_only_it() {
         user: 1000,
         application: 7,
         kind: DomainKind::Data,
+        objects_limit: u64::MAX,
+        objects: 4,
     };
     assert_eq!(check_domain(1, &app), Ok(()));
     assert_eq!(check_domain(1, &system), Err(FormatError::BadSystemDomain));

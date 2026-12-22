@@ -215,7 +215,7 @@ peut être bien formé qu'à un seul endroit.
 | 14..16 | réservé | 0 |
 | 16..20 | taille de bloc | 4 096 |
 | 20..24 | fonctions **incompatibles** | bits connus : aucun en v2 (bit 0 réservé au chiffrement, 5.13) |
-| 24..28 | fonctions **compatibles en lecture seule** | bits connus : aucun en v2 |
+| 24..28 | fonctions **compatibles en lecture seule** | bit 0 (`RO_COMPAT_OBJECT_COUNTS`, 0.18.0) : chaque domaine autre que le système compte ses objets (5.11) ; posé par toute validation d'un écrivain 0.18.0 |
 | 28..32 | fonctions **compatibles** | bits connus : aucun en v2 |
 | 32..40 | `total_blocks` | 64 ≤ N ≤ 2⁴⁰, N ≤ taille de la partition |
 | 40..48 | génération | ≥ 1 |
@@ -446,7 +446,33 @@ Enregistrement de domaine (128 octets) :
 | 33 | chiffrement | 0 = aucun (seule valeur v2, 5.13) |
 | 34..36 | réservé | 0 |
 | 36..40 | version de clé | 0 en v2 (rotation des clés, 5.13) |
-| 40..128 | réservé | 0 |
+| 40..48 | limite d'objets (0.18.0) | fichiers et dossiers ; `u64::MAX` = sans limite ; 0 pour le système |
+| 48..56 | objets (0.18.0) | fichiers et dossiers du domaine ; ≤ limite d'objets ; 0 pour le système, qui ne compte pas les siens |
+| 56..128 | réservé | 0 |
+
+**Objets comptés (0.18.0).** Chaque domaine autre que le système compte
+ses fichiers et dossiers et les limite (`QuotaExceeded` au-delà, sans
+effet) : création, suppression, fichier qui entre dans le domaine ou en
+sort par un renommage, objet rangé ailleurs (`set_domain`,
+`move_to_domain`). Le compte est écrit dans la même génération que les
+objets ; `check` le recompte sur un volume qui porte le bit 0 des
+fonctions compatibles en lecture seule. Un volume d'avant ne le porte
+pas : s'il n'a que le domaine système, ses comptes sont justes (tous
+nuls) et la première validation pose le bit ; s'il a d'autres domaines,
+leurs objets n'ont jamais été comptés, et il se monte en lecture seule.
+Un lecteur d'avant 0.18.0 lit un volume qui porte le bit, ne l'écrit pas.
+La construction (`mkfs`) ne pose pas le bit : son image n'a que le
+domaine système, et les vecteurs figés restent ceux d'avant.
+
+**Place gardée (0.18.0).** Un écrivain peut garder la place d'un domaine
+(`FsWriter::guard`, en mémoire, redit à chaque montage) : ce qui grandit
+dans un autre domaine que le système laisse libres, en plus de ce que la
+classe de l'opération garde (plancher, réserve), deux fois la limite de
+chaque domaine gardé. Deux fois : une validation peut récrire tout ce que
+le domaine tient (copie sur écriture : l'ancien n'est rendu qu'après) et
+le faire grandir jusqu'à sa limite. Le domaine système n'est pas tenu
+par la place gardée, ni une libération. C'est ce qui permet à
+`ardoised` de garder la place des dossiers privés (protocole, 2.2.1).
 
 Le couple **(utilisateur, application)** est l'identité du domaine : un
 domaine de quota par utilisateur × application, et plus tard une clé par

@@ -688,7 +688,7 @@ fn check_memory_ceiling_is_inclusive() {
     );
     assert_eq!(
         ardoise_core::memory_bound(3 * 32_512 + 1, 2, 1, 1, 1),
-        2 * 4128 + 48 + 80 + 32
+        2 * 4128 + 48 + 80 + 64
     );
     // Une fenêtre, plus les fiches des objets et des dossiers (check.rs,
     // `room` : la capacité ajoutée aux tableaux est débitée).

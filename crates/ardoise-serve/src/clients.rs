@@ -10,14 +10,17 @@
 //! service quand le manifeste est réordonné et la table refaite.
 //!
 //! Forme, stricte, sans blanc : des entrées séparées par `;`, chacune
-//! `rang:nom:espace[:fichier,fichier…]`. Le rang est un entier décimal sans
-//! zéro de tête, au-dessous du bit des poignées dérivées ; le nom et les
-//! fichiers, des noms du protocole ; l'espace, `partage` (le dossier
+//! `rang:nom:espace:quota[:fichier,fichier…]`. Le rang est un entier décimal
+//! sans zéro de tête, au-dessous du bit des poignées dérivées ; le nom et
+//! les fichiers, des noms du protocole ; l'espace, `partage` (le dossier
 //! partagé `home`, et le dossier privé par une poignée, demande 15) ou
-//! `prive` (le dossier privé seul, comme racine). Les fichiers sont ceux à
-//! reprendre de `home` dans le dossier privé (voir `Server::adopt`). Un
-//! rang ou un nom deux fois, une entrée douteuse : toute la table est
-//! refusée.
+//! `prive` (le dossier privé seul, comme racine). Le quota (0.18.0),
+//! `<taille>/<nombre>` : la taille en octets, décimale, suivie au plus d'un
+//! `K`, `M` ou `G` (puissances de 1 024), au plus 1 Tio ; le nombre de
+//! fichiers et dossiers, au plus un million ; ni l'un ni l'autre nul, ni
+//! zéro de tête. Les fichiers sont ceux à reprendre de `home` dans le
+//! dossier privé (voir `Server::adopt`). Un rang ou un nom deux fois, une
+//! entrée douteuse : toute la table est refusée.
 
 use alloc::vec::Vec;
 
@@ -31,6 +34,19 @@ pub const SHARED_DIR: &[u8] = b"home";
 pub const PRIVATE_DIR: &[u8] = b"prive";
 /// Fichiers à reprendre par client, au plus.
 pub const ADOPT_MAX: usize = 4;
+/// Quota d'octets d'un client, au plus : 1 Tio.
+pub const QUOTA_BYTES_MAX: u64 = 1 << 40;
+/// Quota de fichiers (et dossiers) d'un client, au plus.
+pub const QUOTA_OBJECTS_MAX: u64 = 1_000_000;
+
+/// Ce qu'un client peut ranger sur le volume (0.18.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quota {
+    /// Octets, comptés en blocs de 4 Kio, métadonnées comprises.
+    pub bytes: u64,
+    /// Fichiers et dossiers.
+    pub objects: u64,
+}
 
 /// Ce qu'un client atteint par la poignée que lui donne `init`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +67,8 @@ pub struct Admission<'a> {
     pub name: &'a [u8],
     /// Ce qu'il atteint.
     pub space: Space,
+    /// Ce qu'il peut ranger.
+    pub quota: Quota,
     /// Les fichiers de `home` à reprendre dans son dossier privé.
     pub adopt: Vec<&'a [u8]>,
 }
@@ -68,6 +86,8 @@ pub enum TableError {
     Name,
     /// Espace inconnu.
     Space,
+    /// Quota absent, illisible, nul ou au-delà des bornes.
+    Quota,
     /// Rang, nom ou fichier répété.
     Duplicate,
     /// Plus de [`GRANTS_MAX`] clients, ou de [`ADOPT_MAX`] fichiers.
@@ -101,7 +121,8 @@ pub fn parse_table(text: &[u8]) -> Result<Vec<Admission<'_>>, TableError> {
 
 fn parse_entry(entry: &[u8]) -> Result<Admission<'_>, TableError> {
     let mut fields = entry.split(|&b| b == b':');
-    let (Some(caller), Some(name), Some(space)) = (fields.next(), fields.next(), fields.next())
+    let (Some(caller), Some(name), Some(space), Some(quota)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
     else {
         return Err(TableError::Syntax);
     };
@@ -118,6 +139,7 @@ fn parse_entry(entry: &[u8]) -> Result<Admission<'_>, TableError> {
         b"prive" => Space::Private,
         _ => return Err(TableError::Space),
     };
+    let quota = parse_quota(quota).ok_or(TableError::Quota)?;
     let mut adopt: Vec<&[u8]> = Vec::new();
     if let Some(files) = files {
         for file in files.split(|&b| b == b',') {
@@ -137,26 +159,46 @@ fn parse_entry(entry: &[u8]) -> Result<Admission<'_>, TableError> {
         caller,
         name,
         space,
+        quota,
         adopt,
+    })
+}
+
+/// Un quota : `<taille>[K|M|G]/<nombre>`.
+fn parse_quota(text: &[u8]) -> Option<Quota> {
+    let at = text.iter().position(|&b| b == b'/')?;
+    let (size, objects) = (text.get(..at)?, text.get(at.checked_add(1)?..)?);
+    let (digits, shift) = match size.split_last()? {
+        (b'K', rest) => (rest, 10),
+        (b'M', rest) => (rest, 20),
+        (b'G', rest) => (rest, 30),
+        _ => (size, 0),
+    };
+    let bytes = decimal(digits)?.checked_mul(1u64.checked_shl(shift)?)?;
+    let objects = decimal(objects)?;
+    let fits = (1..=QUOTA_BYTES_MAX).contains(&bytes) && (1..=QUOTA_OBJECTS_MAX).contains(&objects);
+    fits.then_some(Quota { bytes, objects })
+}
+
+/// Un entier décimal sans zéro de tête ni signe.
+fn decimal(text: &[u8]) -> Option<u64> {
+    if text.is_empty() || (text.len() > 1 && text.first() == Some(&b'0')) {
+        return None;
+    }
+    text.iter().try_fold(0u64, |value, &digit| {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value
+            .checked_mul(10)?
+            .checked_add(u64::from(digit.wrapping_sub(b'0')))
     })
 }
 
 /// Un rang : chiffres décimaux, sans zéro de tête, sans le bit
 /// [`DERIVED`].
 fn parse_caller(text: &[u8]) -> Result<u64, TableError> {
-    if text.is_empty() || (text.len() > 1 && text.first() == Some(&b'0')) {
-        return Err(TableError::Caller);
-    }
-    let mut value: u64 = 0;
-    for &digit in text {
-        if !digit.is_ascii_digit() {
-            return Err(TableError::Caller);
-        }
-        value = value
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(u64::from(digit.wrapping_sub(b'0'))))
-            .ok_or(TableError::Caller)?;
-    }
+    let value = decimal(text).ok_or(TableError::Caller)?;
     if value & DERIVED != 0 {
         return Err(TableError::Caller);
     }

@@ -1,10 +1,15 @@
 //! Un volume Ardoise monté en écriture, comme [`Volume`].
 
+use alloc::vec::Vec;
+
 use ardoise_core::{BlockDeviceMut, Budget, Error, FsWriter};
-use ardoise_format::{OBJ_ROOT, ObjectKind};
+use ardoise_format::{BLOCK_SIZE_U64, Domain, DomainKind, OBJ_ROOT, ObjectKind};
 use ardoise_proto::{Kind, Metadata, NAME_MAX, Status};
 
-use crate::Volume;
+use crate::{Account, Quota, Volume};
+
+/// Entrées lues d'un coup en parcourant un arbre à reprendre.
+const PAGE: usize = 64;
 
 /// Blocs lus par demande, au plus : au-delà, [`Status::Limit`].
 pub const REQUEST_BUDGET: u64 = 4096;
@@ -46,6 +51,50 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
             }
             other => other.map_err(status),
         }
+    }
+
+    fn record(&self, id: u32) -> Result<Domain, Status> {
+        let index = usize::try_from(id).map_err(|_| Status::Corrupted)?;
+        self.fs
+            .domains()
+            .get(index)
+            .copied()
+            .ok_or(Status::Corrupted)
+    }
+
+    /// Lève les limites du compte `id` le temps d'y reprendre des objets :
+    /// une limite de `u64::MAX` dit, jusqu'à la fin, une reprise en cours.
+    fn lift(&mut self, id: u32) -> Result<(), Status> {
+        self.fs.set_limit(id, u64::MAX).map_err(status)?;
+        self.fs.set_object_limit(id, u64::MAX).map_err(status)
+    }
+
+    /// Range `top` et tout ce qu'il contient dans le compte `id`, en
+    /// profondeur, chaque dossier avant ce qu'il contient ; une validation
+    /// au besoin entre deux objets (les comptes sont justes après chacun).
+    fn adopt_tree(&mut self, top: u64, id: u32, now: u64) -> Result<(), Status> {
+        self.mutate(now, |fs, budget| fs.move_to_domain(top, id, budget))?;
+        let mut stack: Vec<(u64, Vec<u8>)> = alloc::vec![(top, Vec::new())];
+        while let Some((dir, after)) = stack.pop() {
+            let after = (!after.is_empty()).then_some(after);
+            let page = self
+                .fs
+                .list(dir, after.as_deref(), PAGE, &mut budget())
+                .map_err(status)?;
+            let Some(last) = page.last() else {
+                continue;
+            };
+            stack.push((dir, last.name.clone()));
+            for entry in page {
+                self.mutate(now, |fs, budget| {
+                    fs.move_to_domain(entry.object, id, budget)
+                })?;
+                if entry.kind == ObjectKind::Directory {
+                    stack.push((entry.object, Vec::new()));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -175,5 +224,64 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             .sync()
             .map(|report| report.generation)
             .map_err(status)
+    }
+
+    /// Un compte est un domaine de quota du cœur. Celui d'un volume d'avant
+    /// (tout dans le domaine système) est fait au premier montage et tout
+    /// ce que tiennent `dirs` y est repris ; une reprise coupée (limite
+    /// encore levée) reprend au montage suivant.
+    fn account(
+        &mut self,
+        dirs: &[u64],
+        quota: Quota,
+        guard: bool,
+        taken: &[u32],
+        now: u64,
+    ) -> Result<Account, Status> {
+        self.fs.set_clock(now);
+        let first = *dirs.first().ok_or(Status::BadRequest)?;
+        let found = self.fs.stat(first, &mut budget()).map_err(status)?.domain;
+        let mut lifted = true;
+        let id = if found != 0 && !taken.contains(&found) {
+            lifted = self.record(found)?.limit == u64::MAX;
+            found
+        } else {
+            let kind = if guard {
+                DomainKind::Config
+            } else {
+                DomainKind::User
+            };
+            self.fs
+                .create_domain(u64::MAX, 0, 0, kind)
+                .map_err(status)?
+        };
+        for &dir in dirs {
+            let inside = self.fs.stat(dir, &mut budget()).map_err(status)?.domain == id;
+            if lifted || !inside {
+                if !lifted {
+                    self.lift(id)?;
+                    lifted = true;
+                }
+                self.adopt_tree(dir, id, now)?;
+            }
+        }
+        let held = self.record(id)?;
+        let blocks = quota.bytes.div_ceil(BLOCK_SIZE_U64);
+        // Ce qui y est reste : la limite ne descend pas sous l'usage.
+        self.fs
+            .set_limit(id, blocks.max(held.usage))
+            .map_err(status)?;
+        self.fs
+            .set_object_limit(id, quota.objects.max(held.objects))
+            .map_err(status)?;
+        if guard {
+            self.fs.guard(id).map_err(status)?;
+        }
+        Ok(Account {
+            id,
+            bytes: held.usage.saturating_mul(BLOCK_SIZE_U64),
+            objects: held.objects,
+            over: held.usage > blocks || held.objects > quota.objects,
+        })
     }
 }

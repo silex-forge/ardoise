@@ -15,13 +15,13 @@
 
 use ardoise_core::{
     BlockDevice, BlockDeviceMut, Budget, BuildOptions, CheckLimits, CheckReport, Dir, Entry, Error,
-    Filesystem, MemDevice, build, check, memory_bound,
+    Filesystem, FsWriter, MemDevice, WriteOptions, build, check, memory_bound,
 };
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     Block, BlockKind, DOMAIN_SIZE, DirEntry, DirNode, Domain, DomainKind, Extent, ExtentNode,
-    FormatError, MAX_DOMAINS, NodeContent, ObjectKind, ObjectNode, Pointer, Superblock, bitmap_get,
-    bitmap_set, encode_radix, radix_entry, seal_bitmap,
+    FormatError, MAX_DOMAINS, NodeContent, OBJ_ROOT, ObjectKind, ObjectNode, Pointer, Superblock,
+    bitmap_get, bitmap_set, encode_radix, radix_entry, seal_bitmap,
 };
 
 fn opts(n: u64) -> BuildOptions {
@@ -205,6 +205,50 @@ fn p4_domain_zero_must_be_the_system() {
     );
 }
 
+/// 0.18.0 : `check` recompte les objets de chaque domaine sur un volume
+/// qui dit les compter, et refuse un compte faux dans un sens comme dans
+/// l'autre ; sur un volume qui ne le dit pas, le compte n'est pas une
+/// promesse.
+#[test]
+fn objects_of_each_domain_are_recounted() {
+    let mut w = FsWriter::mount(base(64), WriteOptions::default()).unwrap();
+    let dom = w.create_domain(30, 1, 1, DomainKind::Data).unwrap();
+    let budget = &mut Budget::new(1 << 20);
+    let d = w
+        .create(OBJ_ROOT, b"d", ObjectKind::Directory, budget)
+        .unwrap();
+    w.set_domain(d, dom, budget).unwrap();
+    w.create(d, b"x", ObjectKind::File, budget).unwrap();
+    w.create(d, b"y", ObjectKind::Directory, budget).unwrap();
+    w.sync().unwrap();
+    let dev = w.into_device();
+    assert!(run_check(&dev).errors.is_empty());
+    let honest = domains_of(&dev)[1];
+    assert_eq!(honest.objects, 3);
+    for objects in [2, 4] {
+        let mut dev = dev.clone();
+        let mut n = get_node(&dev, 1);
+        let NodeContent::Inline(raw) = &mut n.content else {
+            panic!("table hors ligne")
+        };
+        let forged = Domain {
+            objects,
+            objects_limit: 10,
+            ..honest
+        };
+        raw[DOMAIN_SIZE..2 * DOMAIN_SIZE].copy_from_slice(&forged.encode());
+        set_node(&mut dev, &n);
+        let r = run_check(&dev);
+        assert_eq!(r.errors.len(), 1, "{objects} : {:?}", r.errors);
+        assert!(corrupted(1, FormatError::UsageMismatch)(&r.errors[0]));
+        // Sans le bit, le compte n'est pas vérifié (volume d'avant 0.18.0).
+        let mut old = sb(&dev);
+        old.ro_compat = 0;
+        write_sb(&mut dev, &old);
+        assert!(run_check(&dev).errors.is_empty());
+    }
+}
+
 /// Table de `count` domaines (liste d'étendues), usages justes.
 fn with_domains(count: u64) -> MemDevice {
     let mut dev = base(4096);
@@ -226,6 +270,8 @@ fn with_domains(count: u64) -> MemDevice {
                 user: i,
                 application: 0,
                 kind: DomainKind::User,
+                objects_limit: 0,
+                objects: 0,
             }
             .encode(),
         );

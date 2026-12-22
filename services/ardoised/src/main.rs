@@ -31,6 +31,14 @@
 //! table nomme sont repris de `home` dans le dossier privé, validés avant
 //! de servir. Une table douteuse arrête le service sans rien servir.
 //!
+//! **Les quotas** (0.18.0) viennent de la même table : le dossier privé de
+//! chaque client `prive` est un compte à lui, borné par son quota, sa place
+//! gardée contre les autres ; `home` et les dossiers privés des clients
+//! `partage`, un compte commun borné par la somme des leurs. Un volume
+//! d'avant est repris dans ces comptes au premier démarrage, avant de
+//! servir. Un compte qui ne peut pas être rangé est dit au journal
+//! (`FAILED`) ; le service sert quand même.
+//!
 //! **Sans table**, comme avant : tout appelant que le manifeste autorise
 //! reçoit `home` en écriture, aucun dossier privé ; le service le dit au
 //! journal. Le dossier `system` n'est donné à personne. Un client peut
@@ -53,7 +61,7 @@ use ardoise_core::WriteOptions;
 use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, say};
 #[cfg(feature = "partition")]
 use ardoise_serve::ArdoiseVolume;
-use ardoise_serve::{Adoption, SHARED_DIR, Server, Space, Volume, parse_table};
+use ardoise_serve::{Accounted, Adoption, SHARED_DIR, Server, Space, Volume, parse_table};
 use basalte_sys::heap::{ProcessHeap, heap_words};
 use basalte_sys::{clock_now, process_exit};
 
@@ -127,7 +135,11 @@ fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
                 .say();
         }
     }
-    // Dossiers faits et fichiers repris : durables avant toute demande.
+    for accounted in server.account(&table, now) {
+        say_account(&accounted);
+    }
+    // Dossiers faits, fichiers et comptes repris : durables avant toute
+    // demande.
     if server.commit().is_err() {
         fail(b"private folders not committed", EXIT_VOLUME);
     }
@@ -136,6 +148,42 @@ fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
         .decimal(u64::try_from(table.len()).unwrap_or(u64::MAX))
         .text(b" clients of the table, private folders under prive/")
         .say();
+}
+
+/// Dit au journal le compte d'un client : ce qu'il tient, son quota.
+fn say_account(accounted: &Accounted<'_>) {
+    let line = Line::new()
+        .text(b"ardoised: quota of ")
+        .text(accounted.name);
+    let account = match &accounted.result {
+        Ok(account) => account,
+        Err(status) => {
+            line.text(b" not applied, FAILED status ")
+                .decimal(status.code())
+                .say();
+            return;
+        }
+    };
+    let line = line
+        .text(b": ")
+        .decimal(account.bytes / 1024)
+        .text(b" KiB of ")
+        .decimal(accounted.quota.bytes / 1024)
+        .text(b" KiB, ")
+        .decimal(account.objects)
+        .text(b" of ")
+        .decimal(accounted.quota.objects)
+        .text(b" files");
+    let line = if accounted.guarded {
+        line.text(b", room kept")
+    } else {
+        line
+    };
+    if account.over {
+        line.text(b", over quota, nothing more enters").say();
+    } else {
+        line.say();
+    }
 }
 
 #[cfg(feature = "essai-mort")]

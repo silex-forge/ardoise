@@ -23,13 +23,14 @@ use ardoise_core::{BuildOptions, FsWriter, MemDevice, WriteOptions, build};
 use ardoise_proto::{DATA_MAX, Kind, Metadata, NAME_MAX, Status, Words};
 use ardoise_serve::{
     ADOPT_MAX, Admission, Adoption, ArdoiseVolume, DERIVED, GRANTS_MAX, GrantError, PRIVATE_DIR,
-    SHARED_DIR, Server, Space, TableError, Volume, parse_table,
+    Quota, SHARED_DIR, Server, Space, TableError, Volume, parse_table,
 };
 use common::*;
 
 /// Le bureau (rang 9) partage `home` ; `reseau` (14) et `reglages` (15)
 /// n'ont que leur dossier privé ; `reseau` reprend `.reseau` de `home`.
-const TABLE: &[u8] = b"9:bureau:partage;14:reseau:prive:.reseau;15:reglages:prive";
+const TABLE: &[u8] =
+    b"9:bureau:partage:1M/64;14:reseau:prive:64K/16:.reseau;15:reglages:prive:64K/16";
 const BUREAU: u64 = 9;
 const RESEAU: u64 = 14;
 const REGLAGES: u64 = 15;
@@ -83,23 +84,35 @@ fn the_table_reads_ranks_names_spaces_and_files() {
                 caller: 9,
                 name: b"bureau",
                 space: Space::Shared,
+                quota: Quota {
+                    bytes: 1 << 20,
+                    objects: 64,
+                },
                 adopt: vec![],
             },
             Admission {
                 caller: 14,
                 name: b"reseau",
                 space: Space::Private,
+                quota: Quota {
+                    bytes: 64 << 10,
+                    objects: 16,
+                },
                 adopt: vec![b".reseau".as_slice()],
             },
             Admission {
                 caller: 15,
                 name: b"reglages",
                 space: Space::Private,
+                quota: Quota {
+                    bytes: 64 << 10,
+                    objects: 16,
+                },
                 adopt: vec![],
             },
         ]
     );
-    let two = parse_table(b"0:a:prive:x,y").unwrap();
+    let two = parse_table(b"0:a:prive:4K/1:x,y").unwrap();
     assert_eq!(two[0].adopt, [b"x".as_slice(), b"y"]);
     assert_eq!(SHARED_DIR, b"home");
     assert_eq!(PRIVATE_DIR, b"prive");
@@ -108,7 +121,7 @@ fn the_table_reads_ranks_names_spaces_and_files() {
 #[test]
 fn a_doubtful_table_is_refused_whole() {
     let too_many: Vec<u8> = (0..=GRANTS_MAX)
-        .map(|i| format!("{i}:s{i}:prive"))
+        .map(|i| format!("{i}:s{i}:prive:4K/1"))
         .collect::<Vec<_>>()
         .join(";")
         .into_bytes();
@@ -116,35 +129,39 @@ fn a_doubtful_table_is_refused_whole() {
         .map(|i| format!("f{i}"))
         .collect::<Vec<_>>()
         .join(",");
-    let too_many_files = format!("1:a:prive:{files}").into_bytes();
+    let too_many_files = format!("1:a:prive:4K/1:{files}").into_bytes();
     let cases: &[(&[u8], TableError)] = &[
         (b"", TableError::Empty),
         (b";", TableError::Syntax),
-        (b"1:a:prive;", TableError::Syntax),
+        (b"1:a:prive:4K/1;", TableError::Syntax),
+        // Le quota (0.18.0) : obligatoire, avant les fichiers à reprendre.
+        (b"1:a:prive", TableError::Syntax),
+        (b"1:a:prive:x", TableError::Quota),
+        (b"1:a:prive:.reseau", TableError::Quota),
         (b"1:a", TableError::Syntax),
-        (b"1:a:prive:x:y", TableError::Syntax),
-        (b"1:a:prive:", TableError::Name),
-        (b"1:a:prive:x,", TableError::Name),
-        (b"1:a:prive:x,x", TableError::Duplicate),
-        (b" 1:a:prive", TableError::Caller),
-        (b"x:a:prive", TableError::Caller),
-        (b"-1:a:prive", TableError::Caller),
-        (b"01:a:prive", TableError::Caller),
-        (b":a:prive", TableError::Caller),
+        (b"1:a:prive:4K/1:x:y", TableError::Syntax),
+        (b"1:a:prive:4K/1:", TableError::Name),
+        (b"1:a:prive:4K/1:x,", TableError::Name),
+        (b"1:a:prive:4K/1:x,x", TableError::Duplicate),
+        (b" 1:a:prive:4K/1", TableError::Caller),
+        (b"x:a:prive:4K/1", TableError::Caller),
+        (b"-1:a:prive:4K/1", TableError::Caller),
+        (b"01:a:prive:4K/1", TableError::Caller),
+        (b":a:prive:4K/1", TableError::Caller),
         // Le bit des poignées dérivées : jamais une étiquette d'`init`.
-        (b"9223372036854775808:a:prive", TableError::Caller),
-        (b"99999999999999999999:a:prive", TableError::Caller),
-        (b"1::prive", TableError::Name),
-        (b"1:.:prive", TableError::Name),
-        (b"1:..:prive", TableError::Name),
-        (b"1:a/b:prive", TableError::Name),
-        (b"1:a\0:prive", TableError::Name),
-        (b"1:a:prive:../x", TableError::Name),
-        (b"1:a:prive:d/x", TableError::Name),
-        (b"1:a:public", TableError::Space),
-        (b"1:a:Prive", TableError::Space),
-        (b"1:a:prive;1:b:prive", TableError::Duplicate),
-        (b"1:a:prive;2:a:partage", TableError::Duplicate),
+        (b"9223372036854775808:a:prive:4K/1", TableError::Caller),
+        (b"99999999999999999999:a:prive:4K/1", TableError::Caller),
+        (b"1::prive:4K/1", TableError::Name),
+        (b"1:.:prive:4K/1", TableError::Name),
+        (b"1:..:prive:4K/1", TableError::Name),
+        (b"1:a/b:prive:4K/1", TableError::Name),
+        (b"1:a\0:prive:4K/1", TableError::Name),
+        (b"1:a:prive:4K/1:../x", TableError::Name),
+        (b"1:a:prive:4K/1:d/x", TableError::Name),
+        (b"1:a:public:4K/1", TableError::Space),
+        (b"1:a:Prive:4K/1", TableError::Space),
+        (b"1:a:prive:4K/1;1:b:prive:4K/1", TableError::Duplicate),
+        (b"1:a:prive:4K/1;2:a:partage:4K/1", TableError::Duplicate),
         (&too_many, TableError::Full),
         (&too_many_files, TableError::Full),
     ];
@@ -158,7 +175,7 @@ fn a_doubtful_table_is_refused_whole() {
     }
     // À la borne : permis.
     let at_bound: Vec<u8> = (0..GRANTS_MAX)
-        .map(|i| format!("{i}:s{i}:prive"))
+        .map(|i| format!("{i}:s{i}:prive:4K/1"))
         .collect::<Vec<_>>()
         .join(";")
         .into_bytes();
@@ -467,6 +484,10 @@ fn an_admission_refuses_what_it_cannot_keep_apart() {
         caller: 20,
         name: b"reseau",
         space: Space::Private,
+        quota: Quota {
+            bytes: 4096,
+            objects: 1,
+        },
         adopt: vec![],
     };
     assert_eq!(server.borrow_mut().admit(&thief, 5), Err(GrantError::Taken));

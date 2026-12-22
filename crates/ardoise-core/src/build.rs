@@ -403,6 +403,8 @@ pub fn build_with<D: BlockDeviceMut>(
         user: 0,
         application: 0,
         kind: DomainKind::System,
+        objects_limit: 0,
+        objects: 0,
     };
     let domains = Pending {
         id: OBJ_DOMAINS,
@@ -424,6 +426,9 @@ pub fn build_with<D: BlockDeviceMut>(
     });
     let sb = Superblock {
         mirror: false,
+        // Un seul domaine, le système, qui ne compte pas ses objets : les
+        // comptes sont justes sans le dire ; la première validation le dit
+        // (0.18.0). L'image construite reste celle des vecteurs figés.
         ro_compat: 0,
         compat: 0,
         total_blocks: total,

@@ -17,7 +17,7 @@
 //!   (`SharedBlock`) sans être relu ni parcouru ; aucun graphe partagé ne
 //!   peut donc multiplier le travail ;
 //! - une fiche de 24 octets par objet de la table et de 40 par dossier, plus
-//!   16 octets par domaine : chaque fiche correspond à un bloc réellement lu
+//!   32 octets par domaine : chaque fiche correspond à un bloc réellement lu
 //!   (un nœud d'objet, un enregistrement de la table des domaines) ;
 //! - des piles et des tampons de taille constante (au plus 7 niveaux de
 //!   radix, 8 niveaux d'arbre B+, une étendue de 64 Kio).
@@ -35,8 +35,8 @@ use alloc::vec::Vec;
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DOMAIN_SIZE, DirNode, Domain, Extent, ExtentNode,
     FIRST_USER_OBJECT, FormatError, MAX_DOMAINS, NodeContent, OBJ_DOMAINS, OBJ_ROOT, ObjectKind,
-    ObjectNode, Pointer, RADIX_FANOUT, blocks_for, check_bitmap, check_domain, check_radix,
-    positions, radix_capacity, radix_entry,
+    ObjectNode, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS, blocks_for, check_bitmap,
+    check_domain, check_radix, positions, radix_capacity, radix_entry,
 };
 
 use crate::fs::{check_bounds, corrupt};
@@ -97,7 +97,7 @@ const WINDOW_COST: u64 = WINDOW as u64 + 64;
 /// Mémoire de travail d'une vérification, au plus, pour un volume de
 /// `total_blocks` blocs dont `blocks` sont atteints, `objects` objets,
 /// `dirs` dossiers et `domains` domaines : la carte des blocs atteints, puis
-/// 24 octets par objet, 40 par dossier et 16 par domaine (doublés au pire par
+/// 24 octets par objet, 40 par dossier et 32 par domaine (doublés au pire par
 /// la croissance des tableaux), plus une constante.
 #[must_use]
 pub fn memory_bound(total_blocks: u64, blocks: u64, objects: u64, dirs: u64, domains: u64) -> u64 {
@@ -106,7 +106,7 @@ pub fn memory_bound(total_blocks: u64, blocks: u64, objects: u64, dirs: u64, dom
         .saturating_mul(WINDOW_COST)
         .saturating_add(objects.saturating_mul(48))
         .saturating_add(dirs.saturating_mul(80))
-        .saturating_add(domains.saturating_mul(32))
+        .saturating_add(domains.saturating_mul(64))
 }
 
 /// Fiche d'un objet de la table.
@@ -129,11 +129,14 @@ struct DirRec {
     node: Pointer,
 }
 
-/// Domaine : usage annoncé, usage recompté.
+/// Domaine : usage annoncé, usage recompté ; objets annoncés, objets
+/// recomptés (0.18.0).
 #[derive(Clone, Copy, Debug)]
 struct DomRec {
     declared: u64,
     counted: u64,
+    declared_objects: u64,
+    counted_objects: u64,
 }
 
 struct Ctx<'a, D> {
@@ -425,7 +428,13 @@ fn count_domain<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) {
         .ok()
         .and_then(|i| list.get_mut(i))
     {
-        Some(d) => d.counted = d.counted.saturating_add(node.blocks),
+        Some(d) => {
+            d.counted = d.counted.saturating_add(node.blocks);
+            // Le domaine système ne compte pas ses objets.
+            if node.domain != 0 {
+                d.counted_objects = d.counted_objects.saturating_add(1);
+            }
+        }
         None => c.error(corrupt(0, node.id)(FormatError::UnknownDomain)),
     }
 }
@@ -563,6 +572,8 @@ fn domain_table<D: BlockDevice>(c: &mut Ctx<'_, D>, node: &ObjectNode) -> Result
             list.push(DomRec {
                 declared: d.usage,
                 counted: 0,
+                declared_objects: d.objects,
+                counted_objects: 0,
             });
         }
         if n == 0 {
@@ -752,12 +763,18 @@ fn set_state<D: BlockDevice>(c: &mut Ctx<'_, D>, i: usize, verdict: u8) {
     }
 }
 
-/// Usage de chaque domaine : la somme des blocs comptés de ses objets.
+/// Usage de chaque domaine : la somme des blocs comptés de ses objets ; et,
+/// sur un volume qui le dit ([`RO_COMPAT_OBJECT_COUNTS`]), le nombre de ses
+/// objets.
 fn domain_usage<D: BlockDevice>(c: &mut Ctx<'_, D>) {
     let Some(list) = c.domains.take() else {
         return;
     };
-    if list.iter().any(|d| d.declared != d.counted) {
+    let objects = c.fs.superblock().ro_compat & RO_COMPAT_OBJECT_COUNTS != 0;
+    if list
+        .iter()
+        .any(|d| d.declared != d.counted || (objects && d.declared_objects != d.counted_objects))
+    {
         c.error(corrupt(0, OBJ_DOMAINS)(FormatError::UsageMismatch));
     }
 }

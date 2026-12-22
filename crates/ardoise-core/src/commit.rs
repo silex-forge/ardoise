@@ -12,9 +12,9 @@ use alloc::vec::Vec;
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DirNode, Extent, FormatError, HEADER_SIZE,
-    MAX_INLINE, MAX_NODE_EXTENTS, NodeContent, OBJ_DOMAINS, Pointer, RADIX_FANOUT, Superblock,
-    bitmap_get, bitmap_set, check_radix, encode_radix, radix_capacity, radix_digit, radix_entry,
-    radix_height_for, seal_bitmap,
+    MAX_INLINE, MAX_NODE_EXTENTS, NodeContent, OBJ_DOMAINS, Pointer, RADIX_FANOUT,
+    RO_COMPAT_OBJECT_COUNTS, Superblock, bitmap_get, bitmap_set, check_radix, encode_radix,
+    radix_capacity, radix_digit, radix_entry, radix_height_for, seal_bitmap,
 };
 
 use crate::fs::corrupt;
@@ -767,6 +767,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             mirror: false,
             // Une fonction compatible inconnue est effacée (5.4).
             compat: 0,
+            // Les domaines comptent leurs objets (0.18.0) : dit dès la
+            // première validation, un volume d'avant compris.
+            ro_compat: sb.ro_compat | RO_COMPAT_OBJECT_COUNTS,
             generation,
             object_table,
             space_map,

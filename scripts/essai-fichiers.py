@@ -564,7 +564,19 @@ def subtree(esp: pathlib.Path, work: pathlib.Path) -> int:
 PRIVATE = (
     r"^fs: client 1 bureau shares home, private folder by handle$",
     r"^fs: client 2 reseau in its private folder only$",
+    # Les comptes (0.18.0) : home et le dossier privé du bureau ensemble,
+    # celui de reseau à part, sa place gardée.
+    r"^fs: quota of home: \d+ KiB of 1048576 KiB, \d+ of 100000 files$",
+    r"^fs: quota of reseau: \d+ KiB of 256 KiB, 1 of 8 files, room kept$",
     r"^fs: serving 2 clients of the table, private folders under prive/$",
+)
+
+# Le bureau remplit le volume quand reseau le demande ; reseau écrit encore
+# dans son dossier privé, et se voit refuser ce qui passe son quota.
+QUOTA_WITNESS = (
+    r"^bureau: bureau filled the volume, \d+ KiB in home, refused for lack of space$",
+    r"^reseau: reseau keeps writing in its private folder, the volume full$",
+    r"^reseau: reseau refused beyond its quota, 320 KiB and file 9$",
 )
 
 PRIVATE_WITNESS = (
@@ -583,6 +595,11 @@ def private(esp: pathlib.Path, work: pathlib.Path) -> int:
         at = 0
         for line in PRIVATE:
             at = machine.expect(line, at).end()
+        # Remplir 8 Mio par demandes de 256 octets : plus long sans KVM.
+        machine.end += 180
+        quota = at
+        for line in QUOTA_WITNESS:
+            quota = machine.expect(line, quota).end()
         # `reseau` et l'intrus, dans un ordre quelconque, avant le bureau.
         first = machine.expect(
             r"^reseau: reseau keeps its phrase in its private folder, "
@@ -597,7 +614,10 @@ def private(esp: pathlib.Path, work: pathlib.Path) -> int:
         for line in ("FAILED", "panic", "crashed", "restarting", "serving home"):
             if line in log:
                 raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
-        print("essai-fichiers (prive) : table des clients lue, phrase de reseau dans son "
+        print("essai-fichiers (prive) : table des clients lue, comptes rangés ; le "
+              "bureau remplit le volume, reseau écrit encore dans son dossier privé et "
+              "se voit refuser ce qui passe son quota d'octets et de fichiers ; "
+              "phrase de reseau dans son "
               "dossier privé, home hors de sa portée ; le bureau ne l'atteint ni par .., "
               "ni par chemin absolu, ni par son nom, ni par poignée dérivée ; intrus "
               "refusé ; dossier privé du bureau à part ; machine éteinte")

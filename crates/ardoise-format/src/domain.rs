@@ -14,9 +14,10 @@ use crate::{DOMAIN_SIZE, DomainKind, FormatError, MAX_DOMAINS};
 /// Algorithme de chiffrement 0 : aucun (seul connu en v2).
 pub const CIPHER_NONE: u8 = 0;
 /// Fin des champs définis de l'enregistrement (le reste est réservé).
-const DEFINED: usize = 40;
+const DEFINED: usize = 56;
 
-/// Domaine de quota : limite et usage en blocs, identité.
+/// Domaine de quota : limite et usage en blocs, limite et nombre d'objets
+/// (0.18.0), identité.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Domain {
     /// Limite en blocs (`u64::MAX` : sans limite).
@@ -30,6 +31,13 @@ pub struct Domain {
     pub application: u64,
     /// Genre.
     pub kind: DomainKind,
+    /// Limite en objets, fichiers et dossiers (`u64::MAX` : sans limite ;
+    /// 0 dans le domaine système, qui ne les compte pas).
+    pub objects_limit: u64,
+    /// Objets comptés : fichiers et dossiers du domaine (jamais ceux du
+    /// domaine système). Juste seulement sur un volume qui porte
+    /// [`crate::RO_COMPAT_OBJECT_COUNTS`].
+    pub objects: u64,
 }
 
 impl Domain {
@@ -50,8 +58,10 @@ impl Domain {
         if r.u32()? != 0 {
             return Err(FormatError::UnknownCipher);
         }
+        let objects_limit = r.u64()?;
+        let objects = r.u64()?;
         r.zeros(DOMAIN_SIZE - DEFINED)?;
-        if usage > limit {
+        if usage > limit || objects > objects_limit {
             return Err(FormatError::DomainOverLimit);
         }
         Ok(Self {
@@ -60,6 +70,8 @@ impl Domain {
             user,
             application,
             kind,
+            objects_limit,
+            objects,
         })
     }
 
@@ -68,20 +80,26 @@ impl Domain {
     pub fn encode(&self) -> [u8; DOMAIN_SIZE] {
         let mut b = [0u8; DOMAIN_SIZE];
         let mut w = Writer::new(&mut b);
-        // 4 × 8 + 1 octets dans 128 : ne peut pas échouer.
+        // 56 octets dans 128 : ne peut pas échouer.
         let _ = w
             .u64(self.limit)
             .and_then(|()| w.u64(self.usage))
             .and_then(|()| w.u64(self.user))
             .and_then(|()| w.u64(self.application))
-            .and_then(|()| w.u8(self.kind as u8));
+            .and_then(|()| w.u8(self.kind as u8))
+            .and_then(|()| w.u8(CIPHER_NONE))
+            .and_then(|()| w.u16(0))
+            .and_then(|()| w.u32(0))
+            .and_then(|()| w.u64(self.objects_limit))
+            .and_then(|()| w.u64(self.objects));
         b
     }
 }
 
 /// Règles de la table entière (5.11) : de 1 à [`MAX_DOMAINS`] domaines ; le
 /// domaine 0 est le système (genre système, utilisateur et application 0,
-/// sans limite) ; aucun autre n'est de genre système.
+/// sans limite de blocs, objets ni limités ni comptés) ; aucun autre n'est
+/// de genre système.
 pub fn validate_domains(list: &[Domain]) -> Result<(), FormatError> {
     if list.is_empty() || list.len() as u64 > MAX_DOMAINS {
         return Err(FormatError::BadSize);
@@ -96,7 +114,12 @@ pub fn validate_domains(list: &[Domain]) -> Result<(), FormatError> {
 pub fn check_domain(index: usize, d: &Domain) -> Result<(), FormatError> {
     let system = d.kind == DomainKind::System;
     let ok = if index == 0 {
-        system && d.user == 0 && d.application == 0 && d.limit == u64::MAX
+        system
+            && d.user == 0
+            && d.application == 0
+            && d.limit == u64::MAX
+            && d.objects_limit == 0
+            && d.objects == 0
     } else {
         !system
     };

@@ -9,9 +9,13 @@
 //! intrus   caps = [endpoint:fs, endpoint:bureau, log]       (hors table)
 //! ```
 //!
-//! `reseau` range sa phrase dans son dossier privé, vérifie qu'il n'atteint
-//! pas `home`, puis appelle le bureau ; `intrus` constate qu'il est refusé
-//! et l'appelle aussi. Le bureau attend les deux appels, puis tente
+//! `reseau` demande d'abord au bureau de remplir le volume (0.18.0) : le
+//! bureau écrit dans `home` jusqu'au refus, le volume plein, et lui
+//! répond. `reseau` range alors sa phrase dans son dossier privé, y récrit
+//! un état de 96 Kio (trois fois : un remplacement tient deux fois la place), se voit refuser ce qui passe son quota d'octets et
+//! de fichiers, vérifie qu'il n'atteint pas `home`, puis appelle le
+//! bureau ; `intrus` constate qu'il est refusé et l'appelle aussi. Le
+//! bureau attend les deux appels, rend la place prise, puis tente
 //! d'atteindre la phrase de `reseau` par `..`, par un chemin absolu, par
 //! son nom, par une poignée dérivée, et par la demande du dossier privé ;
 //! il n'y trouve rien, a son propre dossier privé, et éteint la machine.
@@ -43,6 +47,16 @@ const LABEL: u32 = 0x5052_4956;
 /// Ce que dit un témoin au bureau.
 const RESEAU_DONE: u64 = 1;
 const INTRUDER_DONE: u64 = 2;
+/// `reseau` demande au bureau de remplir le volume.
+const RESEAU_READY: u64 = 3;
+/// Le fichier dont le bureau remplit `home`.
+const FILLER: &[u8] = b"plein";
+/// Ce que `reseau` écrit : son état, puis de quoi passer son quota de
+/// 256 Kio (table de `scripts/services.sh prive`). L'état, 96 Kio, passe
+/// ce que le remplissage laisse par hasard (un granule de 16 blocs) : sans
+/// sa place gardée, `reseau` ne l'écrirait pas.
+static BIG: [u8; 320 << 10] = [0; 320 << 10];
+const STATE: usize = 96 << 10;
 const SECOND: u64 = 1_000_000_000;
 
 const PHRASE_FILE: &[u8] = b".reseau";
@@ -184,6 +198,26 @@ fn nothing_reached(fs: &mut Fs<'_>) {
     );
 }
 
+/// Remplit `home` du fichier [`FILLER`], 256 octets par demande, jusqu'au
+/// refus ; rend le refus et les octets écrits.
+fn fill(fs: &mut Fs<'_>) -> (Status, u64) {
+    let Ok(opened) = fs.open(FILLER, OpenFlags::WRITE.union(OpenFlags::CREATE)) else {
+        fail(b"filler not created")
+    };
+    let chunk = [0xA5u8; DATA_MAX];
+    let mut at = 0u64;
+    let refusal = loop {
+        match fs.write(opened.handle, at, &chunk) {
+            Ok(()) => at = at.saturating_add(DATA_MAX as u64),
+            Err(Error::Refused(status)) => break status,
+            Err(_) => fail(b"filling, transport"),
+        }
+    };
+    let _ = fs.close(opened.handle);
+    check(fs.sync().is_ok(), b"filler not committed");
+    (refusal, at)
+}
+
 /// Dit au bureau que ce témoin a fini, avec `code`.
 fn tell(word: u64, code: u64) {
     // SAFETY: ce processus est un service lancé par `init`, `word` est son
@@ -204,12 +238,69 @@ fn tell(word: u64, code: u64) {
     );
 }
 
-/// `reseau` : sa phrase dans son dossier privé, `home` hors d'atteinte.
+/// `reseau` : le volume plein, sa phrase et son état dans son dossier
+/// privé, refusé au-delà de son quota, `home` hors d'atteinte.
 fn reseau(fs: &mut Fs<'_>, word: u64) -> ! {
     check(count(fs, |_| true) == 0, b"private folder not empty");
+    tell(word, RESEAU_READY);
     check(fs.replace(PHRASE_FILE, PHRASE).is_ok(), b"phrase not kept");
     check(fs.sync().is_ok(), b"sync");
     check(holds(fs, PHRASE_FILE, PHRASE), b"phrase changed");
+    let state = BIG.get(..STATE).unwrap_or(&[]);
+    for _ in 0..3 {
+        if let Err(error) = fs.replace(b"etat", state) {
+            let status = match error {
+                Error::Refused(status) => status.code(),
+                _ => u64::MAX,
+            };
+            Line::new()
+                .text(b"private-witness: FAILED state not kept, home full, status ")
+                .decimal(status)
+                .say();
+            process_exit(1)
+        }
+        check(fs.sync().is_ok(), b"state not committed");
+    }
+    say(b"private-witness: reseau keeps writing in its private folder, the volume full\n");
+    check(
+        fs.replace(b"trop", &BIG) == Err(Error::Refused(Status::QuotaExceeded)),
+        b"beyond the byte quota",
+    );
+    // Huit fichiers et dossiers : le dossier, la phrase, l'état, et cinq de
+    // plus (bien en deçà du quota d'octets : c'est le compte qui refuse).
+    let mut made = 0u32;
+    let refusal = loop {
+        let mut name = *b"d00";
+        name[1] = b'0'.wrapping_add(u8::try_from(made / 10).unwrap_or(0));
+        name[2] = b'0'.wrapping_add(u8::try_from(made % 10).unwrap_or(0));
+        match fs.make_dir(&name) {
+            Ok(()) => made = made.saturating_add(1),
+            Err(error) => break error,
+        }
+        check(made <= 20, b"no file quota");
+    };
+    check(
+        refusal == Error::Refused(Status::QuotaExceeded) && made == 5,
+        b"beyond the file quota",
+    );
+    check(
+        holds(fs, PHRASE_FILE, PHRASE),
+        b"phrase changed by a refusal",
+    );
+    // Rendu : la place revient au compte, seule la phrase reste.
+    check(fs.remove(b"etat").is_ok(), b"state not removed");
+    for made in 0..5u8 {
+        check(
+            fs.remove(&[b'd', b'0', b'0'.wrapping_add(made)]).is_ok(),
+            b"folder not removed",
+        );
+    }
+    check(fs.make_dir(b"encore").is_ok(), b"room not given back");
+    check(fs.remove(b"encore").is_ok(), b"folder not removed");
+    Line::new()
+        .text(b"private-witness: reseau refused beyond its quota, 320 KiB and file ")
+        .decimal(u64::from(made).saturating_add(4))
+        .say();
     check(
         fs.stat_path(b"Bienvenue.txt") == Err(Error::Refused(Status::NotFound)),
         b"home reached",
@@ -254,10 +345,11 @@ fn intruder(fs: &mut Fs<'_>, word: u64) -> ! {
     process_exit(0)
 }
 
-/// Le bureau : attend les deux autres, cherche la phrase, n'en trouve
-/// rien, a son propre dossier privé, éteint.
+/// Le bureau : remplit le volume quand `reseau` le demande, attend les
+/// deux autres, rend la place, cherche la phrase, n'en trouve rien, a son
+/// propre dossier privé, éteint.
 fn bureau(fs: &mut Fs<'_>, endpoint: u64, power: u64) -> ! {
-    let deadline = clock_now(0).unwrap_or(0).saturating_add(20 * SECOND);
+    let deadline = clock_now(0).unwrap_or(0).saturating_add(120 * SECOND);
     let mut heard = [false; 2];
     while !heard.iter().all(|h| *h) {
         let message = match receive(endpoint, deadline) {
@@ -267,12 +359,23 @@ fn bureau(fs: &mut Fs<'_>, endpoint: u64, power: u64) -> ! {
         };
         // L'étiquette de l'appel est le rang de l'appelant, posé par `init`.
         match (message.label, message.words[0]) {
+            (RESEAU_RANK, RESEAU_READY) => {
+                let (refusal, written) = fill(fs);
+                check(refusal == Status::NoSpace, b"home not full");
+                Line::new()
+                    .text(b"private-witness: bureau filled the volume, ")
+                    .decimal(written / 1024)
+                    .text(b" KiB in home, refused for lack of space")
+                    .say();
+            }
             (RESEAU_RANK, RESEAU_DONE) => heard[0] = true,
             (INTRUDER_RANK, INTRUDER_DONE) => heard[1] = true,
             _ => fail(b"unexpected caller"),
         }
         let _ = reply(message_info(0, 0, LABEL, false), [0; 4]);
     }
+    check(fs.remove(FILLER).is_ok(), b"filler not removed");
+    check(fs.sync().is_ok(), b"removal not committed");
     check(
         count(fs, |name| {
             matches!(name, b"Bienvenue.txt" | b"Documents" | b"Images")

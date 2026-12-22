@@ -15,7 +15,8 @@ use ardoise_core::{
     SCRUB_STEP_BLOCKS, ScrubCursor, WriteOptions,
 };
 use ardoise_format::{
-    BITMAP_BITS, BLOCK_SIZE, Block, DomainKind, FormatError, OBJ_ROOT, ObjectKind, radix_entry,
+    BITMAP_BITS, BLOCK_SIZE, Block, DomainKind, FormatError, OBJ_ROOT, ObjectKind, Superblock,
+    radix_entry,
 };
 use ardoise_sim::SimDisk;
 use ardoise_sim::model::{Item, paths_of};
@@ -247,6 +248,209 @@ fn quotas_are_exact_and_a_refusal_has_no_effect() {
         (got.limit, got.usage, got.user, got.application),
         (6, 6, 7, 9)
     );
+}
+
+/// 0.18.0 : un domaine compte ses objets, fichiers et dossiers, et les
+/// limite ; le compte suit créations, suppressions, déplacements entre
+/// domaines, et survit au remontage. Le domaine système ne compte rien.
+#[test]
+fn objects_are_counted_and_limited_per_domain() {
+    let mut w = world(512);
+    let dom = w.w.create_domain(u64::MAX, 7, 9, DomainKind::Data).unwrap();
+    assert_eq!(w.w.domains()[dom as usize].objects_limit, u64::MAX);
+    let d = w.create(OBJ_ROOT, b"d", true).unwrap();
+    w.set_domain(d, dom).unwrap();
+    let objects = |w: &World<SimDisk>| w.w.domains()[dom as usize].objects;
+    assert_eq!(objects(&w), 1);
+    w.w.set_object_limit(dom, 3).unwrap();
+    w.create(d, b"f", false).unwrap();
+    let sub = w.create(d, b"sub", true).unwrap();
+    assert_eq!(objects(&w), 3);
+    w.same();
+    // Un objet de plus : refusé, sans effet, fichier comme dossier.
+    assert_eq!(w.create(d, b"g", false), Err(Error::QuotaExceeded));
+    assert_eq!(w.create(sub, b"h", true), Err(Error::QuotaExceeded));
+    assert_eq!(objects(&w), 3);
+    w.same();
+    // Un fichier qui entre dans le domaine y compte ; refusé au-delà.
+    w.create(OBJ_ROOT, b"dehors", false).unwrap();
+    assert_eq!(
+        w.rename((OBJ_ROOT, b"dehors"), (d, b"dedans"), false),
+        Err(Error::QuotaExceeded)
+    );
+    w.same();
+    // Supprimer rend sa place ; renommer dans le domaine ne change rien.
+    w.remove(d, b"f").unwrap();
+    assert_eq!(objects(&w), 2);
+    w.rename((OBJ_ROOT, b"dehors"), (d, b"dedans"), false)
+        .unwrap();
+    assert_eq!(objects(&w), 3);
+    w.rename((d, b"dedans"), (sub, b"ici"), false).unwrap();
+    assert_eq!(objects(&w), 3);
+    // Sortir un fichier du domaine le décompte.
+    w.rename((sub, b"ici"), (OBJ_ROOT, b"revenu"), false)
+        .unwrap();
+    assert_eq!(objects(&w), 2);
+    // Remplacer par renommage : la cible retirée est décomptée.
+    w.create(d, b"a", false).unwrap();
+    w.rename((d, b"a"), (OBJ_ROOT, b"revenu"), true).unwrap();
+    assert_eq!(objects(&w), 2);
+    w.same();
+    // Né puis supprimé avant toute validation : rien ne reste compté.
+    w.create(d, b"bref", false).unwrap();
+    w.remove(d, b"bref").unwrap();
+    assert_eq!(objects(&w), 2);
+    assert_eq!(w.w.set_object_limit(dom, 1), Err(Error::QuotaExceeded));
+    assert_eq!(w.w.set_object_limit(0, 5), Err(Error::UnknownDomain));
+    w.same();
+    w.sync();
+    let again = FsWriter::mount(w.w.into_device().current(), WriteOptions::default()).unwrap();
+    let got = again.domains()[dom as usize];
+    assert_eq!((got.objects, got.objects_limit), (2, 3));
+    assert_eq!(
+        (again.domains()[0].objects, again.domains()[0].objects_limit),
+        (0, 0)
+    );
+    assert_ne!(
+        again.committed().superblock().ro_compat & ardoise_format::RO_COMPAT_OBJECT_COUNTS,
+        0
+    );
+}
+
+/// 0.18.0 : `move_to_domain` range un dossier plein sans toucher à ce
+/// qu'il contient ; reprendre un arbre se fait des feuilles vers la racine,
+/// et les comptes sont justes après chaque pas.
+#[test]
+fn a_filled_tree_moves_to_a_domain_object_by_object() {
+    let mut w = world(512);
+    let dom = w.w.create_domain(u64::MAX, 1, 1, DomainKind::User).unwrap();
+    let d = w.create(OBJ_ROOT, b"d", true).unwrap();
+    let sub = w.create(d, b"sub", true).unwrap();
+    let f = w.create(sub, b"f", false).unwrap();
+    w.write(f, 0, &[9; 9000]).unwrap();
+    w.sync();
+    let blocks = |w: &World<SimDisk>| w.w.domains()[dom as usize].usage;
+    assert_eq!(w.set_domain(d, dom), Err(Error::NotEmpty));
+    for id in [f, sub, d] {
+        w.move_to_domain(id, dom).unwrap();
+        w.same();
+    }
+    // Le nœud de f et ses 3 blocs, deux dossiers d'un nœud et d'une feuille.
+    assert_eq!(blocks(&w), 4 + 2 + 2);
+    assert_eq!(w.w.domains()[dom as usize].objects, 3);
+    // Déjà rangé : rien n'est récrit.
+    w.sync();
+    w.move_to_domain(d, dom).unwrap();
+    assert!(!w.w.pending());
+    assert_eq!(w.move_to_domain(OBJ_ROOT, dom), Err(Error::NotFound));
+    assert_eq!(w.move_to_domain(d, 9), Err(Error::UnknownDomain));
+    w.sync();
+    let dev = w.w.into_device().current();
+    let fs = Filesystem::mount(&dev).unwrap();
+    let report = ardoise_core::check(&fs, &ardoise_core::CheckLimits::default());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+/// 0.18.0 : la place d'un domaine gardé. Un autre domaine remplit le
+/// volume : il s'arrête avant elle, et le domaine gardé écrit encore jusqu'à
+/// sa limite, et récrit tout ce qu'il tient, validation après validation.
+#[test]
+fn a_guarded_domain_keeps_its_room_when_another_fills_the_volume() {
+    let mut w = world(512);
+    let greedy = w.w.create_domain(u64::MAX, 1, 1, DomainKind::User).unwrap();
+    let kept = w.w.create_domain(24, 1, 2, DomainKind::Config).unwrap();
+    let g = w.create(OBJ_ROOT, b"g", true).unwrap();
+    w.set_domain(g, greedy).unwrap();
+    let k = w.create(OBJ_ROOT, b"k", true).unwrap();
+    w.set_domain(k, kept).unwrap();
+    assert_eq!(w.w.guard(0), Err(Error::UnknownDomain));
+    assert_eq!(w.w.guard(3), Err(Error::UnknownDomain));
+    w.w.guard(kept).unwrap();
+    assert_eq!(w.w.guarded_blocks(greedy), 48);
+    assert_eq!(w.w.guarded_blocks(kept), 0);
+    assert_eq!(w.w.guarded_blocks(0), 0);
+    w.sync();
+    let mut n = 0u64;
+    loop {
+        let f = w.create(g, format!("f{n}").as_bytes(), false);
+        if f.is_err() || w.write(f.unwrap(), 0, &[7; 4 * 4096]).is_err() {
+            break;
+        }
+        n += 1;
+        w.sync();
+    }
+    w.sync();
+    let sb = *w.w.committed().superblock();
+    let free = sb.total_blocks - sb.used_blocks;
+    assert!(free >= sb.reserved_blocks + 48, "{free}");
+    // Le domaine gardé : jusqu'à sa limite, puis tout récrit, trois fois.
+    let f = w.create(k, b"etat", false).unwrap();
+    w.write(f, 0, &[1; 20 * 4096]).unwrap();
+    w.sync();
+    for round in 0..3u8 {
+        w.write(f, 0, &[round; 20 * 4096]).unwrap();
+        w.sync();
+    }
+    assert_eq!(
+        w.write(f, 20 * 4096, &[5; 8 * 4096]),
+        Err(Error::QuotaExceeded)
+    );
+    w.same();
+    // Sans garde, le même remplissage ne laisse que la réserve.
+    let mut w = world(512);
+    let greedy = w.w.create_domain(u64::MAX, 1, 1, DomainKind::User).unwrap();
+    let g = w.create(OBJ_ROOT, b"g", true).unwrap();
+    w.set_domain(g, greedy).unwrap();
+    w.sync();
+    let mut n = 0u64;
+    loop {
+        let f = w.create(g, format!("f{n}").as_bytes(), false);
+        if f.is_err() || w.write(f.unwrap(), 0, &[7; 4 * 4096]).is_err() {
+            break;
+        }
+        n += 1;
+        w.sync();
+    }
+    w.sync();
+    let sb = *w.w.committed().superblock();
+    assert!(sb.total_blocks - sb.used_blocks < sb.reserved_blocks + 24);
+}
+
+/// 0.18.0 : un volume d'avant, qui ne dit pas compter les objets de ses
+/// domaines, s'écrit s'il n'a que le domaine système (ses comptes sont
+/// justes) et le dit à la validation ; avec d'autres domaines, il se lit
+/// et ne s'écrit pas.
+#[test]
+fn a_volume_from_before_counts_only_if_its_counts_are_right() {
+    // `empty` construit un volume sans le bit, comme 0.17.0.
+    let dev = empty(256);
+    assert_eq!(Filesystem::mount(&dev).unwrap().superblock().ro_compat, 0);
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    assert!(!w.read_only());
+    let dom = w.create_domain(10, 1, 1, DomainKind::Data).unwrap();
+    w.sync().unwrap();
+    assert_eq!(
+        w.committed().superblock().ro_compat,
+        ardoise_format::RO_COMPAT_OBJECT_COUNTS
+    );
+    assert_eq!(dom, 1);
+    // Le même, le bit effacé : des domaines dont les objets ne sont pas
+    // comptés.
+    let mut dev = w.into_device();
+    let sb = *Filesystem::mount(&dev).unwrap().superblock();
+    for location in [sb.location(), Superblock { mirror: true, ..sb }.location()] {
+        let block = Superblock {
+            ro_compat: 0,
+            mirror: location != sb.location(),
+            ..sb
+        }
+        .encode()
+        .unwrap();
+        dev.write_block(location, &block).unwrap();
+    }
+    let again = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    assert!(again.read_only());
+    assert_eq!(again.domains().len(), 2);
 }
 
 #[test]

@@ -20,6 +20,12 @@
 //! associe le dossier `prive/<nom>`, que nul autre n'atteint. Un client
 //! `prive` l'a pour racine ; un client `partage` a `home`, et son dossier
 //! privé par une poignée (demande 15, [`Server::serve`]).
+//!
+//! **Quotas** (0.18.0) : chaque client de la table a un quota d'octets et
+//! de fichiers ; [`Server::account`] range chaque dossier privé d'un client
+//! `prive` dans son propre compte, à la place gardée, et `home` avec les
+//! dossiers privés des clients `partage` dans un compte commun. Au-delà,
+//! [`Status::QuotaExceeded`], sans effet.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -38,7 +44,8 @@ use ardoise_proto::{
 
 pub use ardoise::{ArdoiseVolume, REQUEST_BUDGET};
 pub use clients::{
-    ADOPT_MAX, Admission, Adoption, PRIVATE_DIR, SHARED_DIR, Space, TableError, parse_table,
+    ADOPT_MAX, Admission, Adoption, PRIVATE_DIR, QUOTA_BYTES_MAX, QUOTA_OBJECTS_MAX, Quota,
+    SHARED_DIR, Space, TableError, parse_table,
 };
 pub use ext4::Ext4Volume;
 
@@ -158,6 +165,56 @@ pub trait Volume {
     /// # Errors
     /// [`Status::ReadOnly`], [`Status::Io`]…
     fn sync(&mut self) -> Result<u64, Status>;
+
+    /// Range les dossiers `dirs` (non vides) et tout ce qu'ils contiennent
+    /// dans un même compte, borné par `quota` ; avec `guard`, la place du
+    /// compte est gardée contre les autres. Le compte est celui du premier
+    /// dossier s'il en a un qui n'est pas dans `taken` (ceux d'autres
+    /// clients), sinon un neuf. À valider ([`Volume::sync`]) ; à refaire à
+    /// chaque montage (la place gardée n'est pas écrite). Un volume sans
+    /// comptes n'a rien à redéfinir.
+    ///
+    /// # Errors
+    /// [`Status::Unsupported`], ou le refus du volume.
+    fn account(
+        &mut self,
+        dirs: &[u64],
+        quota: Quota,
+        guard: bool,
+        taken: &[u32],
+        now: u64,
+    ) -> Result<Account, Status> {
+        let _ = (dirs, quota, guard, taken, now);
+        Err(Status::Unsupported)
+    }
+}
+
+/// Un compte du volume, tel que l'a laissé [`Volume::account`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Account {
+    /// Son numéro sur le volume.
+    pub id: u32,
+    /// Octets qu'il tient (blocs de 4 Kio comptés, métadonnées comprises).
+    pub bytes: u64,
+    /// Fichiers et dossiers qu'il tient.
+    pub objects: u64,
+    /// Il tient déjà plus que son quota (un volume d'avant, ou un quota
+    /// baissé) : rien de plus n'y entre, ce qui y est reste.
+    pub over: bool,
+}
+
+/// Ce que [`Server::account`] a fait d'un compte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accounted<'a> {
+    /// Le nom du client, ou [`SHARED_DIR`] pour le compte commun des
+    /// clients `partage`.
+    pub name: &'a [u8],
+    /// Son quota (pour `home`, la somme de ceux des clients `partage`).
+    pub quota: Quota,
+    /// Sa place est-elle gardée (un client `prive`) ?
+    pub guarded: bool,
+    /// Le compte, ou le refus du volume.
+    pub result: Result<Account, Status>,
 }
 
 /// Ce qu'un client peut atteindre.
@@ -463,6 +520,76 @@ impl<V: Volume> Server<V> {
         }
         self.volume.rename((home, name), (dir, name), false, now)?;
         Ok(Adoption::Moved)
+    }
+
+    /// Range chaque client admis de `table` dans son compte
+    /// ([`Volume::account`]) : `home` et les dossiers privés des clients
+    /// `partage` dans un compte commun, borné par la somme de leurs quotas ;
+    /// le dossier privé de chaque client `prive` dans le sien, borné par
+    /// son quota, à la place gardée. Ce qu'un volume d'avant y tenait est
+    /// repris dans le compte. À valider par [`Server::commit`].
+    pub fn account<'a>(&mut self, table: &[Admission<'a>], now: u64) -> Vec<Accounted<'a>> {
+        let mut done = Vec::new();
+        let mut taken = Vec::new();
+        let private = |server: &Self, caller: u64| {
+            server
+                .private
+                .iter()
+                .find(|(c, _)| *c == caller)
+                .map(|(_, dir)| *dir)
+        };
+        let shared: Vec<&Admission<'a>> =
+            table.iter().filter(|a| a.space == Space::Shared).collect();
+        if !shared.is_empty() {
+            let quota = shared.iter().fold(
+                Quota {
+                    bytes: 0,
+                    objects: 0,
+                },
+                |sum, a| Quota {
+                    bytes: sum.bytes.saturating_add(a.quota.bytes),
+                    objects: sum.objects.saturating_add(a.quota.objects),
+                },
+            );
+            let result = self
+                .root_grant(SHARED_DIR, true)
+                .map_err(|e| match e {
+                    GrantError::Root(status) => status,
+                    _ => Status::NotFound,
+                })
+                .and_then(|home| {
+                    let mut dirs = alloc::vec![home.root];
+                    dirs.extend(shared.iter().filter_map(|a| private(self, a.caller)));
+                    self.volume.account(&dirs, quota, false, &taken, now)
+                });
+            if let Ok(account) = result {
+                taken.push(account.id);
+            }
+            done.push(Accounted {
+                name: SHARED_DIR,
+                quota,
+                guarded: false,
+                result,
+            });
+        }
+        for admission in table.iter().filter(|a| a.space == Space::Private) {
+            let result = private(self, admission.caller)
+                .ok_or(Status::Denied)
+                .and_then(|dir| {
+                    self.volume
+                        .account(&[dir], admission.quota, true, &taken, now)
+                });
+            if let Ok(account) = result {
+                taken.push(account.id);
+            }
+            done.push(Accounted {
+                name: admission.name,
+                quota: admission.quota,
+                guarded: true,
+                result,
+            });
+        }
+        done
     }
 
     /// Valide tout ce qui précède (dossiers faits, fichiers repris) ; rend

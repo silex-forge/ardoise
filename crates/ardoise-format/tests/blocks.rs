@@ -122,7 +122,15 @@ fn feature_flags() {
     assert_eq!(d.ro_compat, 4);
     assert!(d.read_only_features());
     assert_eq!(KNOWN_INCOMPAT, 0);
-    assert_eq!(KNOWN_RO_COMPAT, 0);
+    // Seule connue : les objets comptés par domaine (0.18.0).
+    assert_eq!(KNOWN_RO_COMPAT, RO_COMPAT_OBJECT_COUNTS);
+    assert_eq!(RO_COMPAT_OBJECT_COUNTS, 1);
+    let known = Superblock {
+        ro_compat: RO_COMPAT_OBJECT_COUNTS,
+        ..sb()
+    };
+    let d = Superblock::decode(&known.encode().unwrap(), 0, TOTAL).unwrap();
+    assert!(!d.read_only_features());
 }
 
 #[test]

@@ -464,6 +464,8 @@ fn domain_table_holds_one_to_32768_domains() {
         user: 0,
         application: 0,
         kind: DomainKind::System,
+        objects_limit: 0,
+        objects: 0,
     };
     let user = Domain {
         limit: 0,

@@ -43,7 +43,7 @@ case "$name" in
     # le témoin tient les trois rôles.
     prive)
         programs=(ardoised private-witness)
-        export ARDOISE_CLIENTS="1:bureau:partage;2:reseau:prive:.reseau"
+        export ARDOISE_CLIENTS="1:bureau:partage:1G/100000;2:reseau:prive:256K/8:.reseau"
         ;;
     disque | disque-mort | disque-panique | disque-hostile)
         # Le même manifeste ; `disque-mort` : pilote NVMe de Quartz qui
