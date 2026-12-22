@@ -17,16 +17,14 @@ use ardoise_core::*;
 use ardoise_format::{OBJ_ROOT, ObjectKind};
 use common::*;
 
+/// Borne de la mémoire en attente, et taille du fichier : quatre fois la
+/// borne sous Miri (1 Mio), soixante-quatre fois sinon (16 Mio).
 const MAX_PENDING: u64 = 256 << 10;
+const TOTAL: u64 = if cfg!(miri) { 1 << 20 } else { 16 << 20 };
 
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "16 Mio écrits et soixante-quatre validations : trop long sous Miri"
-)]
 fn a_file_much_larger_than_pending_memory_is_written_piece_by_piece() {
-    // 16 Mio sous 256 Kio de mémoire en attente : 64 fois la borne.
-    let blocks = 8192;
+    let blocks = TOTAL / 4096 * 2;
     let mut dev = MemDevice::new(blocks);
     build(&mut dev, &Dir::new(), &options(blocks)).unwrap();
     let opts = WriteOptions {
@@ -38,7 +36,7 @@ fn a_file_much_larger_than_pending_memory_is_written_piece_by_piece() {
         .create(OBJ_ROOT, b"gros", ObjectKind::File, &mut budget())
         .unwrap();
     let piece: Vec<u8> = (0..64 << 10).map(|i: u32| ((i * 31) >> 3) as u8).collect();
-    let total = 16u64 << 20;
+    let total = TOTAL;
     let mut at = 0;
     let mut after_sync = Vec::new();
     while at < total {

@@ -54,7 +54,7 @@ impl<'a> Reader<'a> {
 
     /// `n` octets qui doivent être nuls.
     pub fn zeros(&mut self, n: usize) -> Result<(), FormatError> {
-        if self.take(n)?.iter().all(|&b| b == 0) {
+        if all_zero(self.take(n)?) {
             Ok(())
         } else {
             Err(FormatError::NonZeroReserved)
@@ -139,4 +139,17 @@ impl<'a> Writer<'a> {
     pub fn checksum(&mut self, v: u32) -> Result<(), FormatError> {
         self.u64(u64::from(v))
     }
+}
+
+/// Un bloc de zéros, pour comparer d'un seul tenant.
+static ZEROS: [u8; 4096] = [0; 4096];
+
+/// Tous les octets sont nuls. Comparés au bloc de zéros par tranches de
+/// 4 Kio (une comparaison de mémoire) plutôt qu'octet par octet : même
+/// réponse, et sous Miri, qui interprète chaque appel, des centaines de
+/// fois moins de pas pour la queue réservée de chaque nœud lu (0.20.1).
+pub(crate) fn all_zero(bytes: &[u8]) -> bool {
+    bytes
+        .chunks(ZEROS.len())
+        .all(|chunk| ZEROS.get(..chunk.len()) == Some(chunk))
 }

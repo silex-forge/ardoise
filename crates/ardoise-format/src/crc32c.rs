@@ -54,12 +54,6 @@ const fn make_tables() -> [[u32; 256]; 8] {
 /// Indexation directe : l'indice est masqué sur un octet et les tables en
 /// ont 256 entrées, il ne peut pas sortir ; la version par `get` coûtait
 /// trois appels par octet, et Miri les interprète un à un.
-#[inline(always)]
-#[allow(clippy::indexing_slicing)]
-fn entry(n: usize, i: u32) -> u32 {
-    TABLES[n & 7][(i & 0xFF) as usize]
-}
-
 /// Calcul incrémental : `update` autant de fois que voulu, puis `finish`.
 #[derive(Clone, Copy, Debug)]
 pub struct Crc32c {
@@ -94,23 +88,34 @@ impl Crc32c {
     }
 
     /// Ajoute des octets.
+    ///
+    /// La boucle n'appelle aucune fonction (décalages, masques et index
+    /// écrits en ligne) : le code optimisé est le même, mais sous Miri, qui
+    /// interprète chaque appel, une somme de bloc coûtait une trentaine
+    /// d'appels par 8 octets, et c'était le plus gros des essais (0.20.1).
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::cast_lossless
+    )]
     pub fn update(&mut self, data: &[u8]) {
+        // Chaque index est masqué à 8 bits : jamais hors d'une table.
+        let [t0, t1, t2, t3, t4, t5, t6, t7] = &TABLES;
         let mut crc = self.state;
         let (chunks, rest) = data.as_chunks::<8>();
         for &[a, b, c, d, e, f, g, h] in chunks {
-            let lo = u32::from_le_bytes([a, b, c, d]) ^ crc;
-            let hi = u32::from_le_bytes([e, f, g, h]);
-            crc = entry(7, lo)
-                ^ entry(6, lo.wrapping_shr(8))
-                ^ entry(5, lo.wrapping_shr(16))
-                ^ entry(4, lo.wrapping_shr(24))
-                ^ entry(3, hi)
-                ^ entry(2, hi.wrapping_shr(8))
-                ^ entry(1, hi.wrapping_shr(16))
-                ^ entry(0, hi.wrapping_shr(24));
+            let lo = (a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24) ^ crc;
+            crc = t7[(lo & 0xFF) as usize]
+                ^ t6[((lo >> 8) & 0xFF) as usize]
+                ^ t5[((lo >> 16) & 0xFF) as usize]
+                ^ t4[(lo >> 24) as usize]
+                ^ t3[e as usize]
+                ^ t2[f as usize]
+                ^ t1[g as usize]
+                ^ t0[h as usize];
         }
         for &b in rest {
-            crc = crc.wrapping_shr(8) ^ entry(0, crc ^ u32::from(b));
+            crc = (crc >> 8) ^ t0[((crc ^ b as u32) & 0xFF) as usize];
         }
         self.state = crc;
     }

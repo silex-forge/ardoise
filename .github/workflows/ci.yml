@@ -54,7 +54,8 @@ jobs:
   miri:
     name: Miri (${{ matrix.crate }} ${{ matrix.slice }})
     runs-on: ubuntu-latest
-    # Un travail par crate, ardoise-core en deux tranches (MIRI_SLICE) :
+    # Un travail par tranche (MIRI_SLICE), le découpage de check.sh
+    # (MIRI_SLICES, vérifié par la porte) :
     # chacun reste sous 20 minutes (plafond par test dans check.sh,
     # MIRI_TEST_SECONDS).
     timeout-minutes: 20
@@ -66,7 +67,9 @@ jobs:
           - { crate: ardoise-core, slice: 1/2 }
           - { crate: ardoise-core, slice: 2/2 }
           - { crate: ardoise-proto, slice: 1/1 }
-          - { crate: ardoise-serve, slice: 1/1 }
+          - { crate: ardoise-serve, slice: 1/3 }
+          - { crate: ardoise-serve, slice: 2/3 }
+          - { crate: ardoise-serve, slice: 3/3 }
           - { crate: ardoise-disk, slice: 1/1 }
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +89,9 @@ jobs:
           REQUIRE_MIRI: "1"
           MIRI_JOBS: "4"
           MIRI_TEST_SECONDS: "300"
+          # Une tranche qui approche le délai du travail échoue en le
+          # disant, au lieu d'être annulée sans résultat.
+          MIRI_SLICE_SECONDS: "1080"
           MIRI_SLICE: ${{ matrix.slice }}
         run: ./check.sh --miri-only "${{ matrix.crate }}"
 

@@ -294,21 +294,36 @@ fn a_client_is_refused_beyond_its_quota_without_effect() {
 
 #[test]
 fn the_shared_clients_count_home_and_their_private_folders_together() {
-    let table = b"9:bureau:partage:256K/64;10:autre:partage:256K/64;14:reseau:prive:64K/8";
-    let server = admitted(table, 2048);
+    // Sous Miri, chaque message de 256 octets coûte cher : quotas et
+    // tailles divisés par 4, bornes à l'échelle, mêmes vérifications.
+    let k: usize = if cfg!(miri) { 4 } else { 1 };
+    let table = format!(
+        "9:bureau:partage:{0}K/64;10:autre:partage:{0}K/64;14:reseau:prive:64K/8",
+        256 / k
+    );
+    let server = admitted(table.as_bytes(), 2048);
     let mut bureau = client(&server, BUREAU);
     let mut autre = client(&server, 10);
-    // `home`, `prive/bureau` et `prive/autre` : un seul compte de 512 Kio.
+    // `home`, `prive/bureau` et `prive/autre` : un seul compte de 512 Kio
+    // (128 sous Miri).
     let own = bureau.private(true).unwrap();
     let mut mine = Client::new(Loop {
         server: Rc::clone(&server),
         caller: own,
     });
-    mine.replace(b"cle", &[1; 200 << 10]).unwrap();
+    mine.replace(b"cle", &vec![1; (200 << 10) / k]).unwrap();
     let (refusal, written) = fill(&mut autre, b"gros");
     assert_eq!(refusal, Status::QuotaExceeded);
-    assert!((192 << 10..312 << 10).contains(&written), "{written}");
-    refused(bureau.replace(b"x", &[2; 16 << 10]), Status::QuotaExceeded);
+    // Au plus ce que le compte commun laisse ; au moins (hors Miri) ce
+    // qu'il laisse moins ses métadonnées. Sous Miri, les métadonnées ne
+    // diminuent pas avec les quotas : au moins un morceau de `fill`.
+    let high = (312 << 10) / k as u64;
+    let low = if k == 1 { 192 << 10 } else { 16 << 10 };
+    assert!((low..high).contains(&written), "{written}");
+    refused(
+        bureau.replace(b"x", &vec![2; (16 << 10) / k]),
+        Status::QuotaExceeded,
+    );
     // Ce qu'il range dans son dossier privé vient du même compte : le
     // déplacer ne libère rien, et ne coûte rien.
     let before = domain_of(&server, b"home");
@@ -322,10 +337,10 @@ fn the_shared_clients_count_home_and_their_private_folders_together() {
     );
     // `reseau` n'en est pas touché.
     let mut reseau = client(&server, RESEAU);
-    reseau.replace(b".etat", &[3; 24 << 10]).unwrap();
+    reseau.replace(b".etat", &vec![3; (24 << 10) / k]).unwrap();
     // Supprimer rend la place.
     autre.remove(b"gros").unwrap();
-    bureau.replace(b"x", &[2; 16 << 10]).unwrap();
+    bureau.replace(b"x", &vec![2; (16 << 10) / k]).unwrap();
     bureau.sync().unwrap();
     verified(&server);
 }

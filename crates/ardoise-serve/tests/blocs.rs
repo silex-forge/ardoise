@@ -54,6 +54,13 @@ fn counting(server: &Shared, caller: u64) -> (Client<Counting>, Rc<RefCell<u64>>
     (Client::new(link), calls)
 }
 
+/// Taille d'essai : divisée par 16 sous Miri, où chaque message de 256
+/// octets coûte cher ; toujours au-delà des 3 072 octets en ligne, pour
+/// passer par les étendues. Mêmes assertions, à l'échelle.
+const fn scaled(len: usize) -> usize {
+    if cfg!(miri) { len / 16 } else { len }
+}
+
 fn pattern(len: usize, seed: u32) -> Vec<u8> {
     (0..len as u32)
         .map(|i| (i.wrapping_mul(197) ^ seed.wrapping_mul(41) ^ (i >> 9)) as u8)
@@ -122,11 +129,12 @@ fn space_tells_the_volume_and_the_account() {
     // Sans table : pas de quota.
     assert_eq!((before.limit, before.objects_limit), (u64::MAX, u64::MAX));
     assert_eq!(before.available(), before.free);
-    put(&mut c, b"gros.bin", &pattern(200_000, 1));
+    let len = scaled(200_000);
+    put(&mut c, b"gros.bin", &pattern(len, 1));
     c.sync().unwrap();
     let after = c.space().unwrap();
     assert!(
-        before.free - after.free >= 200_000,
+        before.free - after.free >= len as u64,
         "{before:?} → {after:?}"
     );
 }
@@ -160,12 +168,13 @@ fn space_counts_the_quota_of_a_private_account() {
 fn a_staged_file_stays_hidden_until_installed() {
     let server = world();
     let mut c = client(&server, 1);
-    let data = pattern(300_000, 3);
+    let data = pattern(scaled(300_000), 3);
+    let half = data.len() / 2;
     let staged = c.stage(b"docs/gros.bin").unwrap();
     assert_eq!(staged.path(), b"docs/gros.bin");
     // Par tranches, à des décalages quelconques : la fin d'abord.
-    c.write(staged.handle, 150_000, &data[150_000..]).unwrap();
-    c.write(staged.handle, 0, &data[..150_000]).unwrap();
+    c.write(staged.handle, half as u64, &data[half..]).unwrap();
+    c.write(staged.handle, 0, &data[..half]).unwrap();
     // Ni sous son nom final, ni dans la liste.
     refused(c.stat_path(b"docs/gros.bin"), Status::NotFound);
     assert_eq!(names(&mut c, b"docs"), ["a.txt"]);
@@ -194,7 +203,8 @@ fn a_staged_file_left_by_a_dead_writer_is_swept_and_its_space_returned() {
     {
         let mut c = client(&server, 1);
         let staged = c.stage(b"docs/mort.bin").unwrap();
-        c.write(staged.handle, 0, &pattern(100_000, 4)).unwrap();
+        c.write(staged.handle, 0, &pattern(scaled(100_000), 4))
+            .unwrap();
         c.sync().unwrap();
         // Le client meurt sans installer ni abandonner : sa poignée reste
         // tenue jusqu'à la relance du service.
@@ -218,22 +228,21 @@ fn a_staged_file_left_by_a_dead_writer_is_swept_and_its_space_returned() {
     c.sync().unwrap();
     let after = c.space().unwrap();
     assert!(
-        after.free >= before.free + 100_000,
+        after.free >= before.free + scaled(100_000) as u64,
         "{before:?} → {after:?}"
     );
 }
 
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "3 Mio par messages de 256 octets : trop long sous Miri"
-)]
 fn a_server_side_copy_is_a_thousand_times_fewer_messages() {
-    // 16 Mio : la source et sa copie, 3 Mio chacune.
+    // 16 Mio : la source et sa copie, 3 Mio chacune. Sous Miri, des pas
+    // de 64 Kio au lieu de 1 Mio : la même suite (trois tranches et la
+    // fin), 16 fois moins d'octets.
+    let step = if cfg!(miri) { 64 << 10 } else { COPY_MAX };
     let server = volume(SPEC, 4096, WriteOptions::default());
     server.borrow_mut().grant(1, b"home", true).unwrap();
     let mut c = client(&server, 1);
-    let data = pattern(3 << 20, 5);
+    let data = pattern(3 * step as usize, 5);
     let staged = c.stage(b"source.bin").unwrap();
     c.write(staged.handle, 0, &data).unwrap();
     c.install(&staged, false).unwrap();
@@ -246,7 +255,7 @@ fn a_server_side_copy_is_a_thousand_times_fewer_messages() {
     let mut progress = Vec::new();
     loop {
         let n = c
-            .copy_range(from, offset, staged.handle, offset, COPY_MAX)
+            .copy_range(from, offset, staged.handle, offset, step)
             .unwrap();
         if n == 0 {
             break;
@@ -258,12 +267,13 @@ fn a_server_side_copy_is_a_thousand_times_fewer_messages() {
     c.install(&staged, false).unwrap();
     c.close(from).unwrap();
     assert_eq!(offset, data.len() as u64);
-    assert_eq!(progress.len(), 3, "une tranche par Mio : {progress:?}");
+    assert_eq!(progress.len(), 3, "une tranche par pas : {progress:?}");
     // Trois tranches et la fin, contre 2 × 12 288 messages en passant par
-    // le client.
+    // le client (1 000 fois plus ; 2 × 768 sous Miri, 300 fois plus).
     assert_eq!(copy_calls, 4);
     let through_client = 2 * data.len().div_ceil(DATA_MAX) as u64;
-    assert!(through_client >= 1000 * copy_calls);
+    let fewer = if cfg!(miri) { 300 } else { 1000 };
+    assert!(through_client >= fewer * copy_calls);
     let mut c = client(&server, 1);
     assert_eq!(content(&mut c, b"copie.bin"), data);
 }
@@ -303,16 +313,16 @@ fn a_copy_is_checked_like_a_read_and_a_write() {
 }
 
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "600 Ko par messages, puis un volume rempli : trop long sous Miri"
-)]
 fn a_copy_that_runs_out_of_space_stops_short_then_refuses() {
-    // 1 Mio de volume : une copie de 600 Kio tient une fois, pas deux.
-    let server = volume(&[("home/", b"")], 256, WriteOptions::default());
+    // Une source des trois cinquièmes de ce que le client peut écrire :
+    // elle tient une fois, pas deux. 1 Mio de volume ; 256 Kio sous Miri.
+    let blocks = if cfg!(miri) { 64 } else { 256 };
+    let server = volume(&[("home/", b"")], blocks, WriteOptions::default());
     server.borrow_mut().grant(1, b"home", true).unwrap();
     let mut c = client(&server, 1);
-    put(&mut c, b"s.bin", &pattern(600_000, 7));
+    let len = usize::try_from(c.space().unwrap().available() * 3 / 5).unwrap();
+    assert!(len > 3072, "{len}");
+    put(&mut c, b"s.bin", &pattern(len, 7));
     c.sync().unwrap();
     let from = c.open(b"s.bin", OpenFlags::READ).unwrap().handle;
     let staged = c.stage(b"d.bin").unwrap();
@@ -329,7 +339,7 @@ fn a_copy_that_runs_out_of_space_stops_short_then_refuses() {
         matches!(status, Status::NoSpace | Status::QuotaExceeded),
         "{status:?}"
     );
-    assert!(offset < 600_000);
+    assert!(offset < len as u64);
     // Rien d'à moitié écrit sous le nom final.
     refused(c.stat_path(b"d.bin"), Status::NotFound);
     c.abandon(staged);

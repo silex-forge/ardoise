@@ -332,8 +332,11 @@ pour le cœur de l'écriture en 0.3.3), tests de mutation, fuzzing.
 ```sh
 ./check.sh            # fmt, clippy, tests, doc, no_std, aucun C, lecteur indépendant, fuzzing court,
                       # ardoise-proto comme dépendance de std (scripts/std-dep.sh), Miri
+                      # par les tranches de la CI (MIRI_SLICES, vérifiées contre ci.yml),
+                      # chaque tranche en 720 s au plus et chaque test en 180 s (60 % des
+                      # délais de la CI : la porte échoue avant elle)
 ./check.sh --no-miri  # sans Miri
-MIRI_SLICE=1/2 ./check.sh --miri-only ardoise-core   # une tranche sur deux des essais sous Miri (comme la CI)
+MIRI_SLICE=1/2 ./check.sh --miri-only ardoise-core   # une tranche seule, comme un travail de la CI
 scripts/mutations.sh ardoise-format                        # campagne de mutations
 scripts/mutations.sh ardoise-ext4                          # de même : ardoise-disk
 scripts/mutations-ecriture.sh validation commit.rs scrub.rs tree.rs   # mutations de l'écriture, jugées aussi par ardoise-sim

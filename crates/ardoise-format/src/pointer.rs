@@ -25,7 +25,7 @@ impl Pointer {
     /// genre désignable, bloc non nul. Les règles qui dépendent du volume
     /// sont dans [`Pointer::check`].
     pub fn decode(bytes: &[u8; POINTER_SIZE]) -> Result<Option<Self>, FormatError> {
-        if bytes.iter().all(|&b| b == 0) {
+        if crate::codec::all_zero(bytes) {
             return Ok(None);
         }
         let mut r = Reader::new(bytes);

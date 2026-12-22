@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.20.1 — 2026-12-22 · « Miri dans les temps »
+
+**Aucun changement de format, de protocole ni de comportement. La 0.19.0 et la 0.20.0 ne sont pas taguées : la release 0.20.1 reprend les trois entrées.**
+
+La CI de la 0.19.0 (b831288) était rouge : le travail « Miri (ardoise-serve 1/1) » a été annulé à son délai de 20 minutes, alors que la porte locale passait.
+
+- **Cause mesurée** :
+  - La 0.19.0 n'a rendu aucun essai plus lent. Mesure sous Miri, essai par essai, des trois versions côte à côte sous la même charge (8,6, un cœur chacune). Exemples : 253 / 263 / 264 s pour `the_shared_clients_count_home_and_their_private_folders_together` (0.18.0 / 0.19.0 / 0.20.0), et 1 291 / 1 311 / 1 313 s pour les onze plus lourds communs.
+  - Argon2id n'y est pour rien : ses quatre essais de 64 Mio étaient déjà hors de Miri.
+  - Le travail tenait trop près de son délai : 18 min 38 s en 0.17.0, 11 min 43 s en 0.18.0. Or la vitesse des machines de la CI varie jusqu'à 2,7 fois : le même essai inchangé, `derivations_are_bounded_per_origin_and_in_all`, a pris 105 s sur un passage et 285 s sur un autre.
+  - Les essais qui pèsent sont ceux des quotas (six de 110 à 264 s), des dérivations (101 s), du service (87 s), des dossiers privés (65 s) et, en 0.20.0, des blocs (146 et 80 s).
+  - Un échantillonnage de Miri (`-Zmiri-report-progress`) place la plupart des pas dans la somme CRC32C (une trentaine d'appels de fonction par 8 octets) et dans le contrôle des octets réservés nuls (un appel par octet).
+- **Correction sans relever aucun délai** :
+  - `Crc32c::update` calcule sans appel de fonction : même table, mêmes valeurs (vecteurs du RFC 3720 et comparaison au calcul bit à bit).
+  - `all_zero` compare à un bloc de zéros par tranches de 4 Kio, dans `Reader::zeros` et `Pointer::decode`.
+  - Sous Miri seulement, les essais lourds des blocs, de `gros` (ardoise-core, 1 Mio au lieu de 16) et du compte partagé des quotas (quotas divisés par 4) sont réduits, avec les mêmes vérifications à l'échelle.
+  - Trois essais de la 0.20.0 qui étaient exclus de Miri y passent désormais, réduits : les deux copies côté service et `gros`. Aucun essai n'est nouvellement exclu.
+  - Résultat : les quatorze essais les plus lourds d'ardoise-serve passent de 1 391 à 548 s (même charge, même cœur), puis à environ 455 s avec le compte partagé réduit.
+  - ardoise-serve passe en trois tranches (1/3, 2/3, 3/3).
+- **La porte échoue comme la CI** :
+  - `check.sh` passe Miri par les tranches de la CI (`MIRI_SLICES`), vérifiées contre la matrice de `ci.yml`, avec 4 processus.
+  - Chaque tranche doit finir en 720 s et chaque essai en 180 s, soit 60 % des 20 minutes et des 300 s de la CI.
+  - La CI applique la même mesure à 1 080 s par tranche (`MIRI_SLICE_SECONDS`).
+  - Tranches mesurées localement (4 processus sur 3 cœurs, charge 7) :
+
+    | tranche | durée |
+    |---|---|
+    | format | 34 s |
+    | core 1/2 | 191 s |
+    | core 2/2 | 172 s |
+    | proto | 19 s |
+    | serve 1/3 | 123 s |
+    | serve 2/3 | 146 s |
+    | serve 3/3 | 178 s |
+    | disk | 76 s |
+
+    Chacune reste sous 27 % de son plafond local ; le plus long essai prend 107 s sur 180. En CI, core 1/2 durait 10 min 23 s en 0.19.0.
+  - Le plus long essai, `gros` à 2 Mio, a mis 170 s, trop près du plafond de 180 s : ramené à 1 Mio, il passe en 70 s seul et en 107 s dans la porte.
+
 ## 0.20.0 — 2026-12-22 · « Gros fichiers et dates »
 
 **Sous QEMU seulement. Basalte 0.28.0, Quartz 0.20.0 et Onyx 0.17.0 inchangés. Le format gagne une fonction incompatible (dates) ; le protocole, deux demandes et une forme datée ; les vecteurs figés sont régénérés.**
