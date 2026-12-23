@@ -1,0 +1,41 @@
+# Dépendances git d'Ardoise : voir le README de Grès (section « Dépendances »).
+# Vérifié par `gres-dependances verifier` (check.sh et la CI) ; les crates du
+# registre restent tenues par Cargo.lock.
+format = 1
+licence_depot = "MIT OR Apache-2.0"
+
+[[dependance]]
+nom = "onyx"
+url = "https://github.com/silex-forge/onyx"
+sha = "a7dd424de2c1ac3245f231a42db2684dde78e072"
+version = "0.17.0"
+licence = "MIT OR Apache-2.0"
+nature = "frere"
+chemins = ["Cargo.toml"]
+
+[[dependance]]
+nom = "gres"
+url = "https://github.com/silex-forge/gres"
+sha = "b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
+version = "0.5.0"
+licence = "MIT OR Apache-2.0"
+nature = "frere"
+chemins = ["Cargo.toml"]
+
+[[dependance]]
+nom = "basalte"
+url = "https://github.com/silex-forge/basalte"
+sha = "b77e720fad74cea35034893c44d9bbc93f2bbfec"
+version = "0.28.0"
+licence = "MIT OR Apache-2.0"
+nature = "frere"
+chemins = ["basalte.rev"]
+
+[[dependance]]
+nom = "quartz"
+url = "https://github.com/silex-forge/quartz"
+sha = "89c5507b4570bc37965f81d918fb4639b27a0f96"
+version = "0.20.0"
+licence = "MIT OR Apache-2.0"
+nature = "frere"
+chemins = ["quartz.rev"]

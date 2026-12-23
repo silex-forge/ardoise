@@ -384,6 +384,8 @@ Les questions telles qu'elles étaient posées :
 
   L'essai a trouvé deux défauts, corrigés en 0.21.1 : l'effacement des superblocs en un seul lot laissait remonter l'ancien volume à une **génération plus ancienne** (son miroir) ; la construction écrivait ses superblocs sans vider l'arbre d'abord, et une coupure laissait une partition refusée pour toujours comme abîmée (le même défaut touchait le formatage d'une partition vierge par `claim`).
 
+  Les étapes se suivent par un observateur (0.21.2, `reformat_encrypted_watched`) : `alea`, `superblocs`, `blocs`, `construit`, `active`, chacune vidée avant d'être annoncée ; `ardoised` journalise chacune, et une construction d'essai (`essai-coupure`) s'arrête après celle qu'on lui nomme, pour qu'un scénario de l'assemblage coupe exactement entre deux étapes (README, « Activation, étape par étape »).
+
   Une mémoire flash peut garder des copies anciennes hors d'atteinte de l'hôte.
 - **Seuls les dossiers privés des clients `prive`** (genre Config) sont chiffrés. Le dossier privé d'un client `partage` (le bureau) est dans le compte commun de `home`, en clair : étape 2.
 - **Protocole** : demandes 16 à 21 (`KeyState`, `Activate`, `Unlock`, `ChangePassphrase`, `Rotate`, `Lock`), réservées au client des clés de la table (`+cles`, un seul), jamais à une poignée dérivée ; statuts `Locked` (21), `BadSecret` (22), `NoEntropy` (23), `Integrity` (24). Les secrets voyagent dans `Hidden`, dont le `Debug` ne montre rien. La clé de secours se lit en 16 groupes de 4 chiffres hexadécimaux.

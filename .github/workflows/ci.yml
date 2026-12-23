@@ -27,7 +27,7 @@ env:
 
 jobs:
   check:
-    name: fmt, clippy, tests, doc, no_std, fuzzing court
+    name: dépendances git, fmt, clippy, tests, doc, no_std, fuzzing court
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

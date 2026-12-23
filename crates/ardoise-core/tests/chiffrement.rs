@@ -500,6 +500,70 @@ fn a_reformat_whose_randomness_fails_at_any_draw_changes_nothing() {
     assert!(refused >= 3, "{refused} tirages essayés");
 }
 
+/// Les étapes du reformatage chiffré (0.21.2, pour le journal du service
+/// et le point d'arrêt des scénarios de coupure) : appelées une fois
+/// chacune, dans l'ordre, et chacune laisse sur le périphérique, déjà
+/// vidé, l'état que sa documentation annonce.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn each_reformat_step_leaves_the_state_it_announces() {
+    use ardoise_core::Activation;
+    let mut w = mount(blank(256), 41);
+    put(&mut w, OBJ_ROOT, b"clair", b"lisible");
+    w.sync().unwrap();
+    let before = image(w.committed().device());
+    let mut seen = Vec::new();
+    let recovery = w
+        .reformat_encrypted_watched(PHRASE, 5_000, &mut |step, dev| {
+            seen.push((step, dev.clone()));
+        })
+        .unwrap();
+    let steps: Vec<Activation> = seen.iter().map(|(s, _)| *s).collect();
+    assert_eq!(steps, Activation::ALL);
+    let names: Vec<&str> = steps.iter().map(|s| s.name()).collect();
+    assert_eq!(
+        names,
+        ["alea", "superblocs", "blocs", "construit", "active"]
+    );
+    for (step, dev) in seen {
+        let bytes = image(&dev);
+        match step {
+            // Rien d'écrit : l'ancien volume, à l'octet.
+            Activation::Drawn => assert!(bytes == before),
+            // Plus aucun superbloc : vierge pour `claim`.
+            Activation::SuperblocksWiped => {
+                assert!(Filesystem::mount(dev).is_err());
+                assert!(
+                    contains(&bytes, b"lisible"),
+                    "le reste n'est pas encore effacé"
+                );
+            }
+            Activation::BlocksWiped => assert!(bytes.iter().all(|&b| b == 0)),
+            // Neuf, en clair, vide.
+            Activation::Built => {
+                let fs = Filesystem::mount(dev).unwrap();
+                assert_eq!(fs.key_state().unwrap(), KeyState::Clear);
+                assert!(
+                    fs.list(OBJ_ROOT, None, 8, &mut budget())
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            // Neuf, chiffré : la phrase et la clé de secours l'ouvrent.
+            Activation::Activated => {
+                let mut fs = Filesystem::mount(dev.clone()).unwrap();
+                assert_eq!(fs.key_state().unwrap(), KeyState::Locked);
+                fs.unlock(Secret::Passphrase(PHRASE)).unwrap();
+                let mut fs = Filesystem::mount(dev).unwrap();
+                fs.unlock(Secret::Recovery(&recovery)).unwrap();
+            }
+        }
+    }
+}
+
 /// La limite de §4.3, écrite et non cachée : une image ancienne remise
 /// en place, avec ses anciens pointeurs d'étendue, se lit sans erreur.
 #[test]

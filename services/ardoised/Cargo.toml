@@ -20,6 +20,12 @@ essai-mort = []
 # Le volume sur la partition d'essai `silex-essai`, que le relais
 # d'écriture de Quartz sert (`caps = [receive, endpoint:partition, log]`),
 # au lieu d'un volume en mémoire.
+# Pour les scénarios de coupure de l'assemblage (0.21.2) : avec
+# `partition`, le service s'arrête pour de bon après l'étape de
+# l'activation nommée par `ARDOISE_COUPE_ACTIVATION` à la construction
+# (`alea`, `superblocs`, `blocs`, `construit`, `active`). Jamais livré :
+# marque `ARDOISE-TEST-BUILD`, absence vérifiée par check.sh.
+essai-coupure = ["partition"]
 partition = ["dep:ardoise-blocs", "dep:ardoise-disk", "dep:ardoise-disque", "dep:quartz-wire"]
 
 [dependencies]

@@ -42,4 +42,5 @@ pub use fs::{CopyState, Filesystem, MAX_LIST, MAX_PATH_LEN, MountReport, Stat};
 /// La source d'aléa qu'attend [`FsWriter::set_entropy`] (Onyx).
 pub use onyx_crypto::{EntropySource, RandomError};
 pub use scrub::{SCRUB_STEP_BLOCKS, ScrubCursor, ScrubStep};
+pub use write::cles::Activation;
 pub use write::{FsWriter, MAX_BATCH_DIRS, MAX_BATCH_OPS, Op, SyncReport, WriteOptions};

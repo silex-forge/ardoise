@@ -294,6 +294,23 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         phrase: &[u8],
         time: u64,
     ) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
+        self.reformat_encrypted_watched(phrase, time, &mut |_, _| {})
+    }
+
+    /// [`Self::reformat_encrypted`], qui appelle `watch` à la fin de
+    /// chaque étape ([`Activation`]), tout ce qu'elle a écrit déjà vidé
+    /// sur le périphérique (0.21.2 : journal du service, point d'arrêt
+    /// des essais de coupure). `watch` reçoit le périphérique tel qu'une
+    /// coupure à cet instant le laisserait ; il ne voit aucun secret.
+    ///
+    /// # Errors
+    /// Celles de [`Self::reformat_encrypted`].
+    pub fn reformat_encrypted_watched(
+        &mut self,
+        phrase: &[u8],
+        time: u64,
+        watch: &mut dyn FnMut(Activation, &D),
+    ) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
@@ -305,6 +322,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
         let uuid = draw::<16>(rng)?;
         let fresh = Fresh::draw(&uuid, phrase, rng)?;
+        watch(Activation::Drawn, &self.fs.dev);
         let opts = BuildOptions {
             total_blocks: self.fs.dev.block_count(),
             uuid,
@@ -335,6 +353,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 .map_err(|_| Error::Io)?;
             self.fs.dev.flush().map_err(|_| Error::Io)?;
         }
+        watch(Activation::SuperblocksWiped, &self.fs.dev);
         // Puis tout le reste : ce que l'ancien volume tenait en clair
         // (fichiers, versions remplacées, blocs libérés) ne survit pas sur
         // la partition. Coupé ici, le volume n'a plus de superbloc : vierge,
@@ -347,7 +366,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 .map_err(|_| Error::Io)?;
         }
         self.fs.dev.flush().map_err(|_| Error::Io)?;
+        watch(Activation::BlocksWiped, &self.fs.dev);
         build(&mut self.fs.dev, &Dir::default(), &opts).map_err(|_| Error::Io)?;
+        watch(Activation::Built, &self.fs.dev);
         let (sb, report) = Filesystem::find(&self.fs.dev)?;
         self.fs.sb = sb;
         self.fs.report = report;
@@ -363,7 +384,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         self.gross = 0;
         self.mem = 0;
         self.read_only = false;
-        self.install(fresh)
+        let recovery = self.install(fresh)?;
+        watch(Activation::Activated, &self.fs.dev);
+        Ok(recovery)
     }
 
     /// Change la phrase : l'emplacement que `current` ouvre reçoit la
@@ -650,4 +673,48 @@ fn table_for(
     put_slot(&mut table, PHRASE_SLOT, p);
     put_slot(&mut table, RECOVERY_SLOT, r);
     Ok(table)
+}
+
+/// Étapes du reformatage chiffré ([`FsWriter::reformat_encrypted_watched`]),
+/// dans l'ordre ; chacune finie et vidée sur le périphérique. Ce qu'une
+/// coupure laisse juste après chacune (le service le retrouve au
+/// démarrage suivant) :
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// Tout l'aléa tiré, Argon2id compris ; rien d'écrit : l'ancien
+    /// volume, intact.
+    Drawn,
+    /// Les quatre superblocs de l'ancien volume effacés : partition
+    /// vierge (reformatée en clair au démarrage suivant).
+    SuperblocksWiped,
+    /// Chaque bloc remis à zéro : partition vierge.
+    BlocksWiped,
+    /// Volume neuf construit, en clair et vide (`KeyState::Clear`).
+    Built,
+    /// Volume neuf chiffré et validé ; la réponse (la clé de secours)
+    /// n'est pas encore rendue.
+    Activated,
+}
+
+impl Activation {
+    /// Toutes les étapes, dans l'ordre.
+    pub const ALL: [Self; 5] = [
+        Self::Drawn,
+        Self::SuperblocksWiped,
+        Self::BlocksWiped,
+        Self::Built,
+        Self::Activated,
+    ];
+
+    /// Nom court, pour un journal et pour désigner un point d'arrêt
+    /// d'essai : `alea`, `superblocs`, `blocs`, `construit`, `active`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Drawn => "alea",
+            Self::SuperblocksWiped => "superblocs",
+            Self::BlocksWiped => "blocs",
+            Self::Built => "construit",
+            Self::Activated => "active",
+        }
+    }
 }

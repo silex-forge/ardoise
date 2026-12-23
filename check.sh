@@ -92,6 +92,11 @@ if [[ "$MODE" != "--miri-only" ]]; then
     fi
     echo "moteur d'écriture : $write_lines lignes (plafond ${WRITE_LINES_MAX:-2600})"
 
+    # Dépendances git (0.21.2) : `dependances.toml` dit chaque épinglage,
+    # vérifié par l'outil de Grès à la révision épinglée.
+    step "dépendances git (gres-dependances verifier)"
+    scripts/dependances.sh
+
     step "cargo fmt --check"
     cargo fmt --all -- --check
 
@@ -124,7 +129,9 @@ if [[ "$MODE" != "--miri-only" ]]; then
         cargo fmt --manifest-path services/Cargo.toml -p ardoise-rt -p ardoise-boucle \
             -p ardoise-blocs -p ardoise-disque -p ardoised -p ardoise-witness -p partition-witness \
             -p ext4d -p ext4-witness -p subtree-witness -p subtree-child -p private-witness -p keys-witness -- --check
-        CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
+        # `essai-coupure` exige l'étape où s'arrêter (0.21.2).
+        ARDOISE_COUPE_ACTIVATION=construit CARGO_TARGET_DIR="$PWD/target/services" \
+            cargo clippy --manifest-path services/Cargo.toml \
             --locked --release --target x86_64-unknown-none --all-features -- -D warnings
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked --release --target x86_64-unknown-none -- -D warnings
@@ -132,6 +139,11 @@ if [[ "$MODE" != "--miri-only" ]]; then
             --locked --release -p ardoise-blocs --all-targets -- -D warnings
         CARGO_TARGET_DIR="$PWD/target/services" cargo test --manifest-path services/Cargo.toml \
             --locked --release -p ardoise-blocs
+        # Le point d'arrêt des scénarios de coupure n'entre jamais dans un
+        # `ardoised` de version (0.21.2) : construit avec `partition` seul,
+        # ni la marque d'essai ni le message d'arrêt n'y sont ; construit
+        # avec `essai-coupure`, ils y sont (l'essai n'est pas vide).
+        scripts/sans-coupure.sh
     elif [[ "${REQUIRE_SERVICES:-0}" == 1 ]]; then
         echo "clone de Basalte ou de Quartz absent (scripts/basalte.sh, scripts/quartz.sh)" >&2
         exit 1

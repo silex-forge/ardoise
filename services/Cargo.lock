@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-blocs"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-core",
  "ardoise-disk",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-boucle"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-format",
  "onyx-crypto",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-disk"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-disque"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-blocs",
  "ardoise-rt",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-ext4"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -69,15 +69,15 @@ dependencies = [
 
 [[package]]
 name = "ardoise-format"
-version = "0.21.1"
+version = "0.21.2"
 
 [[package]]
 name = "ardoise-proto"
-version = "0.21.1"
+version = "0.21.2"
 
 [[package]]
 name = "ardoise-rt"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "basalte-abi",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-serve"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-witness"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "ardoised"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-blocs",
  "ardoise-boucle",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "ext4-witness"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "ext4d"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-blocs",
  "ardoise-boucle",
@@ -324,13 +324,13 @@ dependencies = [
 
 [[package]]
 name = "gres-crc32"
-version = "0.4.1"
-source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+version = "0.5.0"
+source = "git+https://github.com/silex-forge/gres?rev=b50220c4b9cc7c213e6d5a06946e8f7fd68ab227#b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
 
 [[package]]
 name = "gres-gpt"
-version = "0.4.1"
-source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+version = "0.5.0"
+source = "git+https://github.com/silex-forge/gres?rev=b50220c4b9cc7c213e6d5a06946e8f7fd68ab227#b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
 dependencies = [
  "gres-crc32",
  "gres-secu",
@@ -338,8 +338,8 @@ dependencies = [
 
 [[package]]
 name = "gres-secu"
-version = "0.4.1"
-source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f500a68e2e8333540590ce4"
+version = "0.5.0"
+source = "git+https://github.com/silex-forge/gres?rev=b50220c4b9cc7c213e6d5a06946e8f7fd68ab227#b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
 
 [[package]]
 name = "hkdf"
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "keys-witness"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "partition-witness"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "private-witness"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "subtree-child"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "subtree-witness"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "ardoise-proto",
  "ardoise-rt",

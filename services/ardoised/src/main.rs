@@ -226,6 +226,55 @@ fn say_account(accounted: &Accounted<'_>) {
     }
 }
 
+/// Une ligne de journal par étape de l'activation (0.21.2), écrite une
+/// fois l'étape vidée sur la partition : ni secret ni longueur de phrase,
+/// seulement le rang et le nom de l'étape.
+#[cfg(feature = "partition")]
+fn activation_step(step: ardoise_core::Activation) {
+    let rank = ardoise_core::Activation::ALL
+        .iter()
+        .position(|s| *s == step)
+        .unwrap_or(0);
+    Line::new()
+        .text(b"ardoised: activation step ")
+        .decimal(u64::try_from(rank).unwrap_or(0).saturating_add(1))
+        .text(b"/5 ")
+        .text(step.name().as_bytes())
+        .text(b" done")
+        .say();
+    #[cfg(feature = "essai-coupure")]
+    cut::stop_at(step);
+}
+
+#[cfg(feature = "essai-coupure")]
+mod cut {
+    //! Pour les scénarios de coupure de l'assemblage : le service s'arrête
+    //! pour de bon après l'étape nommée à la construction
+    //! (`ARDOISE_COUPE_ACTIVATION`, un nom de [`ardoise_core::Activation`]),
+    //! et la machine se coupe alors exactement entre deux étapes.
+
+    use core::sync::atomic::AtomicU32;
+
+    /// Marque lue par les contrôles d'une archive : ce binaire s'arrête
+    /// au milieu d'une activation, il n'est pas à livrer.
+    #[used]
+    static TEST_BUILD: [u8; 42] = *b"ARDOISE-TEST-BUILD: ardoised essai-coupure";
+
+    /// L'étape après laquelle s'arrêter, obligatoire avec la fonction.
+    const STOP: &str = env!("ARDOISE_COUPE_ACTIVATION");
+
+    pub fn stop_at(step: ardoise_core::Activation) {
+        if step.name() != STOP {
+            return;
+        }
+        super::say(b"ardoised: stopped after this activation step (test build), cut now\n");
+        let never = AtomicU32::new(0);
+        loop {
+            let _ = basalte_sys::futex_wait(&never, 0, u64::MAX);
+        }
+    }
+}
+
 #[cfg(feature = "essai-mort")]
 mod death {
     //! Pour le scénario de relance : le service meurt une fois, à la
@@ -290,7 +339,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         } else {
             say(b"ardoised: no hardware random, nothing encrypted can be written\n");
         }
-        Server::new(ArdoiseVolume::new(writer))
+        Server::new(ArdoiseVolume::new(writer).watching_activation(activation_step))
     };
     admit(&mut server, now);
 

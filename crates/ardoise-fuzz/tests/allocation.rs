@@ -201,3 +201,62 @@ fn hostile_images_allocate_in_proportion_to_their_real_size() {
     }
     eprintln!("pic d'allocation au pire : {worst:.2} × la taille de l'image");
 }
+
+/// Besoin mémoire d'une activation et d'un déverrouillage par la phrase
+/// (0.21.2, pour fixer le quota d'`ardoised` dans le manifeste) :
+/// Argon2id à 64 Mio (Onyx `M_KIB_MIN`, trois passes, un fil) domine. Le
+/// pic mesuré, tas seul, est encadré : au moins les 64 Mio, au plus 65
+/// Mio pour un volume de 2 048 blocs (le reformatage lit et écrit bloc à
+/// bloc, sans copie du volume). Le chiffre exact est imprimé.
+#[test]
+#[cfg_attr(miri, ignore = "Argon2id de 64 Mio : hors de portée de Miri")]
+fn activation_and_unlock_need_argon2id_memory_and_little_more() {
+    use ardoise_core::{
+        BuildOptions, Dir, EntropySource, Filesystem, FsWriter, MemDevice, RandomError, Secret,
+        WriteOptions, build,
+    };
+
+    struct Counter(u64);
+    impl EntropySource for Counter {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+            for b in out {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *b = self.0.to_le_bytes()[5];
+            }
+            Ok(())
+        }
+    }
+
+    const MIB: usize = 1 << 20;
+    let mut dev = MemDevice::new(2048);
+    let opts = BuildOptions {
+        total_blocks: 2048,
+        uuid: [9; 16],
+        time: 1,
+        reserved_blocks: None,
+    };
+    build(&mut dev, &Dir::new(), &opts).unwrap();
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    w.set_entropy(Box::new(Counter(3))).unwrap();
+    let mut recovery = [0; 32];
+    let activation = peak(|| recovery = w.reformat_encrypted(b"phrase d'essai", 7).unwrap());
+    let dev = w.into_device();
+    // Montés hors de la mesure : la copie de l'image n'est pas comptée.
+    let mut fs = Filesystem::mount(dev.clone()).unwrap();
+    let unlock = peak(|| fs.unlock(Secret::Passphrase(b"phrase d'essai")).unwrap());
+    let mut fs = Filesystem::mount(dev).unwrap();
+    let by_recovery = peak(|| fs.unlock(Secret::Recovery(&recovery)).unwrap());
+    println!(
+        "pic du tas : activation {activation} octets ({} Kio), déverrouillage par la phrase {unlock} ({} Kio), par la clé de secours {by_recovery} ({} Kio)",
+        activation / 1024,
+        unlock / 1024,
+        by_recovery / 1024
+    );
+    for p in [activation, unlock] {
+        assert!((64 * MIB..65 * MIB).contains(&p), "{p}");
+    }
+    assert!(by_recovery < MIB, "{by_recovery}");
+}

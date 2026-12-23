@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use ardoise_core::{BlockDeviceMut, Budget, Error, FsWriter, Secret};
+use ardoise_core::{Activation, BlockDeviceMut, Budget, Error, FsWriter, Secret};
 use ardoise_format::{BLOCK_SIZE_U64, Domain, DomainKind, OBJ_ROOT, ObjectKind};
 use ardoise_proto::{KeyState, Kind, Metadata, NAME_MAX, RECOVERY_LEN, Status};
 
@@ -18,12 +18,23 @@ pub const REQUEST_BUDGET: u64 = 4096;
 #[derive(Debug)]
 pub struct ArdoiseVolume<D> {
     fs: FsWriter<D>,
+    watch: fn(Activation),
 }
 
 impl<D: BlockDeviceMut> ArdoiseVolume<D> {
     /// Sert le volume monté `fs`.
     pub const fn new(fs: FsWriter<D>) -> Self {
-        Self { fs }
+        Self { fs, watch: |_| {} }
+    }
+
+    /// Appelle `watch` à la fin de chaque étape d'une activation, ce
+    /// qu'elle a écrit déjà vidé (0.21.2 : le service la journalise, et
+    /// une construction d'essai peut s'y arrêter). `watch` ne voit aucun
+    /// secret.
+    #[must_use]
+    pub const fn watching_activation(mut self, watch: fn(Activation)) -> Self {
+        self.watch = watch;
+        self
     }
 
     /// Le volume monté.
@@ -343,7 +354,10 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
         if self.key_state()? != KeyState::Clear {
             return Err(Status::Exists);
         }
-        self.fs.reformat_encrypted(phrase, now).map_err(status)
+        let watch = self.watch;
+        self.fs
+            .reformat_encrypted_watched(phrase, now, &mut |step, _| watch(step))
+            .map_err(status)
     }
 
     fn unlock(&mut self, recovery: bool, secret: &[u8]) -> Result<(), Status> {
