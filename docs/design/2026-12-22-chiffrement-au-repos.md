@@ -380,6 +380,8 @@ Les questions telles qu'elles étaient posées :
   - le volume neuf, en clair et vide (coupure entre sa construction et la validation de l'activation : `Clear`) ;
   - le volume neuf chiffré, que la phrase et la clé de secours ouvrent.
 
+  Et le démarrage suivant sert la partition dans chacun (0.21.3, essai `after_a_cut_at_any_activation_step_the_next_boot_serves_the_partition` d'`ardoise-serve`, qui coupe après chaque étape puis refait `claim`, le serveur et l'admission) : les deux derniers états n'ont pas encore `home` ; l'admission le fait sur le volume en clair, et sur le volume chiffré, verrouillé, elle admet le client des clés sans `home`, puis se refait après le déverrouillage, qui fait `home` chiffré et applique les quotas. Avant 0.21.3, l'admission refusait ces volumes, pour toujours. Le volume neuf porte `system/version` en clair dès sa construction.
+
   Ce n'est **pas** la garantie « ancienne ou nouvelle génération » des autres opérations : passé l'effacement, l'ancien contenu est perdu, et l'activation est à refaire (le client n'a jamais reçu de réponse). Coupé après la validation mais avant la réponse, le volume est chiffré et la clé de secours n'a pas été montrée : seule la phrase l'ouvre, à changer ou à tourner (ce qui rend une clé de secours neuve).
 
   L'essai a trouvé deux défauts, corrigés en 0.21.1 : l'effacement des superblocs en un seul lot laissait remonter l'ancien volume à une **génération plus ancienne** (son miroir) ; la construction écrivait ses superblocs sans vider l'arbre d'abord, et une coupure laissait une partition refusée pour toujours comme abîmée (le même défaut touchait le formatage d'une partition vierge par `claim`).

@@ -12,7 +12,22 @@
 # fabrication finie. Outils : e2fsprogs, util-linux (sfdisk), python3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out="${1:-target/ext4-images}"
+# Sûr entre processus (0.21.3 : des essais de plusieurs binaires, ou
+# nextest, la demandent ensemble) : un verrou de fichier à côté du
+# dossier ; sous le verrou, des images déjà finies (`pret`) sont gardées ;
+# sinon, fabrication dans un dossier propre à ce processus, mis en place
+# d'un coup par renommage. Un lecteur ne voit jamais un dossier à moitié
+# fait ni effacé sous lui. Pour refaire les images : effacer le dossier.
+final="${1:-target/ext4-images}"
+mkdir -p "$(dirname "$final")"
+exec 9>"$final.verrou"
+flock 9
+if [[ -f "$final/pret" ]]; then
+    echo "images ext4 : $final (déjà faites)"
+    exit 0
+fi
+out="$final.fabrique.$$"
+trap 'rm -rf "$out"' EXIT
 rm -rf "$out"
 mkdir -p "$out/arbre"
 
@@ -184,4 +199,7 @@ assert spoiled >= 5, f"{spoiled} inodes abîmés seulement"
 open(f"{disk}/disque-inodes.img", "wb").write(bad)
 PY
 touch "$out/pret"
-echo "images ext4 : $out"
+rm -rf "$final"
+mv "$out" "$final"
+trap - EXIT
+echo "images ext4 : $final"

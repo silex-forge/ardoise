@@ -9,6 +9,8 @@
 # modifié. Le chargeur (Galet) vient de BASALTE_GALET_SOURCE, sinon du
 # dépôt frère `../galet`, sinon du dépôt public.
 #
+# ARDOISE_BASALTE_SOURCES_SEULES=1 : le clone seul, sans construction.
+#
 # Commande lourde : sur une machine partagée, à lancer sous un plafond de
 # mémoire.
 set -euo pipefail
@@ -36,6 +38,13 @@ fi
 if [[ "$(git -C "$clone" rev-parse HEAD)" != "$rev" ]]; then
     git -C "$clone" fetch -q "$source"
     git -C "$clone" checkout -q --detach "$rev"
+fi
+
+# Les sources seules, rien construit (0.21.3) : de quoi construire les
+# services d'Ardoise (`scripts/sans-coupure.sh` dans la CI).
+if [[ "${ARDOISE_BASALTE_SOURCES_SEULES:-0}" == 1 ]]; then
+    echo "Basalte $rev : sources dans $clone, rien construit"
+    exit 0
 fi
 
 out="$clone/target/ardoise-out"

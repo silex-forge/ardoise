@@ -51,6 +51,27 @@ jobs:
           FUZZ_JOBS: "4"
         run: ./check.sh --no-miri
 
+  sans-coupure:
+    # Le point d'arrêt des scénarios de coupure (fonction `essai-coupure`)
+    # n'entre jamais dans un `ardoised` de version (0.21.3). `ardoised`
+    # ne se construit qu'avec les sources de Basalte (`basalte-sys`,
+    # `basalte-manifest`) et de Quartz (`quartz-wire`), dont il dépend par
+    # chemin : elles sont prises aux révisions épinglées, sans rien en
+    # construire.
+    name: point d'arrêt d'essai absent d'ardoised de version
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Sources de Basalte et de Quartz (basalte.rev, quartz.rev)
+        run: ARDOISE_BASALTE_SOURCES_SEULES=1 scripts/basalte.sh && scripts/quartz.sh
+      - name: scripts/sans-coupure.sh
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: scripts/sans-coupure.sh
+
   miri:
     name: Miri (${{ matrix.crate }} ${{ matrix.slice }})
     runs-on: ubuntu-latest

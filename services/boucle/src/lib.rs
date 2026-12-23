@@ -15,7 +15,7 @@
 
 use ardoise_proto::{DATA_MAX, LABEL, Status, Words};
 use ardoise_rt::{Buffer, EXIT_KERNEL, data_len, fail, handles, protocol};
-use ardoise_serve::{DERIVED, Server, Volume, wipe_secrets};
+use ardoise_serve::{DERIVED, Readmission, Server, Volume, wipe_secrets};
 use core::cell::RefCell;
 
 use basalte_sys::{
@@ -72,7 +72,7 @@ pub fn serve<V: Volume>(
     server: &mut Server<V>,
     spy: impl FnMut(Words, &[u8]),
 ) -> ! {
-    serve_with(name, endpoint, buffer, server, spy, |_| {})
+    serve_with(name, endpoint, buffer, server, spy, |_, _| {})
 }
 
 fn serve_with<V: Volume>(
@@ -81,7 +81,7 @@ fn serve_with<V: Volume>(
     buffer: &RefCell<Buffer>,
     server: &mut Server<V>,
     mut spy: impl FnMut(Words, &[u8]),
-    mut reformatted: impl FnMut(&mut Server<V>),
+    mut reformatted: impl FnMut(&mut Server<V>, Readmission),
 ) -> ! {
     let mut data = [0u8; DATA_MAX];
     let mut out = [0u8; DATA_MAX];
@@ -116,10 +116,11 @@ fn serve_with<V: Volume>(
         if wipe_secrets(message.words, &mut data, &mut out) {
             buffer.borrow_mut().put(&[0; DATA_MAX]);
         }
-        // Le volume reformaté (activation du chiffrement) : l'admission se
-        // refait avant la demande suivante.
-        if server.take_reformatted() {
-            reformatted(server);
+        // Le volume reformaté (activation du chiffrement) ou déverrouillé
+        // (0.21.3 : ce qu'une admission verrouillée n'a pas pu poser) :
+        // l'admission se refait avant la demande suivante.
+        if let Some(why) = server.take_readmission() {
+            reformatted(server, why);
         }
     }
 }
@@ -129,14 +130,15 @@ fn serve_with<V: Volume>(
 /// chaque dérivation est refusée (`Limit`). Les poignées dérivées ne
 /// survivent pas au service : relancé, il en refait à la demande.
 /// Après une activation du chiffrement, qui reformate le volume et oublie
-/// droits et poignées (0.19.0), `reformatted` refait l'admission.
+/// droits et poignées (0.19.0), et après un déverrouillage (0.21.3),
+/// `reformatted` refait l'admission.
 pub fn serve_derivable<V: Volume>(
     name: &[u8],
     endpoint: u64,
     buffer: &RefCell<Buffer>,
     server: &mut Server<V>,
     spy: impl FnMut(Words, &[u8]),
-    reformatted: impl FnMut(&mut Server<V>),
+    reformatted: impl FnMut(&mut Server<V>, Readmission),
 ) -> ! {
     server.allow_derive();
     serve_with(name, endpoint, buffer, server, spy, reformatted)

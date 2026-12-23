@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use ardoise_core::{Activation, BlockDeviceMut, Budget, Error, FsWriter, Secret};
+use ardoise_core::{Activation, BlockDeviceMut, Budget, Dir, Error, FsWriter, Secret};
 use ardoise_format::{BLOCK_SIZE_U64, Domain, DomainKind, OBJ_ROOT, ObjectKind};
 use ardoise_proto::{KeyState, Kind, Metadata, NAME_MAX, RECOVERY_LEN, Status};
 
@@ -19,12 +19,27 @@ pub const REQUEST_BUDGET: u64 = 4096;
 pub struct ArdoiseVolume<D> {
     fs: FsWriter<D>,
     watch: fn(Activation),
+    base: fn() -> Dir,
 }
 
 impl<D: BlockDeviceMut> ArdoiseVolume<D> {
     /// Sert le volume monté `fs`.
     pub const fn new(fs: FsWriter<D>) -> Self {
-        Self { fs, watch: |_| {} }
+        Self {
+            fs,
+            watch: |_| {},
+            base: Dir::default,
+        }
+    }
+
+    /// L'arbre **en clair** que le volume neuf porte dès sa construction,
+    /// à chaque activation (0.21.3 : `system/version` d'`ardoised`) ; par
+    /// défaut, rien. `home` et les dossiers privés n'y vont pas : ils
+    /// sont faits, chiffrés, par l'admission.
+    #[must_use]
+    pub const fn formatting_onto(mut self, base: fn() -> Dir) -> Self {
+        self.base = base;
+        self
     }
 
     /// Appelle `watch` à la fin de chaque étape d'une activation, ce
@@ -354,9 +369,9 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
         if self.key_state()? != KeyState::Clear {
             return Err(Status::Exists);
         }
-        let watch = self.watch;
+        let (watch, base) = (self.watch, (self.base)());
         self.fs
-            .reformat_encrypted_watched(phrase, now, &mut |step, _| watch(step))
+            .reformat_encrypted_onto(phrase, now, &base, &mut |step, _| watch(step))
             .map_err(status)
     }
 

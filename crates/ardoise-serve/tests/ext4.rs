@@ -45,7 +45,8 @@ impl Link for Loop {
 fn source() -> std::path::PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = root.join("target/ext4-images");
-    // Une seule fabrication, même si plusieurs essais la demandent ensemble.
+    // Une seule fabrication par processus ; entre processus, le script
+    // tient un verrou et met les images en place d'un coup (0.21.3).
     static MADE: std::sync::Once = std::sync::Once::new();
     MADE.call_once(|| {
         if !dir.join("pret").exists() {

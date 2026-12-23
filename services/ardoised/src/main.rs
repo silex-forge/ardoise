@@ -71,7 +71,9 @@ use ardoise_core::WriteOptions;
 use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, say};
 #[cfg(feature = "partition")]
 use ardoise_serve::ArdoiseVolume;
-use ardoise_serve::{Accounted, Adoption, SHARED_DIR, Server, Space, Volume, parse_table};
+use ardoise_serve::{
+    Accounted, Adoption, Readmission, SHARED_DIR, Server, Space, Volume, parse_table,
+};
 use basalte_sys::heap::{ProcessHeap, heap_words};
 use basalte_sys::{clock_now, process_exit};
 
@@ -175,8 +177,11 @@ fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
                 .say();
         }
     }
+    // Verrouillé, un compte chiffré à faire attend le déverrouillage,
+    // après lequel l'admission se refait (0.21.3).
+    let locked = server.key_state() == Ok(ardoise_proto::KeyState::Locked);
     for accounted in server.account(&table, now) {
-        say_account(&accounted);
+        say_account(&accounted, locked);
     }
     // Dossiers faits, fichiers et comptes repris : durables avant toute
     // demande.
@@ -191,12 +196,16 @@ fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
 }
 
 /// Dit au journal le compte d'un client : ce qu'il tient, son quota.
-fn say_account(accounted: &Accounted<'_>) {
+fn say_account(accounted: &Accounted<'_>, locked: bool) {
     let line = Line::new()
         .text(b"ardoised: quota of ")
         .text(accounted.name);
     let account = match &accounted.result {
         Ok(account) => account,
+        Err(_) if locked => {
+            line.text(b" applied once unlocked").say();
+            return;
+        }
         Err(status) => {
             line.text(b" not applied, FAILED status ")
                 .decimal(status.code())
@@ -339,7 +348,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         } else {
             say(b"ardoised: no hardware random, nothing encrypted can be written\n");
         }
-        Server::new(ArdoiseVolume::new(writer).watching_activation(activation_step))
+        Server::new(
+            ArdoiseVolume::new(writer)
+                .watching_activation(activation_step)
+                .formatting_onto(partition::system),
+        )
     };
     admit(&mut server, now);
 
@@ -347,8 +360,13 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);
     #[cfg(not(feature = "essai-mort"))]
     let spy = |_: [u64; 4], _: &[u8]| {};
-    let readmit = |server: &mut Server<_>| {
-        say(b"ardoised: volume reformatted encrypted, clients admitted again\n");
+    let readmit = |server: &mut Server<_>, why: Readmission| {
+        say(match why {
+            Readmission::Reformatted => {
+                b"ardoised: volume reformatted encrypted, clients admitted again\n".as_slice()
+            }
+            Readmission::Unlocked => b"ardoised: volume unlocked, clients admitted again\n",
+        });
         let now = clock_now(1).unwrap_or(0);
         admit(server, now);
     };

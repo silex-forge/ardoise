@@ -359,6 +359,15 @@ pub enum GrantError {
     Taken,
 }
 
+/// Pourquoi l'admission est à refaire ([`Server::take_readmission`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readmission {
+    /// Le volume a été reformaté (activation) : droits et poignées oubliés.
+    Reformatted,
+    /// Le volume a été déverrouillé : rien n'est oublié.
+    Unlocked,
+}
+
 /// Une poignée dérivée vivante.
 #[derive(Clone, Copy, Debug)]
 struct Derived {
@@ -416,6 +425,9 @@ pub struct Server<V> {
     keys: Option<u64>,
     /// Le volume vient d'être reformaté : l'admission est à refaire.
     reformatted: bool,
+    /// Le volume vient d'être déverrouillé : l'admission est à refaire
+    /// pour poser ce qu'elle n'a pas pu poser verrouillée (0.21.3).
+    unlocked: bool,
     /// Numéros de version des dossiers (0.21.0).
     versions: versions::Versions,
 }
@@ -441,6 +453,7 @@ impl<V: Volume> Server<V> {
             revoked: Vec::new(),
             keys: None,
             reformatted: false,
+            unlocked: false,
             versions: versions::Versions::new(),
         }
     }
@@ -451,6 +464,23 @@ impl<V: Volume> Server<V> {
     /// service de refaire l'admission avant de servir à nouveau.
     pub const fn take_reformatted(&mut self) -> bool {
         core::mem::replace(&mut self.reformatted, false)
+    }
+
+    /// L'admission est-elle à refaire depuis le dernier appel : volume
+    /// reformaté ([`Server::take_reformatted`]) ou **déverrouillé**
+    /// (0.21.3) ? Déverrouillé, rien n'est oublié : la réadmission pose ce
+    /// qu'une admission verrouillée n'a pas pu poser (`home` d'un volume
+    /// coupé avant de l'avoir, comptes chiffrés et leurs quotas).
+    pub const fn take_readmission(&mut self) -> Option<Readmission> {
+        let reformatted = core::mem::replace(&mut self.reformatted, false);
+        let unlocked = core::mem::replace(&mut self.unlocked, false);
+        if reformatted {
+            Some(Readmission::Reformatted)
+        } else if unlocked {
+            Some(Readmission::Unlocked)
+        } else {
+            None
+        }
     }
 
     /// Oublie tout ce qui désignait l'ancien volume ; le client des clés
@@ -516,6 +546,7 @@ impl<V: Volume> Server<V> {
             }
             Request::Unlock { recovery, secret } => {
                 self.volume.unlock(recovery, secret.0)?;
+                self.unlocked = true;
                 Ok(Reply::Done)
             }
             Request::ChangePassphrase { current, new } => {
@@ -654,9 +685,16 @@ impl<V: Volume> Server<V> {
     /// même client ne change rien. Les fichiers à reprendre ne sont pas
     /// touchés ici ([`Server::adopt`]).
     ///
+    /// `home` est fait s'il manque (0.21.3 : un volume coupé entre sa
+    /// construction et la fin de l'activation n'en a pas), sauf sur un
+    /// volume verrouillé, où il serait en clair : le client partagé est
+    /// alors admis sans `home` (client des clés compris, qui peut
+    /// déverrouiller), et la réadmission qui suit le déverrouillage
+    /// ([`Server::take_readmission`]) le fait.
+    ///
     /// # Errors
-    /// [`GrantError::Root`] si `prive` ou `prive/<nom>` n'est pas un
-    /// dossier (ou ne peut pas être fait), [`GrantError::Taken`] si ce
+    /// [`GrantError::Root`] si `prive`, `prive/<nom>` ou `home` n'est pas
+    /// un dossier (ou ne peut pas être fait), [`GrantError::Taken`] si ce
     /// dossier est déjà celui d'un autre appelant, [`GrantError::Full`].
     pub fn admit(&mut self, admission: &Admission<'_>, now: u64) -> Result<(), GrantError> {
         let root = self.volume.root();
@@ -672,18 +710,23 @@ impl<V: Volume> Server<V> {
             return Err(GrantError::Taken);
         }
         let grant = match admission.space {
-            Space::Shared => self.root_grant(SHARED_DIR, true)?,
-            Space::Private => Grant {
+            Space::Shared => self.shared_grant(root, now)?,
+            Space::Private => Some(Grant {
                 root: dir,
                 write: true,
-            },
+            }),
         };
-        if let Some(slot) = self.grants.iter_mut().find(|(c, _)| *c == admission.caller) {
-            slot.1 = grant;
-        } else if self.grants.len() < GRANTS_MAX {
-            self.grants.push((admission.caller, grant));
-        } else {
-            return Err(GrantError::Full);
+        match grant {
+            Some(grant) => {
+                if let Some(slot) = self.grants.iter_mut().find(|(c, _)| *c == admission.caller) {
+                    slot.1 = grant;
+                } else if self.grants.len() < GRANTS_MAX {
+                    self.grants.push((admission.caller, grant));
+                } else {
+                    return Err(GrantError::Full);
+                }
+            }
+            None => self.grants.retain(|(c, _)| *c != admission.caller),
         }
         self.private
             .retain(|(caller, _)| *caller != admission.caller);
@@ -692,6 +735,26 @@ impl<V: Volume> Server<V> {
             self.keys = Some(admission.caller);
         }
         Ok(())
+    }
+
+    /// `home` en écriture, fait s'il manque ; rien sur un volume
+    /// verrouillé qui ne l'a pas encore.
+    fn shared_grant(&mut self, root: u64, now: u64) -> Result<Option<Grant>, GrantError> {
+        match self.root_grant(SHARED_DIR, true) {
+            Err(GrantError::Root(Status::NotFound)) => {
+                if self.volume.key_state() == Ok(KeyState::Locked) {
+                    return Ok(None);
+                }
+                let home = self
+                    .directory(root, SHARED_DIR, now)
+                    .map_err(GrantError::Root)?;
+                Ok(Some(Grant {
+                    root: home,
+                    write: true,
+                }))
+            }
+            grant => grant.map(Some),
+        }
     }
 
     /// Le dossier `name` de `parent`, fait s'il manque.
@@ -830,6 +893,15 @@ impl<V: Volume> Server<V> {
     /// Le volume servi.
     pub const fn volume(&self) -> &V {
         &self.volume
+    }
+
+    /// L'état des clés du volume servi (0.21.3 : le service dit qu'un
+    /// compte attend le déverrouillage plutôt qu'un échec).
+    ///
+    /// # Errors
+    /// Le refus du volume.
+    pub fn key_state(&mut self) -> Result<KeyState, Status> {
+        self.volume.key_state()
     }
 
     /// Rend le volume.

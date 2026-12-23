@@ -1130,3 +1130,48 @@ fn the_checksum_of_an_extent_block_is_verified() {
         Err(Error::Corrupted("extent block checksum"))
     );
 }
+
+/// La fabrication des images est sûre entre processus (0.21.3 : le `Once`
+/// ci-dessus ne protège qu'un processus ; nextest, ou plusieurs binaires
+/// d'essai, la demandent ensemble). Quatre fabrications lancées en même
+/// temps sur un dossier neuf réussissent toutes, ne laissent qu'un
+/// dossier fini et aucun dossier de travail, et l'image se monte.
+#[test]
+#[cfg_attr(miri, ignore = "lance des processus de l'hôte")]
+fn image_making_is_safe_across_processes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = root.join("target");
+    let dir = target.join(format!("ext4-images-course-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            std::process::Command::new(root.join("scripts/images-ext4.sh"))
+                .arg(&dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for run in runs {
+        let out = run.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(dir.join("pret").exists());
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let leftovers: Vec<_> = std::fs::read_dir(&target)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("{name}.fabrique")))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let bytes = std::fs::read(dir.join("defaut.img")).unwrap();
+    mount(&bytes, &[]).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(target.join(format!("{name}.verrou")));
+}

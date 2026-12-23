@@ -58,13 +58,22 @@ fn welcome() -> Dir {
         .insert(b"Bienvenue.txt".to_vec(), Entry::File(WELCOME.to_vec()));
     home.entries
         .insert(b"Documents".to_vec(), Entry::Dir(Dir::new()));
+    let mut root = system();
+    root.entries.insert(b"home".to_vec(), Entry::Dir(home));
+    root
+}
+
+/// Ce que tout volume d'`ardoised` porte en clair à sa racine : `system`
+/// et sa version. Une partition vierge le reçoit avec `home`
+/// ([`welcome`]) ; un volume reformaté chiffré, seul, dès sa construction
+/// (0.21.3 : `home` y est fait chiffré par l'admission).
+pub fn system() -> Dir {
     let mut system = Dir::new();
     system.entries.insert(
         b"version".to_vec(),
         Entry::File(env!("CARGO_PKG_VERSION").as_bytes().to_vec()),
     );
     let mut root = Dir::new();
-    root.entries.insert(b"home".to_vec(), Entry::Dir(home));
     root.entries.insert(b"system".to_vec(), Entry::Dir(system));
     root
 }

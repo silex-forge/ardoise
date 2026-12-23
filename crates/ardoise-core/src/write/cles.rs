@@ -311,6 +311,24 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         time: u64,
         watch: &mut dyn FnMut(Activation, &D),
     ) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
+        self.reformat_encrypted_onto(phrase, time, &Dir::default(), watch)
+    }
+
+    /// [`Self::reformat_encrypted_watched`], dont le volume neuf porte,
+    /// dès sa construction (étape [`Activation::Built`]), l'arbre `root`
+    /// **en clair** (0.21.3 : `system/version` d'`ardoised`). Rien de ce
+    /// qui doit être chiffré n'y a sa place (`home`, `prive`) : ce qui y
+    /// est construit reste en clair, au domaine 0.
+    ///
+    /// # Errors
+    /// Celles de [`Self::reformat_encrypted`].
+    pub fn reformat_encrypted_onto(
+        &mut self,
+        phrase: &[u8],
+        time: u64,
+        root: &Dir,
+        watch: &mut dyn FnMut(Activation, &D),
+    ) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
@@ -367,7 +385,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         }
         self.fs.dev.flush().map_err(|_| Error::Io)?;
         watch(Activation::BlocksWiped, &self.fs.dev);
-        build(&mut self.fs.dev, &Dir::default(), &opts).map_err(|_| Error::Io)?;
+        build(&mut self.fs.dev, root, &opts).map_err(|_| Error::Io)?;
         watch(Activation::Built, &self.fs.dev);
         let (sb, report) = Filesystem::find(&self.fs.dev)?;
         self.fs.sb = sb;

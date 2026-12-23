@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.21.3 — 2026-12-23 · « Servie après toute coupure »
+
+**Correctif bloquant pour l'assemblage : une activation coupée après l'étape `construit` ou `active` laissait une partition que plus aucun démarrage ne servait. Ni le format ni le protocole ne changent.**
+
+- **Coupure après `construit` ou `active`** (constat de l'assemblage, Silex 0.45.0) : le volume neuf, sain, n'avait pas de `home` ; `Server::admit` le refusait (`FAILED private folder refused`) et `ardoised` s'arrêtait pour de bon, à chaque démarrage. Corrigé à la racine, dans l'admission plutôt que dans la construction : un `home` posé à l'étape 4 serait en clair (la clé n'existe qu'à l'étape 5) et le resterait, ce que la note refuse ; l'admission, elle, le fait chiffré dès qu'elle le peut.
+  - `admit` fait `home` s'il manque, sur un volume en clair ou déverrouillé.
+  - Sur un volume verrouillé sans `home`, le client partagé est admis sans `home` (le client des clés peut déverrouiller ; le reste répond `Denied`).
+  - Après chaque déverrouillage, l'admission se refait : `Server::take_readmission` (`Readmission::Reformatted` ou `Unlocked`), que la boucle d'`ardoised` appelle (`fs: volume unlocked, clients admitted again`). Elle fait `home` chiffré, applique les comptes et les quotas ; rien n'est oublié (droits, poignées).
+  - Verrouillé, un compte encore à faire se dit `quota of <nom> applied once unlocked` au lieu de `FAILED`.
+  - Essais `ardoise-serve/tests/coupure.rs` : l'activation coupée après chacune des cinq étapes, puis le démarrage refait par `claim`, le serveur et l'admission de la table d'`ardoised` ; chaque état sert (ancien volume et ses fichiers, partition vierge reformatée, volume neuf en clair, volume chiffré admis verrouillé puis servi une fois déverrouillé), et le démarrage d'après aussi. Un volume activé sans coupure, redémarré : verrouillé, `home` répond `Locked`, puis servi. Rouges sans la correction (`Root(NotFound)` à l'admission ; pas de réadmission après déverrouillage).
+- **`system/version` d'un volume reformaté** : un oubli (depuis 0.19.0). `FsWriter::reformat_encrypted_onto` construit le volume neuf sur un arbre en clair donné, `ArdoiseVolume::formatting_onto` le fournit à chaque activation, et `ardoised` y met `system/version` (`partition::system`, que l'arbre d'une partition vierge reprend). Présent dès l'étape `construit`, vérifié par les mêmes essais.
+- **`ardoise mkfs --chiffre`** : une telle image (racine vide, activée sans admission) était servie sans quotas. Corrigé par la réadmission après déverrouillage : `home` et les comptes sont faits, les quotas appliqués (essai `a_mkfs_encrypted_image_gets_home_and_quotas_once_unlocked`, rouge avant). La commande ne change pas ; son dossier doit toujours être vide.
+- **`scripts/sans-coupure.sh` dans la CI** : nouveau travail qui prend les **sources** de Basalte et de Quartz aux révisions épinglées (`ARDOISE_BASALTE_SOURCES_SEULES=1 scripts/basalte.sh`, `scripts/quartz.sh` ; rien n'est construit d'eux) puis construit `ardoised` avec et sans `essai-coupure`. Sans ces sources, impossible : `ardoised` dépend par chemin de `basalte-sys`, `basalte-manifest` et `quartz-wire`, qui n'existent que dans ces dépôts, et la marque doit être cherchée dans le vrai binaire.
+- **Images ext4 des essais, sûres entre processus** : `scripts/images-ext4.sh` prend un verrou de fichier (`<dossier>.verrou`), garde des images déjà finies, fabrique dans un dossier propre au processus et le met en place d'un coup par renommage ; le `Once` des essais ne protégeait qu'un processus. Essai `image_making_is_safe_across_processes` (quatre fabrications simultanées), rouge sur l'ancien script (`FileExistsError`).
+
 ## 0.21.2 — 2026-12-23 · « Un manifeste des dépendances, une activation qui se suit »
 
 **Grès épinglé par SHA, et un manifeste unique des dépendances git, vérifié par l'outil de Grès ; pour l'assemblage, qui active le chiffrement, une activation journalisée étape par étape, un point d'arrêt d'essai pour ses scénarios de coupure, le besoin mémoire d'Argon2id mesuré. Ni le format ni le protocole ne changent.**

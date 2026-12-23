@@ -16,6 +16,9 @@ ardoise-proto = { path = "../ardoise-proto" }
 zeroize = { version = "=1.9.2", default-features = false }
 
 [dev-dependencies]
+# La prise de la partition au démarrage, pour les essais de coupure de
+# l'activation (0.21.3) : `claim`, comme `ardoised`.
+ardoise-disk = { path = "../ardoise-disk" }
 gres-essai.workspace = true
 
 [lints]
