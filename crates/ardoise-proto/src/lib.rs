@@ -37,7 +37,7 @@ pub use client::{
 };
 pub use path::{components, split_last, valid_name, valid_path};
 pub use secours::{RECOVERY_TEXT_LEN, parse_recovery, recovery_text};
-pub use wipe::wipe;
+pub use wipe::{WipeOnFree, wipe, wipe_raw};
 pub use wire::{Expect, Hidden, KeyState, Reply, Request, is_key_request};
 
 /// Longueur d'une phrase, au plus (deux tiennent dans un message).

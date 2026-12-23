@@ -68,7 +68,7 @@ mod partition;
 use ardoise_boucle::serve_derivable;
 #[cfg(feature = "partition")]
 use ardoise_core::WriteOptions;
-use ardoise_proto::Status;
+use ardoise_proto::{Status, WipeOnFree};
 use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, say};
 #[cfg(feature = "partition")]
 use ardoise_serve::ArdoiseVolume;
@@ -87,8 +87,13 @@ const HEAP_BYTES: usize = 20 << 20;
 #[cfg(feature = "partition")]
 const HEAP_BYTES: usize = 96 << 20;
 
+/// Chaque bloc rendu est d'abord effacé (relecture de Silex 0.46.0) : ni
+/// contenu déchiffré, ni nom, ni phrase ne reste dans la mémoire libérée,
+/// au verrouillage ni après. Les clés, elles, sont des `Key32` d'Onyx,
+/// effacées à leur destruction.
 #[global_allocator]
-static HEAP: ProcessHeap<{ heap_words(HEAP_BYTES) }> = ProcessHeap::new();
+static HEAP: WipeOnFree<ProcessHeap<{ heap_words(HEAP_BYTES) }>> =
+    WipeOnFree::new(ProcessHeap::new());
 
 /// Poignée de départ : le point de réception.
 const ENDPOINT: u64 = 2;

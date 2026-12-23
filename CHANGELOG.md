@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.21.6 — 2026-12-23 · « Verrouillé, rien ne reste en mémoire »
+
+Question de la relecture de Silex 0.46.0, qui ajoute « Verrouiller maintenant » au bureau.
+
+- **Ce qu'efface le verrouillage, lu dans le code** :
+  - `Filesystem::lock` (`crates/ardoise-core/src/cles.rs`) fait `self.keys = None` : le trousseau (`Keyring` : clé maîtresse, clés de domaine dérivées) est **détruit**, pas seulement marqué fermé ;
+  - chaque clé est un `Key32` d'Onyx (`Box<[u8; 32]>`), dont le `Drop` appelle `zeroize()` sur ses 32 octets (Onyx `secret.rs`, rév. `a7dd424`) ;
+  - les clés propres à un fichier, dérivées à chaque lecture ou écriture, sont des `Key32` détruits à la fin de l'appel ;
+  - le moteur n'a **aucun cache** de blocs ou de noms déchiffrés : `Filesystem` ne tient que le périphérique, le superbloc, le rapport de montage et les clés. Le verrouillage demande que rien n'attende : le service valide d'abord, le moteur refuse sinon (`NotEmpty`). Le tampon de travail du service est effacé après chaque demande.
+- **Ce qui restait, corrigé** : le clair passé par le tas (étendues et données en ligne déchiffrées, noms, modifications en attente, phrase reçue) était rendu à l'allocateur **sans être effacé**, et pouvait y rester après le verrouillage.
+  - `ardoise_proto::WipeOnFree` : un allocateur qui efface chaque bloc avant de le rendre, agrandissements compris (l'ancien bloc est rendu par `dealloc`). L'allocateur d'`ardoised` en est enveloppé.
+  - Essai rouge d'abord : `every_freed_block_is_wiped_first` ; sans effacement, les quatre blocs rendus ne sont pas nuls.
+  - L'effacement d'un bloc rendu passe par `ardoise_proto::wipe_raw(pointeur, longueur)` : il écrit par écritures volatiles sans jamais créer de référence ni lire, car le bloc peut tenir des octets non initialisés (capacité jamais remplie, bourrage d'une structure). `wipe` s'appuie sur lui. Essai `a_partly_uninitialised_block_is_wiped_without_being_read`, vert sous Miri : un bloc de 256 octets dont 16 sont écrits.
+  - Coût, mesuré sous KVM sur le scénario `fichiers` (2 Mio écrits à côté, installés, copiés côté service ; durée du scénario entier, démarrage compris, médiane de cinq passes) : 6,27 s sans effacement, 7,03 s en effaçant octet par octet, **6,74 s** en effaçant mot par mot jusqu'à la fin du bloc, ce que fait désormais `wipe_raw` (+0,47 s, +7 %). Essai `every_offset_and_length_is_wiped_exactly`, aussi sous Miri : chaque début et chaque longueur autour des mots, rien hors de la zone n'est touché.
+- **Verrouillage au milieu d'une écriture** : ce qui a été accepté est validé, puis les clés sont oubliées. La suite de l'écriture est refusée (`Locked`). Rouvert par la phrase, puis après un redémarrage, le fichier tient exactement ce qui avait été accepté (essai `a_lock_in_the_middle_of_a_write_keeps_what_was_accepted_and_nothing_more`). Le service est mono-fil : une demande n'est jamais coupée par une autre.
+- **Non prouvé** : la pile (copies faites en déplaçant une valeur), l'état du générateur d'aléa (pas une clé du volume), la page de messages du noyau.
+
 ## 0.21.5 — 2026-12-23 · « Rien ne reste du secret chez le client »
 
 Demandé par la relecture de Silex 0.45.0 (constat M1).

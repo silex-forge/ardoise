@@ -229,7 +229,7 @@ sans disque, et un `ardoised` en mémoire le sert. Le domaine 0 reste en clair.
 - **Avant le déverrouillage.** Une demande vers un domaine chiffré rend `Locked` :
   - `reseau` démarre sans réseau enregistré et le dit ;
   - le bureau marche.
-- **À l'arrêt et au verrouillage**, les clés sont effacées (`Key32`).
+- **À l'arrêt et au verrouillage**, les clés sont effacées (`Key32`) : `Filesystem::lock` remet `keys` à `None`, ce qui détruit le trousseau et chaque `Key32` (effacé par son `Drop`, côté Onyx). Le moteur n'a pas de cache de clair. Depuis la 0.21.6, l'allocateur d'`ardoised` (`WipeOnFree`) efface chaque bloc avant de le rendre, si bien qu'aucun clair passé par le tas (étendues, noms, modifications en attente, phrase) ne reste dans la mémoire libérée.
 - **La phrase ne va jamais dans un journal.** Ni `ardoised`, ni le dialogue, ni le protocole ne la formatent. Un essai le prouve sur le journal série (§9).
 
 Ce choix est la question 1 (§11).

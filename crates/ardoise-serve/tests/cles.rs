@@ -373,3 +373,48 @@ fn the_buffers_that_carried_a_secret_are_wiped_after_the_reply() {
     let (wiped, _, _, _) = call(&mut s, Request::Space);
     assert!(!wiped);
 }
+
+/// Relecture de Silex 0.46.0 (« Verrouiller maintenant » au bureau) : un
+/// verrouillage au milieu d'une écriture valide ce qui a été accepté puis
+/// oublie les clés (`Filesystem::lock`, `keys = None` : le trousseau est
+/// détruit, chaque `Key32` d'Onyx effacé à sa destruction). La suite de
+/// l'écriture est refusée, sans rien laisser à moitié ; rouvert par la
+/// phrase, le fichier tient exactement ce qui avait été accepté.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_lock_in_the_middle_of_a_write_keeps_what_was_accepted_and_nothing_more() {
+    let (server, _) = activated();
+    let mut reseau = client(&server, RESEAU);
+    let mut bureau = client(&server, BUREAU);
+    let first = [0x11; 3000];
+    let opened = reseau.open(b"suivi", NEW).unwrap();
+    reseau.write(opened.handle, 0, &first).unwrap();
+    // Verrouillé maintenant, l'écriture en attente validée d'abord.
+    bureau.lock().unwrap();
+    assert_eq!(bureau.key_state().unwrap(), KeyState::Locked);
+    assert_eq!(
+        server.borrow().volume().writer().key_state().ok(),
+        Some(ardoise_core::KeyState::Locked)
+    );
+    refused(
+        reseau.write(opened.handle, 3000, &[0x22; 3000]),
+        Status::Locked,
+    );
+    refused(
+        reseau.open(b"suivi", ardoise_proto::OpenFlags::READ),
+        Status::Locked,
+    );
+    let _ = reseau.close(opened.handle);
+    // Rouvert par la phrase : exactement la première part.
+    bureau.unlock(false, PHRASE).unwrap();
+    let _ = server.borrow_mut().take_readmission();
+    assert_eq!(content(&mut reseau, b"suivi"), first);
+    // Et après un redémarrage, relu de même.
+    drop((reseau, bureau));
+    let server = serve(device(server), 6);
+    client(&server, BUREAU).unlock(false, PHRASE).unwrap();
+    assert_eq!(content(&mut client(&server, RESEAU), b"suivi"), first);
+}
