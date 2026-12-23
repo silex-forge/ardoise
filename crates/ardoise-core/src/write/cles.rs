@@ -306,7 +306,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             return Err(e);
         }
         self.fs.keys = Some(Keyring::new(self.fs.sb.uuid, version, vmk));
-        Ok(recovery)
+        // Copiée hors du tas au dernier moment : jusque-là, la clé est dans
+        // un `Key32` d'Onyx, effacé à sa chute sur tous les chemins.
+        Ok(*recovery.expose())
     }
 
     /// Reformate le périphérique en volume **neuf** (UUID tiré de l'aléa,
@@ -488,8 +490,10 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let version = old.checked_add(1).ok_or(Error::TooLarge)?;
         let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
         let vmk = new_vmk(rng)?;
-        let recovery = draw::<RECOVERY_KEY_LEN>(rng)?;
-        let fresh = self.fresh_table(version, &vmk, new, &recovery)?;
+        // Sur le tas, effacée à sa chute par Onyx (relecture de Silex
+        // 0.45.0) : un retour anticipé ne laisse pas de copie.
+        let recovery = Key32::random(rng).map_err(|_| Error::NoEntropy)?;
+        let fresh = self.fresh_table(version, &vmk, new, recovery.expose())?;
         let previous = self.fs.keys.replace(ring);
         let r = self.rekey(version, vmk, &fresh);
         if let Err(e) = r {
@@ -497,7 +501,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             self.discard()?;
             return Err(e);
         }
-        Ok(recovery)
+        Ok(*recovery.expose())
     }
 
     /// Relit en clair chaque fichier chiffré sous les anciennes clés, passe
@@ -679,15 +683,16 @@ fn phrase_slot(
 /// Les secrets d'une activation, tous tirés avant d'écrire.
 struct Fresh {
     vmk: Key32,
-    recovery: [u8; RECOVERY_KEY_LEN],
+    /// Sur le tas, effacée à sa chute par Onyx.
+    recovery: Key32,
     table: KeyTable,
 }
 
 impl Fresh {
     fn draw(uuid: &[u8; 16], phrase: &[u8], rng: &mut Rng) -> Result<Self, Error> {
         let vmk = new_vmk(rng)?;
-        let recovery = draw::<RECOVERY_KEY_LEN>(rng)?;
-        let table = table_for(uuid, 1, &vmk, phrase, &recovery, rng)?;
+        let recovery = Key32::random(rng).map_err(|_| Error::NoEntropy)?;
+        let table = table_for(uuid, 1, &vmk, phrase, recovery.expose(), rng)?;
         Ok(Self {
             vmk,
             recovery,

@@ -386,8 +386,12 @@ pub(crate) fn unwrap(
         ) else {
             continue;
         };
-        let bytes: [u8; 32] = vmk.expose().try_into().map_err(|_| Error::BadSecret)?;
-        return Ok((slot.version, Key32::from_bytes(bytes)));
+        let mut bytes: [u8; 32] = vmk.expose().try_into().map_err(|_| Error::BadSecret)?;
+        let key = Key32::from_bytes(bytes);
+        // `from_bytes` a pris une copie : l'original, sur la pile, est la
+        // clé maîtresse en clair (Onyx laisse son effacement à l'appelant).
+        ardoise_proto::wipe(&mut bytes);
+        return Ok((slot.version, key));
     }
     Err(Error::BadSecret)
 }

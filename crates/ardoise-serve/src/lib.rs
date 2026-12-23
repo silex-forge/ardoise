@@ -47,8 +47,6 @@ mod versions;
 
 use alloc::vec::Vec;
 
-use zeroize::Zeroize;
-
 use ardoise_proto::{
     DATA_MAX, HANDLES_MAX, Handle, Hidden, KeyState, Kind, Metadata, NAME_MAX, OpenFlags,
     RECOVERY_LEN, REPLACE_SUFFIX, Reply, Request, Status, TREE_PREFIX, Words, components,
@@ -626,11 +624,15 @@ impl<V: Volume> Server<V> {
         if !matches!(request, Request::KeyState) {
             self.versions.touch_all(now);
         }
-        let recovery = |scratch: &'b mut [u8; DATA_MAX], mut key: [u8; RECOVERY_LEN]| {
-            let out = scratch.get_mut(..RECOVERY_LEN).ok_or(Status::Io)?;
-            out.copy_from_slice(&key);
-            key.zeroize();
-            Ok(Reply::Secret(Hidden(out)))
+        // La clé par référence, effacée à sa place : passée par valeur
+        // (le tableau est `Copy`), seule la copie l'aurait été.
+        let recovery = |scratch: &'b mut [u8; DATA_MAX], key: &mut [u8; RECOVERY_LEN]| {
+            let mut out = scratch.get_mut(..RECOVERY_LEN).ok_or(Status::Io);
+            if let Ok(out) = &mut out {
+                out.copy_from_slice(key);
+            }
+            ardoise_proto::wipe(key);
+            Ok(Reply::Secret(Hidden(out?)))
         };
         match *request {
             Request::KeyState => {
@@ -643,14 +645,14 @@ impl<V: Volume> Server<V> {
                 if self.volume.key_state()? != KeyState::Clear {
                     return Err(Status::Exists);
                 }
-                let key = self.volume.activate(phrase.0, now);
+                let mut key = self.volume.activate(phrase.0, now);
                 // Reformaté, ou coupé en route (le volume reste alors en
                 // lecture seule) : plus rien de l'ancien volume ne se sert
                 // sans refaire l'admission.
                 if key.is_ok() || self.volume.key_state() != Ok(KeyState::Clear) {
                     self.reset();
                 }
-                let key = key?;
+                let key = key.as_mut().map_err(|e| *e)?;
                 // `home` n'est plus fait ici, en clair puis rendu durable
                 // avant les comptes (relecture de 0.21.3, constat 2) : la
                 // réadmission, que la boucle fait avant de rendre cette
@@ -668,7 +670,8 @@ impl<V: Volume> Server<V> {
                 Ok(Reply::Done)
             }
             Request::Rotate { current, new } => {
-                recovery(scratch, self.volume.rotate(current.0, new.0)?)
+                let mut key = self.volume.rotate(current.0, new.0);
+                recovery(scratch, key.as_mut().map_err(|e| *e)?)
             }
             Request::Lock => {
                 self.volume.lock()?;
@@ -1224,7 +1227,7 @@ impl<V: Volume> Server<V> {
         let encoded = reply
             .encode(out)
             .unwrap_or(([Status::Corrupted.code(), 0, 0, 0], 0));
-        scratch.zeroize();
+        ardoise_proto::wipe(scratch);
         encoded
     }
 
@@ -1705,8 +1708,8 @@ pub fn wipe_secrets(words: Words, data: &mut [u8], out: &mut [u8]) -> bool {
     if !ardoise_proto::is_key_request(words) {
         return false;
     }
-    data.zeroize();
-    out.zeroize();
+    ardoise_proto::wipe(data);
+    ardoise_proto::wipe(out);
     true
 }
 

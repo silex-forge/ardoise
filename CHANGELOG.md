@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.21.5 — 2026-12-23 · « Rien ne reste du secret chez le client »
+
+Demandé par la relecture de Silex 0.45.0 (constat M1).
+
+- **Client d'`ardoise-proto`** : ses deux tampons d'envoi et de réception gardaient, toute la session de l'appelant, la phrase et la clé de secours. Désormais :
+  - les quatre demandes à secret (`unlock`, `activate`, `change_passphrase`, `rotate`) effacent les deux tampons avant de rendre, sur tous les chemins : succès, refus, réponse mal formée ou tronquée, transport en échec. La clé de secours rendue est copiée hors des tampons avant l'effacement ;
+  - `Client::wipe_buffers`, publique, efface à la demande de l'appelant ;
+  - les tampons sont de taille fixe (`DATA_MAX`) et ne sont jamais réalloués : aucune ancienne zone n'est libérée sans effacement ;
+  - essais rouges d'abord : un faux service renvoie le secret dans sa réponse, puis répond bien, refuse, tronque ou meurt ; après chaque demande, aucun octet du motif ne reste, et les deux tampons sont nuls.
+- **Une seule fonction d'effacement**, `ardoise_proto::wipe` : écritures volatiles, puis barrière du compilateur. C'est le seul code `unsafe` d'`ardoise-proto`, qui passe de `forbid` à `deny`. Onyx efface ses propres tampons par `zeroize` mais n'en exporte pas de fonction, et `ardoise-proto`, dépendance de `std`, ne peut pas prendre `zeroize`.
+- **Effacements de secrets alignés** sur cette fonction dans `ardoise-serve` : clé de secours rendue par le moteur, tampon de travail du service, `wipe_secrets` (tampons de la boucle). La dépendance directe à `zeroize` est retirée.
+- **Copies de secrets effacées à leur place** (relecture courte de cette version) :
+  - le service passait la clé de secours **par valeur** (tableau `Copy`) à l'encodage de sa réponse : seule la copie était effacée. Elle est désormais passée par référence et effacée dans le résultat même de l'activation et de la rotation ;
+  - le moteur recopiait la clé maîtresse ouverte dans un tableau sur la pile avant d'en faire un `Key32`, et ne l'effaçait pas. Ce tableau est désormais effacé par `wipe` (`ardoise-core` dépend d'`ardoise-proto` pour cette seule fonction) ;
+  - restent des copies faites en sortie de fonction : la clé de secours rendue par valeur par le moteur (`activate`, `rotate`, `reformat_encrypted_onto`) puis par le `Volume` du service. Ce sont des retours de fonction : les signatures les imposent.
+- **`Key32` d'Onyx vérifié dans le code d'Onyx** (`crates/onyx-crypto/src/secret.rs`, révision épinglée `a7dd424`) : `Key32(Box<[u8; 32]>)` avec `impl Drop for Key32 { fn drop(&mut self) { … bytes.zeroize(); } }`. Les 32 octets du tas sont effacés à sa destruction.
+- **Ce qui ne relève pas d'Ardoise** : la KEK, la clé maîtresse et les clés de domaine sont des `Key32` d'Onyx, effacées à leur destruction. La mémoire d'Argon2id est effacée par Onyx.
+- **Moteur** : la clé de secours tirée vit dans un `Key32` d'Onyx (sur le tas, effacée à sa destruction) jusqu'au retour de l'activation ou de la rotation. Un retour anticipé sur erreur ne laisse plus de tableau non effacé.
+- **Mémoire d'Argon2id refusée** : Onyx la demande par `try_reserve_exact`. Le moteur rend `MemoryLimit`, le service `Limit`, et rien n'est écrit : l'activation calcule tout avant la première écriture. Essai `argon2id_without_memory_is_refused_cleanly`, avec un allocateur qui refuse les blocs de 32 Mio et plus :
+  - activer, changer la phrase, tourner et déverrouiller sont refusés par `Limit` ;
+  - l'état des clés est inchangé, le volume en clair toujours servi, et l'ancienne phrase ouvre toujours ;
+  - la même demande réussit dès que la mémoire revient.
+- **Non prouvé** : les copies faites en déplaçant une valeur (sur la pile), les tampons propres au transport du client (son `Link`) et la page de messages du noyau.
+
 ## 0.21.4 — 2026-12-23 · « Rien en clair sur un volume chiffré, quelle que soit la coupure »
 
 **La 0.21.3 n'a jamais été taguée ni publiée : une relecture de sécurité indépendante de son diff (`7d63813..ae052e2`) a trouvé deux défauts élevés, que l'assemblage a reproduit sous QEMU pour le premier (volume chiffré laissé sans `home` par une coupure, démarré sans aléa : `home` et `prive/*` faits en clair, un fichier de Notes lisible sans la clé dans les octets bruts). Cette version reprend la 0.21.3 et corrige chaque constat, tranché par un essai. Ni le format ni le protocole ne changent ; `Status::NoEntropy` (code 23) existait déjà.**

@@ -24,11 +24,12 @@
 //!
 //! La description mot par mot est dans `docs/design/protocole-fichiers.md`.
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod client;
 mod path;
 mod secours;
+mod wipe;
 mod wire;
 
 pub use client::{
@@ -36,6 +37,7 @@ pub use client::{
 };
 pub use path::{components, split_last, valid_name, valid_path};
 pub use secours::{RECOVERY_TEXT_LEN, parse_recovery, recovery_text};
+pub use wipe::wipe;
 pub use wire::{Expect, Hidden, KeyState, Reply, Request, is_key_request};
 
 /// Longueur d'une phrase, au plus (deux tiennent dans un message).

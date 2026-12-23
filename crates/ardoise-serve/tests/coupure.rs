@@ -63,7 +63,7 @@ impl EntropySource for Fixed {
 
 /// `system/version`, comme `partition::system` d'`ardoised`.
 fn system() -> Dir {
-    tree(&[("system/version", b"0.21.4")])
+    tree(&[("system/version", b"0.21.5")])
 }
 
 /// L'arbre d'une partition vierge, comme `partition::welcome`.
@@ -163,7 +163,7 @@ fn serves<D: BlockDeviceMut>(server: &Shared<D>) {
 }
 
 fn env_version() -> &'static [u8] {
-    b"0.21.4"
+    b"0.21.5"
 }
 
 /// Une partition en clair déjà servie, avec un fichier du bureau.

@@ -673,7 +673,7 @@ impl<L: Link> Client<L> {
         let request = Request::Activate {
             phrase: Hidden(phrase),
         };
-        self.recovery(&request)
+        self.secret(|c| c.recovery(&request))
     }
 
     /// Déverrouille le volume par la phrase, ou par la clé de secours si
@@ -686,7 +686,7 @@ impl<L: Link> Client<L> {
             recovery,
             secret: Hidden(secret),
         };
-        self.perform(&request)
+        self.secret(|c| c.perform(&request))
     }
 
     /// Change la phrase.
@@ -698,7 +698,7 @@ impl<L: Link> Client<L> {
             current: Hidden(current),
             new: Hidden(new),
         };
-        self.perform(&request)
+        self.secret(|c| c.perform(&request))
     }
 
     /// Tourne la clé maîtresse ; rend la clé de secours neuve.
@@ -714,7 +714,7 @@ impl<L: Link> Client<L> {
             current: Hidden(current),
             new: Hidden(new),
         };
-        self.recovery(&request)
+        self.secret(|c| c.recovery(&request))
     }
 
     /// Reverrouille le volume.
@@ -725,10 +725,200 @@ impl<L: Link> Client<L> {
         self.perform(&Request::Lock)
     }
 
+    /// Efface les tampons d'envoi et de réception. Les demandes qui
+    /// portent ou rapportent un secret le font d'elles-mêmes ; l'appelant
+    /// peut le faire après toute autre demande. Les tampons sont de taille
+    /// fixe (`DATA_MAX`), jamais réalloués : aucune ancienne zone n'est
+    /// libérée sans effacement.
+    pub fn wipe_buffers(&mut self) {
+        crate::wipe(&mut self.out);
+        crate::wipe(&mut self.inp);
+    }
+
+    /// Fait une demande à secret, puis efface les deux tampons quoi
+    /// qu'elle rende : succès, refus, réponse mal formée ou tronquée,
+    /// transport en échec (relecture de Silex 0.45.0, M1). Le résultat
+    /// est copié hors des tampons avant l'effacement.
+    fn secret<T>(
+        &mut self,
+        ask: impl FnOnce(&mut Self) -> Result<T, Error<L::Error>>,
+    ) -> Result<T, Error<L::Error>> {
+        let result = ask(self);
+        self.wipe_buffers();
+        result
+    }
+
     fn recovery(&mut self, request: &Request<'_>) -> Result<[u8; RECOVERY_LEN], Error<L::Error>> {
         let Reply::Data(key) = self.exchange(request)? else {
             return Err(Error::Malformed);
         };
         <[u8; RECOVERY_LEN]>::try_from(key).map_err(|_| Error::Malformed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Relecture de Silex 0.45.0, M1 : après une demande à secret, réussie
+    //! ou refusée, les tampons du client ne tiennent plus rien du secret.
+    #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+    use crate::{RECOVERY_LEN, Status};
+
+    /// Le motif de chaque secret : distinctif, jamais nul.
+    const PHRASE: &[u8] = b"phrase-tres-secrete-0451";
+    const NEW: &[u8] = b"autre-phrase-secrete-0452";
+    const KEY: [u8; RECOVERY_LEN] = [0xA5; RECOVERY_LEN];
+
+    /// Ce que le faux service répond.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        /// La réponse attendue (fait, ou la clé de secours).
+        Good,
+        /// Un refus.
+        Refused,
+        /// La clé de secours, tronquée d'un octet.
+        Truncated,
+        /// L'appel échoue (service mort).
+        Dead,
+    }
+
+    /// Un service qui renvoie le secret reçu dans sa réponse (le pire cas :
+    /// la réponse aussi le tient), puis répond selon `answer`.
+    struct Fake(Answer);
+
+    impl Link for Fake {
+        type Error = ();
+
+        fn call(
+            &mut self,
+            _words: Words,
+            data: &[u8],
+            reply: &mut [u8; DATA_MAX],
+        ) -> Result<(Words, usize), ()> {
+            reply[..data.len()].copy_from_slice(data);
+            match self.0 {
+                Answer::Dead => Err(()),
+                Answer::Refused => Ok(([Status::BadSecret.code(), 0, 0, 0], 0)),
+                Answer::Good | Answer::Truncated => {
+                    let len = if matches!(self.0, Answer::Truncated) {
+                        RECOVERY_LEN - 1
+                    } else {
+                        RECOVERY_LEN
+                    };
+                    reply[..RECOVERY_LEN].copy_from_slice(&KEY);
+                    Ok(Reply::Data(&KEY[..len])
+                        .encode(&mut [0; DATA_MAX])
+                        .map_or(([0; 4], 0), |(words, _)| (words, len)))
+                }
+            }
+        }
+    }
+
+    fn holds(buf: &[u8], secret: &[u8]) -> bool {
+        buf.windows(8).any(|w| secret.windows(8).any(|s| s == w))
+    }
+
+    /// Les tampons après `ask`, pour chaque réponse possible.
+    fn after(ask: impl Fn(&mut Client<Fake>)) {
+        for answer in [
+            Answer::Good,
+            Answer::Refused,
+            Answer::Truncated,
+            Answer::Dead,
+        ] {
+            let mut client = Client::new(Fake(answer));
+            // Le service renvoie le secret même pour `Done` : la réponse
+            // `Good` d'une demande sans données est alors mal formée.
+            ask(&mut client);
+            for (name, buf) in [("envoi", &client.out), ("réception", &client.inp)] {
+                for secret in [PHRASE, NEW, &KEY] {
+                    assert!(!holds(buf, secret), "{name} garde un secret");
+                }
+                assert!(buf.iter().all(|&b| b == 0), "{name} non effacé");
+            }
+        }
+    }
+
+    #[test]
+    fn unlock_leaves_no_secret_in_the_buffers() {
+        after(|c| {
+            let _ = c.unlock(false, PHRASE);
+        });
+        after(|c| {
+            let _ = c.unlock(true, &KEY);
+        });
+    }
+
+    #[test]
+    fn activate_leaves_no_secret_in_the_buffers() {
+        after(|c| {
+            let _ = c.activate(PHRASE);
+        });
+    }
+
+    #[test]
+    fn change_passphrase_leaves_no_secret_in_the_buffers() {
+        after(|c| {
+            let _ = c.change_passphrase(PHRASE, NEW);
+        });
+    }
+
+    #[test]
+    fn rotate_leaves_no_secret_in_the_buffers() {
+        after(|c| {
+            let _ = c.rotate(PHRASE, NEW);
+        });
+    }
+
+    /// La clé de secours rendue est bien la bonne (l'effacement vient
+    /// après la copie).
+    #[test]
+    fn the_recovery_key_is_returned_before_the_wipe() {
+        assert_eq!(Client::new(Fake(Answer::Good)).activate(PHRASE), Ok(KEY));
+        assert_eq!(
+            Client::new(Fake(Answer::Truncated)).rotate(PHRASE, NEW),
+            Err(Error::Malformed)
+        );
+    }
+
+    /// L'effacement ne change pas ce que rend la demande.
+    #[test]
+    fn secret_requests_still_report_their_outcome() {
+        let refused = Err(Error::Refused(Status::BadSecret));
+        assert_eq!(
+            Client::new(Fake(Answer::Refused)).unlock(false, PHRASE),
+            refused
+        );
+        assert_eq!(
+            Client::new(Fake(Answer::Refused)).change_passphrase(PHRASE, NEW),
+            refused
+        );
+        assert_eq!(
+            Client::new(Fake(Answer::Dead)).unlock(false, PHRASE),
+            Err(Error::Link(()))
+        );
+        assert_eq!(
+            Client::new(Fake(Answer::Dead)).change_passphrase(PHRASE, NEW),
+            Err(Error::Link(()))
+        );
+    }
+
+    /// L'appelant peut effacer lui-même, après n'importe quelle demande.
+    #[test]
+    fn wipe_buffers_clears_both_buffers() {
+        let mut client = Client::new(Fake(Answer::Good));
+        let _ = client.open(PHRASE, OpenFlags::DIRECTORY);
+        assert!(holds(&client.out, PHRASE));
+        client.wipe_buffers();
+        assert!(client.out.iter().chain(client.inp.iter()).all(|&b| b == 0));
+    }
+
+    #[test]
+    fn wipe_zeroes_every_byte() {
+        let mut buf = [0x5A_u8; 300];
+        crate::wipe(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+        crate::wipe(&mut []);
     }
 }

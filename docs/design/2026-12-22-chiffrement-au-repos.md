@@ -217,9 +217,15 @@ sans disque, et un `ardoised` en mémoire le sert. Le domaine 0 reste en clair.
 - **Ce que fait `ardoised`.** Il calcule Argon2id, ouvre la VMK et dérive les clés de domaine. Ce qui est effacé, et prouvé par un essai (0.21.1) :
   - la KEK et les clés : des `Key32` d'Onyx, effacées à leur destruction ;
   - après chaque demande de clés (16 à 21), la demande reçue (la phrase) et la réponse rendue (la clé de secours), dans les tampons de la boucle (`wipe_secrets`, essai `the_buffers_that_carried_a_secret_are_wiped_after_the_reply`) ; la boucle remet aussi à zéro sa page de messages ;
-  - le tampon de travail du service, qui porte la clé de secours le temps de l'encoder (essai `the_scratch_that_held_a_recovery_key_is_wiped`).
+  - le tampon de travail du service, qui porte la clé de secours le temps de l'encoder (essai `the_scratch_that_held_a_recovery_key_is_wiped`) ;
+  - (0.21.5) dans le moteur, la clé de secours tirée vit dans un `Key32` d'Onyx jusqu'au retour (activation, rotation) : un retour anticipé sur erreur ne laisse plus de tableau non effacé ;
+  - (0.21.5) côté client, les deux tampons d'envoi et de réception de `ardoise_proto::Client`, effacés par les quatre demandes à secret (déverrouiller, activer, changer la phrase, tourner) avant de rendre, sur tous les chemins (succès, refus, réponse mal formée ou tronquée, transport en échec), et à la demande par `Client::wipe_buffers` (essais unitaires du client, motif cherché dans les tampons). Ces tampons sont de taille fixe, jamais réalloués.
 
-  **Ce qui n'est pas prouvé** : les copies que le compilateur fait en déplaçant une valeur (la clé de secours rendue par le moteur, sur la pile), la mémoire interne d'Argon2id (celle d'Onyx, qu'Onyx efface sans qu'Ardoise le vérifie), le tampon de messages du client (Jaspe) et celui du noyau.
+  Une seule fonction d'effacement pour Ardoise, `ardoise_proto::wipe` (écritures volatiles puis barrière du compilateur, seul code `unsafe` d'`ardoise-proto`) : Onyx efface ses propres tampons par `zeroize` mais n'en exporte pas de fonction, et `ardoise-proto`, dépendance de `std`, ne peut pas prendre `zeroize`. `ardoise-serve` l'emploie aussi (clé de secours rendue, tampon de travail, `wipe_secrets`) ; il ne dépend plus de `zeroize`.
+
+  **Mémoire d'Argon2id refusée.** Onyx la demande par `try_reserve_exact` et rend une erreur ; le moteur la dit `MemoryLimit`, le service `Limit`. Activer tire tout, Argon2id compris, avant la première écriture ; changer la phrase et tourner calculent avant d'écrire. Essai `argon2id_without_memory_is_refused_cleanly` (allocateur qui refuse les blocs de 32 Mio et plus) : chaque demande à secret refusée par `Limit`, l'état des clés inchangé, le volume en clair toujours servi, l'ancienne phrase ouvre toujours, et la même demande réussit dès que la mémoire revient.
+
+  **Ce qui n'est pas prouvé** : les copies que le compilateur fait en déplaçant une valeur (la clé de secours rendue, de la sortie du moteur jusqu'au tampon de travail ; la phrase dans la pile de l'appelant du client), la mémoire interne d'Argon2id (celle d'Onyx, qu'Onyx efface sans qu'Ardoise le vérifie), les tampons propres au transport du client (son `Link`) et celui du noyau.
 - **Avant le déverrouillage.** Une demande vers un domaine chiffré rend `Locked` :
   - `reseau` démarre sans réseau enregistré et le dit ;
   - le bureau marche.

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 ardoise-format = { path = "../ardoise-format" }
+# `wipe`, la seule fonction d'effacement d'Ardoise (0.21.5).
+ardoise-proto = { path = "../ardoise-proto" }
 onyx-crypto.workspace = true
 
 [lints]
