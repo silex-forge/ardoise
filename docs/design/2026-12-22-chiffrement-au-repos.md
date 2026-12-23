@@ -130,7 +130,7 @@ que sur un fichier.
   « ardoise.extent.v1 » ‖ UUID du volume ‖ id du domaine ‖ version de clé ‖ id de l'objet ‖ bloc logique ‖ longueur
   ```
   Chaque morceau a une longueur fixe. Une étendue déplacée vers un autre volume, domaine, objet ou décalage est refusée.
-- **Échec d'ouverture** : le tampon est remis à zéro avant le retour, et l'erreur `Integrity` est rendue au client. Ni panique ni clair partiel.
+- **Échec d'ouverture** : le tampon de l'étendue est remis à zéro avant le retour, et l'erreur `Integrity` est rendue au client. Ni panique ni clair partiel. Une lecture qui couvre plusieurs étendues et échoue sur une suivante remet aussi à zéro tout le tampon de destination, par le lecteur comme par l'écrivain (0.21.1, essai `a_read_that_fails_on_a_later_extent_leaves_nothing_in_the_buffer`). Sur le protocole, un refus ne porte jamais de données.
 - **Sans aléa**, l'écriture est refusée, jamais faite avec un nonce faible. Onyx refuse déjà ; Ardoise rend `NoEntropy` et le volume reste à sa génération.
 
 ### 4.2 Noms
@@ -214,7 +214,12 @@ sans disque, et un `ardoised` en mémoire le sert. Le domaine 0 reste en clair.
 
 - **Où.** Un dialogue de déverrouillage de Jaspe, au bureau, transmet la phrase à `ardoised` par une demande nouvelle, `Unlock`.
 - **Qui peut la faire.** Seul le rang désigné dans la table des clients (comme `prive`), jamais un autre.
-- **Ce que fait `ardoised`.** Il calcule Argon2id, ouvre la VMK, dérive les clés de domaine, puis efface la phrase et la KEK.
+- **Ce que fait `ardoised`.** Il calcule Argon2id, ouvre la VMK et dérive les clés de domaine. Ce qui est effacé, et prouvé par un essai (0.21.1) :
+  - la KEK et les clés : des `Key32` d'Onyx, effacées à leur destruction ;
+  - après chaque demande de clés (16 à 21), la demande reçue (la phrase) et la réponse rendue (la clé de secours), dans les tampons de la boucle (`wipe_secrets`, essai `the_buffers_that_carried_a_secret_are_wiped_after_the_reply`) ; la boucle remet aussi à zéro sa page de messages ;
+  - le tampon de travail du service, qui porte la clé de secours le temps de l'encoder (essai `the_scratch_that_held_a_recovery_key_is_wiped`).
+
+  **Ce qui n'est pas prouvé** : les copies que le compilateur fait en déplaçant une valeur (la clé de secours rendue par le moteur, sur la pile), la mémoire interne d'Argon2id (celle d'Onyx, qu'Onyx efface sans qu'Ardoise le vérifie), le tampon de messages du client (Jaspe) et celui du noyau.
 - **Avant le déverrouillage.** Une demande vers un domaine chiffré rend `Locked` :
   - `reseau` démarre sans réseau enregistré et le dit ;
   - le bureau marche.
@@ -316,17 +321,17 @@ le coût est dominé par l'effacement de pile et par la réécriture d'étendue.
 | Propriété | Essai |
 |---|---|
 | Confidentialité | écrire un témoin aléatoire de 32 octets dans `prive/x`, démonter, chercher le témoin (et ses 16 premiers octets) dans l'image brute : **absent** ; le même dans un domaine en clair : **présent** (témoin) ; la phrase absente de l'image |
-| Phrase jamais journalisée | scénario Silex : saisir la phrase, puis chercher la phrase dans le journal série et dans tout fichier du volume : absente |
-| Authenticité | retourner chaque bit (échantillonné) du chiffré, du nonce et de l'étiquette d'une étendue : lecture refusée (`Integrity`), tampon nul, aucune panique ; cible `ardoise-fuzz` avec clé |
+| Phrase jamais journalisée | scénario Silex `chiffre` : les deux phrases cherchées dans le journal série et dans l'image du disque : absentes. Cela couvre les chemins de ce scénario, pas toute voie de journalisation possible |
+| Authenticité | **fait (0.21.1)** : chaque bit du chiffré, du nonce et de l'étiquette d'une étendue retourné un à un (`every_flipped_bit_of_a_sealed_extent_is_refused`, un sur 97 sous Miri) : `Integrity`, tampon nul, aucune panique ; une étiquette fausse sous des sommes justes, sur une lecture de plusieurs étendues, refusée sans clair partiel. Sur disque, un octet changé est vu d'abord par la somme CRC (`Corrupted`), avant l'AEAD ; cible `ardoise-fuzz` `sealed` |
 | Pas de transplantation | échanger deux pointeurs d'étendue entre objets, décalages, domaines, et entre deux volumes de même phrase : refusé |
-| Nonces uniques | réécrire 10 000 fois la même étendue, recharger un ancien superbloc et réécrire : tous les nonces de l'image distincts ; source d'aléa qui refuse : `NoEntropy`, image identique à l'octet |
+| Nonces uniques | **fait** : 300 réécritures validées de la même étendue, puis l'image de la 101ᵉ génération remontée et réécrite : tous les nonces distincts (`every_rewrite_draws_a_fresh_nonce`) ; source d'aléa qui refuse : `NoEntropy`, image identique à l'octet, y compris une panne à n'importe quel tirage du reformatage chiffré (`a_reformat_whose_randomness_fails_at_any_draw_changes_nothing`) |
 | Emplacements | mauvaise phrase refusée ; paramètres hors bornes dans l'en-tête refusés **avant** calcul ; emplacement copié vers un autre indice refusé ; 9ᵉ emplacement refusé ; dernier emplacement non retirable |
-| Changement de phrase sous coupure | `ardoise-sim` coupe à chaque écriture : toujours l'ancienne ou la nouvelle phrase, jamais aucune |
+| Changement de phrase sous coupure | `ardoise-sim` coupe à chaque écriture ; sur chaque état, la clé de secours de sa génération ouvre le volume ; la phrase (Argon2id, coûteuse) n'est essayée qu'une fois par génération rencontrée, non sur chaque état |
 | Verrouillé | avant `Unlock` : `Locked` pour un domaine chiffré, domaine 0 servi ; `check` sans clé valide le volume ; suppression sans clé : quota rendu |
 | Quotas | usage exact au bloc avec étendues de 72 octets et données en ligne de 3 032 ; réécriture partielle au ras du quota refusée **avant** toute écriture |
 | Compatibilité | un lecteur 0.18 refuse un volume `ENCRYPTION` (`Unsupported`) ; un volume 0.18 relu et réécrit sans chiffrement reste lisible par 0.18 |
-| Activation, changement de phrase, rotation sous coupure | `ardoise-sim` : chaque état d'une coupure est sain, d'une génération validée, ouvert par la clé de cette génération et non par une autre (la migration sur place n'est pas écrite : §6) |
-| Limite anti-retour | restaurer une image ancienne puis remettre un ancien pointeur d'étendue : **accepté**, et l'essai l'affirme (la limite est écrite, pas cachée) |
+| Activation, changement de phrase, rotation sous coupure | `ardoise-sim` : chaque état d'une coupure est sain, d'une génération validée, ouvert par la clé de cette génération et non par une autre (la migration sur place n'est pas écrite : §6). L'activation logique (`activate`) seulement ; le **reformatage chiffré** que fait le service a sa propre garantie, plus faible (§12, essai `power_cuts_during_the_reformat_leave_the_old_volume_a_blank_or_the_new_one`) |
+| Limite anti-retour | **fait en partie** : une image ancienne entière remise en place se monte et se lit (`rollback_to_an_old_image_is_accepted`, `limits_shape_sizes_and_dates_stay_visible_and_rollback_is_accepted`). Le rejeu d'un **seul** ancien pointeur d'étendue dans un volume récent n'est pas essayé : il demande de forger les sommes de l'arbre au-dessus, et il est accepté par construction (les données associées ne lient pas la génération, §4.3) |
 | Bout en bout (Silex) | QEMU, avec KVM et sans : créer la phrase, enregistrer un réseau (scénario `reseau`), redémarrer, déverrouiller, réseau retrouvé ; sans déverrouillage, `reseau` dit « verrouillé » et le bureau marche |
 | Absence de défaut mémoire | Miri sur `ardoise-format` (étendue chiffrée, table des clés) et sur le chemin de lecture ; vecteurs Wycheproof XChaCha20-Poly1305 rejoués sur l'interface détachée (côté Onyx) |
 
@@ -364,7 +369,22 @@ Les questions telles qu'elles étaient posées :
 
 - **Format** : bit incompatible 0 (`ENCRYPTION`) ; drapeau `ENCRYPTED` et nonce d'objet de 16 octets (nœud, octets 80..96) ; étendue scellée de 72 octets (drapeau 1) ; données en ligne scellées (3 032 octets au plus, sceau de 40 octets à la suite) ; 42 étendues scellées par nœud, 56 par feuille ; algorithme (octet 33) et version de clé (36..40) dans l'enregistrement de domaine, le domaine 0 jamais chiffré ; objet 4, table des clés (§5.2).
 - **Moteur** (`crypt.rs`, `cles.rs`, `write/cles.rs`) : tout scellement se fait avant la première écriture d'une validation ; sans aléa, `NoEntropy`, image identique et volume toujours inscriptible ; verrouillé, un fichier chiffré se liste, se supprime (quota rendu) mais ne se lit ni ne s'écrit (`Locked`), **avant toute lecture au-delà de son nœud** ; un fichier chiffré ne change pas de domaine (`CrossDomain`) ; activation, changement de phrase et rotation valident aussitôt, en une génération, et exigent qu'il n'y ait rien en attente.
-- **Activer reformate** (`reformat_encrypted`) : superblocs effacés puis vidés, **chaque bloc du périphérique remis à zéro**, volume neuf (UUID tiré de l'aléa), puis activation. Coupé en route, le volume n'a plus de superbloc et `ardoised` le reformate en clair au démarrage suivant : à réactiver. Une mémoire flash peut garder des copies anciennes hors d'atteinte de l'hôte.
+- **Activer reformate** (`reformat_encrypted`), en trois temps depuis 0.21.1 :
+  1. **tout l'aléa d'abord**, Argon2id compris : UUID, clé maîtresse, clé de secours, enveloppes. Sans aléa à n'importe lequel de ces tirages, `NoEntropy`, image identique à l'octet, volume toujours inscriptible (essai `a_reformat_whose_randomness_fails_at_any_draw_changes_nothing`, rouge avant : l'aléa des clés se tirait après l'effacement) ;
+  2. les superblocs effacés **un à un, du plus ancien au plus récent, chacun vidé**, puis chaque bloc du périphérique remis à zéro et vidé ;
+  3. le volume neuf construit (ses superblocs vidés après l'arbre, le primaire avant le miroir), puis activé.
+
+  **Garantie sous coupure** (essai `ardoise-sim` à chaque événement, sous tous les sorts des écritures non vidées, avec la décision de `claim` au redémarrage) : l'état est toujours l'un de ces quatre, et l'état des clés que le service annonce est le vrai :
+  - l'ancien volume en clair, **à sa dernière génération** (coupure avant l'effacement du dernier superbloc) ;
+  - une partition vierge, ou au formatage inachevé, que le service reformate en clair (`Clear`) ;
+  - le volume neuf, en clair et vide (coupure entre sa construction et la validation de l'activation : `Clear`) ;
+  - le volume neuf chiffré, que la phrase et la clé de secours ouvrent.
+
+  Ce n'est **pas** la garantie « ancienne ou nouvelle génération » des autres opérations : passé l'effacement, l'ancien contenu est perdu, et l'activation est à refaire (le client n'a jamais reçu de réponse). Coupé après la validation mais avant la réponse, le volume est chiffré et la clé de secours n'a pas été montrée : seule la phrase l'ouvre, à changer ou à tourner (ce qui rend une clé de secours neuve).
+
+  L'essai a trouvé deux défauts, corrigés en 0.21.1 : l'effacement des superblocs en un seul lot laissait remonter l'ancien volume à une **génération plus ancienne** (son miroir) ; la construction écrivait ses superblocs sans vider l'arbre d'abord, et une coupure laissait une partition refusée pour toujours comme abîmée (le même défaut touchait le formatage d'une partition vierge par `claim`).
+
+  Une mémoire flash peut garder des copies anciennes hors d'atteinte de l'hôte.
 - **Seuls les dossiers privés des clients `prive`** (genre Config) sont chiffrés. Le dossier privé d'un client `partage` (le bureau) est dans le compte commun de `home`, en clair : étape 2.
 - **Protocole** : demandes 16 à 21 (`KeyState`, `Activate`, `Unlock`, `ChangePassphrase`, `Rotate`, `Lock`), réservées au client des clés de la table (`+cles`, un seul), jamais à une poignée dérivée ; statuts `Locked` (21), `BadSecret` (22), `NoEntropy` (23), `Integrity` (24). Les secrets voyagent dans `Hidden`, dont le `Debug` ne montre rien. La clé de secours se lit en 16 groupes de 4 chiffres hexadécimaux.
 - **`ardoised`** (avec `partition`) : aléa de `rdrand` par Basalte, filtré (mot nul, plein ou répété refusé), mêlé à chaque tirage par le générateur d'Onyx ; sans lui, rien de chiffré ne s'écrit et le journal le dit. Tas de 96 Mio (Argon2id), quota du manifeste à 104 Mio. Après une activation, l'admission se refait avant la demande suivante.
@@ -448,8 +468,16 @@ contenu.
   4. un attaquant qui lit le disque deux fois voit de toute façon quels
      blocs ont changé.
 - l'usage de chaque domaine (octets, objets) dans la table des domaines ;
-- l'égalité de deux noms n'est **pas** visible : le hachage est lié au
-  dossier, et le nonce change à chaque scellement.
+- l'**égalité de deux noms dans un même dossier, au fil du temps** : le
+  hachage de recherche est déterministe sous la clé du dossier. Deux
+  images du même dossier (deux sauvegardes, deux générations) montrent le
+  même hachage pour le même nom, même rescellé sous un nonce neuf : qui
+  les compare voit qu'un nom est resté, ou qu'il est revenu. Le chiffré
+  du nom, lui, change à chaque scellement. Seule l'égalité **entre
+  dossiers** (clés distinctes) et entre volumes n'est pas visible.
+  L'essai `a_sealed_name_shows_only_its_length_bucket` affirme le hachage
+  stable dans le dossier ; aucun essai ne mesure l'égalité entre dossiers,
+  qui tient à la dérivation d'une clé par dossier.
 
 Le **retour arrière** hors ligne reste accepté (§4.3) : une image ancienne
 entière se monte et ses noms s'ouvrent. Un essai l'affirme.
@@ -468,8 +496,25 @@ n'est réécrit :
 - les **blocs libres** gardent ce qu'on y a écrit en clair avant, jusqu'à
   leur réemploi.
 
-Pour tout avoir sous clé : **réactiver**, ce qui reformate la partition
-(chaque bloc remis à zéro, §12). Les réseaux sont à ressaisir.
+**Il n'y a pas de réactivation** : le service refuse `Activate` sur un
+volume déjà chiffré (`Exists`, essai `activation_reformats_then_private_folders_are_encrypted`),
+et c'est voulu (une activation détruit tout). Pour tout avoir sous clé
+sur un volume chiffré d'avant 0.21.0 :
+
+1. sauvegarder ce qui doit l'être (le protocole lit tout, une fois
+   déverrouillé) ;
+2. rendre la partition vierge **hors de Silex** : effacer ses quatre
+   superblocs (blocs 0 et 1, et les deux derniers blocs de la partition),
+   par exemple par `blkdiscard` de la partition, ou en réécrivant ces
+   blocs ;
+3. démarrer : `ardoised` trouve une partition vierge et la formate en
+   clair ;
+4. activer depuis le bureau : reformatage chiffré (§12), `home` et noms
+   sous clé ; les réseaux sont à ressaisir.
+
+L'état global du chiffrement (`KeyState`) ne dit pas la couverture : un
+volume 0.19 activé répond `Locked` ou `Unlocked` comme un volume 0.21,
+alors que son `home` et ses noms existants sont en clair.
 
 ### 13.5 Essais
 
@@ -477,7 +522,7 @@ Pour tout avoir sous clé : **réactiver**, ce qui reformate la partition
 |---|---|
 | Confidentialité des noms | `noms::confidentiality_no_name_of_a_sealed_dir_reaches_the_image` : noms absents de l'image, témoin clair présent ; scénario Silex `chiffre` : `.reseau` et `grand.bin` absents de la partition |
 | Liaison | `a_name_bound_to_another_object_or_kind_is_refused`, `a_name_copied_into_another_dir_is_refused`, `a_sealed_name_opens_only_for_its_dir_object_and_kind` |
-| Authenticité | `a_flipped_bit_anywhere_in_a_stored_name_is_refused` (chaque bit, aussi après relecture) ; `a_forged_name_is_refused_without_panic` (sous Miri) |
+| Authenticité | `a_forged_name_is_refused_without_panic` : chaque bit d'un nom scellé retourné un à un (un sur 61 sous Miri) ; `a_flipped_bit_in_a_stored_name_is_refused_through_the_engine` : cinq bits choisis (empreinte, nonce, chiffré, étiquette) posés sur disque, refusés par l'écrivain puis par un lecteur après validation |
 | Verrouillé | `noms` : aucun nom rendu, `check` sain ; `ardoise-serve` : `home` et `prive` muets (`Locked`) ; `chiffrement` : créer, retirer, renommer refusés, rien en attente |
 | Sans aléa | aucun nom scellé, image identique à l'octet |
 | Usage déverrouillé | 150 fichiers : chercher, renommer, remplacer, déplacer, retirer, pages, relecture, `check` ; 40 noms listés par le client, chacun une fois, y compris en retirant pendant le parcours |

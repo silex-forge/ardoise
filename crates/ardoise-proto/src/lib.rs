@@ -36,7 +36,7 @@ pub use client::{
 };
 pub use path::{components, split_last, valid_name, valid_path};
 pub use secours::{RECOVERY_TEXT_LEN, parse_recovery, recovery_text};
-pub use wire::{Expect, Hidden, KeyState, Reply, Request};
+pub use wire::{Expect, Hidden, KeyState, Reply, Request, is_key_request};
 
 /// Longueur d'une phrase, au plus (deux tiennent dans un message).
 pub const PHRASE_MAX: usize = DATA_MAX / 2;

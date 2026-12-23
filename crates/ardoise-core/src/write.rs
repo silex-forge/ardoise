@@ -489,10 +489,17 @@ pub(crate) fn read_exts<D: BlockDevice>(
         }
         let read;
         let data: &[u8] = match e {
-            Ext::Old(x) => {
-                read = fs.read_extent(x, node, budget)?;
-                &read
-            }
+            Ext::Old(x) => match fs.read_extent(x, node, budget) {
+                Ok(d) => {
+                    read = d;
+                    &read
+                }
+                // Rien de déjà copié ne reste (relecture A5).
+                Err(err) => {
+                    out.fill(0);
+                    return Err(err);
+                }
+            },
             Ext::New(_, d) => d,
         };
         let to = start.saturating_add(data.len() as u64).min(end);

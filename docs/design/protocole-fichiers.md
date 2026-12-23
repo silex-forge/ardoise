@@ -194,7 +194,13 @@ million) ; ni l'un ni l'autre nul. Exemple :
   rend la **clé de secours** (32 octets, à montrer une fois) ; droits,
   dossiers privés, sessions et poignées dérivées sont oubliés, et le
   service refait l'admission avant la demande suivante. Sur un volume déjà
-  chiffré : `Exists`, sans rien oublier.
+  chiffré : `Exists`, sans rien oublier (pas de réactivation sur place).
+  Tout l'aléa est tiré avant le premier effacement : sans lui,
+  `NoEntropy` et rien n'a changé. Coupée en route, l'activation n'a pas
+  rendu de réponse ; au démarrage suivant, le volume est l'ancien, ou un
+  volume neuf en clair, ou le volume neuf chiffré (`KeyState` le dit) :
+  elle n'est pas « tout ou rien » comme une validation (note du
+  chiffrement, §12).
 - **Verrouillé** (au démarrage, ou après la demande 21), un fichier d'un
   dossier privé chiffré se liste, se décrit et se supprime, mais l'ouvrir
   pour écrire, le lire ou le créer rend `Locked`. Déverrouiller (18) prend
@@ -206,7 +212,12 @@ million) ; ni l'un ni l'autre nul. Exemple :
   une clé de secours neuve (l'ancienne n'ouvre plus rien). Les deux
   valident aussitôt ce qui était en attente, puis eux-mêmes.
 - Les secrets ne sont jamais journalisés : le client et le service les
-  tiennent dans `Hidden`, dont le `Debug` ne montre rien.
+  tiennent dans `Hidden`, dont le `Debug` ne montre rien. Depuis 0.21.1,
+  la réponse qui porte la clé de secours est `Reply::Secret` (encodée
+  comme `Data`, `Debug` muet), et `ardoise_serve::wipe_secrets` efface
+  la demande et la réponse d'une demande de clés ; la boucle d'`ardoised`
+  l'appelle et remet aussi sa page de messages à zéro. Un client devrait
+  faire de même de ses tampons.
 
 ### 2.3 Poignées d'objets
 
@@ -407,7 +418,7 @@ précéder la création si l'horloge a reculé. Pas de date d'accès.
 | 20 | `Unsupported` | le volume (étranger) porte ce que le service ne sait pas lire ; ou volume en clair pour une demande de clés |
 | 21 | `Locked` | contenu chiffré, volume verrouillé (0.19.0) ; ou dossier aux noms chiffrés (0.21.0) |
 | 22 | `BadSecret` | le secret n'ouvre aucun emplacement de clé |
-| 23 | `NoEntropy` | pas d'aléa : rien de chiffré ne s'écrit (rien n'est perdu, le service reste inscriptible) |
+| 23 | `NoEntropy` | pas d'aléa : rien de ce qui en demandait ne s'écrit, l'image est celle d'avant (activation comprise), le service reste inscriptible |
 | 24 | `Integrity` | contenu chiffré modifié ou déplacé : refusé, rien n'en est rendu |
 
 ## 5. Le client

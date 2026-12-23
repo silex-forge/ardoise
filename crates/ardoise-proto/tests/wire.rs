@@ -594,6 +594,27 @@ fn every_reply_round_trips() {
     assert_eq!(Status::from_code(25), None);
 }
 
+/// La réponse secrète (0.21.1) s'encode comme `Data` : le client la lit
+/// en `Data`, et son `Debug` ne montre rien ; seules les demandes 16 à 21
+/// sont des demandes de clés.
+#[test]
+fn a_secret_reply_is_encoded_like_data_and_never_shown() {
+    let key = [0x5A_u8; 32];
+    let (mut a, mut b) = ([0xEE; DATA_MAX], [0xEE; DATA_MAX]);
+    let secret = Reply::Secret(ardoise_proto::Hidden(&key));
+    assert_eq!(secret.encode(&mut a), Reply::Data(&key).encode(&mut b));
+    assert_eq!(a, b);
+    assert_eq!(
+        Reply::decode(Expect::Data, [0, 32, 0, 0], &a[..32]),
+        Some(Reply::Data(&key))
+    );
+    assert_eq!(format!("{secret:?}"), "Secret(Hidden(…))");
+    let keys: Vec<u64> = (0..64)
+        .filter(|&op| ardoise_proto::is_key_request([op, 0, 0, 0]))
+        .collect();
+    assert_eq!(keys, (16..=21).collect::<Vec<_>>());
+}
+
 #[test]
 fn unrepresentable_replies_are_not_encoded() {
     let mut data = [0; DATA_MAX];

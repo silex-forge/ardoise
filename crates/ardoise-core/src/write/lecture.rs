@@ -342,7 +342,11 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Argon2id de 64 Mio : hors de portée de Miri")]
-    fn a_flipped_bit_anywhere_in_a_stored_name_is_refused() {
+    /// Cinq bits (début, empreinte, nonce, chiffré, étiquette) retournés
+    /// sur disque, par l'écrivain puis par un lecteur après validation ;
+    /// chaque bit, un à un, l'est par
+    /// `crypt::tests::a_forged_name_is_refused_without_panic`.
+    fn a_flipped_bit_in_a_stored_name_is_refused_through_the_engine() {
         let s0 = setup();
         let len = stored(&s0.w, s0.prive, b"a").len();
         drop(s0);
@@ -363,5 +367,51 @@ mod tests {
                 .unwrap();
             refused(fs.list(s.prive, None, 8, bu));
         }
+    }
+
+    /// Une lecture de plusieurs étendues dont une suivante ne
+    /// s'authentifie pas (étiquette changée, sommes justes : ce que la
+    /// somme CRC ne voit pas) est refusée `Integrity`, et le tampon ne
+    /// garde rien de ce qui avait été copié avant (0.21.1, relecture A5),
+    /// par le lecteur comme par l'écrivain.
+    #[test]
+    #[cfg_attr(miri, ignore = "Argon2id de 64 Mio : hors de portée de Miri")]
+    fn a_read_that_fails_on_a_later_extent_leaves_nothing_in_the_buffer() {
+        use crate::write::{Body, Ext};
+        use ardoise_format::NodeContent;
+        let mut s = setup();
+        let bu = &mut Budget::new(1 << 22);
+        let data: Vec<u8> = (0..40 * 4096u32)
+            .map(|i| u8::try_from(i % 251).unwrap() + 1)
+            .collect();
+        s.w.write_at(s.a, 0, &data, bu).unwrap();
+        s.w.sync().unwrap();
+        // Le lecteur : nœud validé, dernière étendue falsifiée.
+        let mut node = s.w.fs.node(s.a, bu).unwrap();
+        let NodeContent::Extents(list) = &mut node.content else {
+            panic!("{:?}", node.content);
+        };
+        assert!(list.len() >= 3, "{} étendues", list.len());
+        list.last_mut().unwrap().seal.as_mut().unwrap().tag[0] ^= 1;
+        let mut buf = alloc::vec![0xAA; data.len()];
+        let r = s.w.fs.read_content(&node, 0, &mut buf, bu);
+        refused(r);
+        assert!(buf.iter().all(|&b| b == 0), "clair partiel laissé");
+        // L'écrivain : le fichier en attente (premier bloc réécrit), une
+        // ancienne étendue falsifiée.
+        s.w.write_at(s.a, 0, b"neuf", bu).unwrap();
+        let Some(Body::File(f)) = s.w.dirty.get_mut(&s.a).map(|o| &mut o.body) else {
+            panic!("fichier en attente");
+        };
+        let Some(Ext::Old(x)) = f.exts.last_mut() else {
+            panic!("ancienne étendue");
+        };
+        x.seal.as_mut().unwrap().tag[0] ^= 1;
+        let mut buf = alloc::vec![0xAA; data.len()];
+        refused(s.w.read_at(s.a, 0, &mut buf, bu));
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "clair partiel laissé (écrivain)"
+        );
     }
 }

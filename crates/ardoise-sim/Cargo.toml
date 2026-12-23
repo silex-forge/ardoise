@@ -19,3 +19,5 @@ workspace = true
 # et le vrai service (0.20.0).
 ardoise-proto = { path = "../ardoise-proto" }
 ardoise-serve = { path = "../ardoise-serve" }
+# Ce que le service ferait d'un état coupé du reformatage chiffré (0.21.1).
+ardoise-disk = { path = "../ardoise-disk" }

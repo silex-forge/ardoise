@@ -48,6 +48,14 @@ const SPACE_LEN: usize = 32;
 /// Octets des deux décalages d'une copie.
 const OFFSETS_LEN: usize = 16;
 
+/// La demande de mots `words` est-elle une demande de clés (16 à 21),
+/// qui porte une phrase ou dont la réponse porte une clé de secours ?
+/// Ce que la boucle d'un service efface après l'avoir servie (0.21.1).
+#[must_use]
+pub const fn is_key_request(words: [u64; 4]) -> bool {
+    matches!(words[0], KEY_STATE..=LOCK)
+}
+
 /// Octets secrets d'une demande (phrase, clé de secours) : ils ne
 /// s'affichent jamais, même au débogage (`{:?}` rend `Hidden(…)`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -762,6 +770,10 @@ pub enum Reply<'a> {
     },
     /// Octets lus ; moins que demandé : fin du fichier.
     Data(&'a [u8]),
+    /// Octets secrets (la clé de secours), rendus par le service (0.21.1) :
+    /// sur le fil comme [`Reply::Data`], qu'un client reçoit ; seul leur
+    /// `Debug` diffère (`Hidden(…)`).
+    Secret(Hidden<'a>),
     /// Octets écrits, 1 à 256.
     Written(u16),
     /// Une entrée de dossier.
@@ -819,7 +831,7 @@ impl<'a> Reply<'a> {
                 [0, u64::from(handle.raw()), kind.code(), *size],
                 0,
             ),
-            Self::Data(data) => (
+            Self::Data(data) | Self::Secret(Hidden(data)) => (
                 Expect::Data,
                 [0, u64::try_from(data.len()).ok()?, 0, 0],
                 fill(out, &[data])?,

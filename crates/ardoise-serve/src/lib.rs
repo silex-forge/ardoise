@@ -47,9 +47,12 @@ mod versions;
 
 use alloc::vec::Vec;
 
+use zeroize::Zeroize;
+
 use ardoise_proto::{
-    DATA_MAX, HANDLES_MAX, Handle, KeyState, Kind, Metadata, NAME_MAX, OpenFlags, RECOVERY_LEN,
-    REPLACE_SUFFIX, Reply, Request, Status, TREE_PREFIX, Words, components, split_last, valid_name,
+    DATA_MAX, HANDLES_MAX, Handle, Hidden, KeyState, Kind, Metadata, NAME_MAX, OpenFlags,
+    RECOVERY_LEN, REPLACE_SUFFIX, Reply, Request, Status, TREE_PREFIX, Words, components,
+    split_last, valid_name,
 };
 
 /// Octets d'un pas de la copie par défaut ([`Volume::copy`]).
@@ -479,10 +482,11 @@ impl<V: Volume> Server<V> {
         if !matches!(request, Request::KeyState) {
             self.versions.touch_all(now);
         }
-        let recovery = |scratch: &'b mut [u8; DATA_MAX], key: [u8; RECOVERY_LEN]| {
+        let recovery = |scratch: &'b mut [u8; DATA_MAX], mut key: [u8; RECOVERY_LEN]| {
             let out = scratch.get_mut(..RECOVERY_LEN).ok_or(Status::Io)?;
             out.copy_from_slice(&key);
-            Ok(Reply::Data(out))
+            key.zeroize();
+            Ok(Reply::Secret(Hidden(out)))
         };
         match *request {
             Request::KeyState => {
@@ -902,14 +906,30 @@ impl<V: Volume> Server<V> {
         out: &mut [u8; DATA_MAX],
     ) -> (Words, usize) {
         let mut scratch = [0u8; DATA_MAX];
+        self.serve_into(caller, words, data, now, out, &mut scratch)
+    }
+
+    /// [`Server::serve`], sur le tampon de travail `scratch`, effacé avant
+    /// de rendre (il a pu porter la clé de secours).
+    fn serve_into(
+        &mut self,
+        caller: u64,
+        words: Words,
+        data: &[u8],
+        now: u64,
+        out: &mut [u8; DATA_MAX],
+        scratch: &mut [u8; DATA_MAX],
+    ) -> (Words, usize) {
         self.given = None;
         let reply = Request::decode(words, data)
-            .and_then(|request| self.answer(caller, &request, now, &mut scratch))
+            .and_then(|request| self.answer(caller, &request, now, scratch))
             .unwrap_or_else(Reply::Refused);
         // Un nom du volume que le protocole ne sait pas dire : abîmé.
-        reply
+        let encoded = reply
             .encode(out)
-            .unwrap_or(([Status::Corrupted.code(), 0, 0, 0], 0))
+            .unwrap_or(([Status::Corrupted.code(), 0, 0, 0], 0));
+        scratch.zeroize();
+        encoded
     }
 
     fn answer<'b>(
@@ -1380,11 +1400,111 @@ fn parent<'p, V: Volume>(
     }
 }
 
+/// Efface `data` (la demande reçue) et `out` (la réponse rendue) si la
+/// demande `words` est une demande de clés (16 à 21), qui porte une phrase
+/// ou rend une clé de secours ; rend vrai s'il l'a fait. La boucle d'un
+/// service l'appelle après chaque réponse, et efface alors aussi sa page
+/// de messages (0.21.1, relecture A3). Une autre demande n'en paie rien.
+pub fn wipe_secrets(words: Words, data: &mut [u8], out: &mut [u8]) -> bool {
+    if !ardoise_proto::is_key_request(words) {
+        return false;
+    }
+    data.zeroize();
+    out.zeroize();
+    true
+}
+
 /// La réponse de métadonnées, datée si la demande l'était.
 const fn meta_reply(meta: Metadata, dated: bool) -> Reply<'static> {
     if dated {
         Reply::DatedMeta(meta)
     } else {
         Reply::Meta(meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Code d'essai : paniquer est sa façon d'échouer.
+    #![allow(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+
+    use alloc::boxed::Box;
+
+    use ardoise_core::{
+        BuildOptions, Dir, EntropySource, FsWriter, MemDevice, RandomError, WriteOptions, build,
+    };
+    use ardoise_proto::{Hidden, Request};
+
+    use super::*;
+
+    struct Counter(u8);
+
+    impl EntropySource for Counter {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+            for b in out {
+                self.0 = self.0.wrapping_mul(29).wrapping_add(71);
+                *b = self.0;
+            }
+            Ok(())
+        }
+    }
+
+    /// Le tampon de travail du service, qui porte la clé de secours le
+    /// temps de l'encoder, est effacé avant que [`Server::serve`] ne rende
+    /// (0.21.1, relecture A3).
+    #[test]
+    #[cfg_attr(miri, ignore = "Argon2id de 64 Mio : hors de portée de Miri")]
+    fn the_scratch_that_held_a_recovery_key_is_wiped() {
+        let mut dev = MemDevice::new(1024);
+        let opts = BuildOptions {
+            total_blocks: 1024,
+            uuid: [5; 16],
+            time: 1,
+            reserved_blocks: None,
+        };
+        build(&mut dev, &Dir::new(), &opts).unwrap();
+        let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+        w.set_entropy(Box::new(Counter(1))).unwrap();
+        let mut b = ardoise_core::Budget::new(1 << 16);
+        w.create(
+            ardoise_format::OBJ_ROOT,
+            b"home",
+            ardoise_format::ObjectKind::Directory,
+            &mut b,
+        )
+        .unwrap();
+        w.sync().unwrap();
+        let mut server = Server::new(ArdoiseVolume::new(w));
+        let table = parse_table(b"9:bureau:partage+cles:1M/64").unwrap();
+        for admission in &table {
+            server.admit(admission, 5).unwrap();
+        }
+        let mut data = [0u8; DATA_MAX];
+        let mut out = [0u8; DATA_MAX];
+        let mut scratch = [0u8; DATA_MAX];
+        for request in [
+            Request::Activate {
+                phrase: Hidden(b"phrase d'essai"),
+            },
+            Request::Rotate {
+                current: Hidden(b"phrase d'essai"),
+                new: Hidden(b"autre phrase d'essai"),
+            },
+        ] {
+            let (words, n) = request.encode(&mut data).unwrap();
+            let (reply, len) = server.serve_into(9, words, &data[..n], 5, &mut out, &mut scratch);
+            assert_eq!((reply[0], len), (0, RECOVERY_LEN), "{request:?}");
+            assert!(out[..len].iter().any(|&b| b != 0));
+            assert!(scratch.iter().all(|&b| b == 0), "{request:?}");
+            if server.take_reformatted() {
+                for admission in &table {
+                    server.admit(admission, 5).unwrap();
+                }
+            }
+        }
     }
 }

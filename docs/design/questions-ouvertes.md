@@ -73,7 +73,8 @@ dossiers chiffrés le sont ; un voleur du disque n'y lit que la forme
 (arborescence, nombre d'entrées, tailles, dates, longueur des noms à 32
 octets près). Restent ouverts : `ardoised` les lit en clair une fois
 déverrouillé (il les sert) ; un volume chiffré d'avant 0.21.0 garde
-`home` et les noms existants en clair (réactiver pour tout chiffrer) ;
+`home` et les noms existants en clair (pas de réactivation sur place :
+rendre la partition vierge hors de Silex, puis activer, note §13.4) ;
 aucune clé par service (Obsidienne) ;
 une seule source d'aléa, l'instruction du processeur (pas de service
 d'entropie du noyau). Note : `2026-12-22-chiffrement-au-repos.md`. **La table** vient de

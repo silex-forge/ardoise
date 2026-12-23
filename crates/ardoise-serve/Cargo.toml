@@ -12,6 +12,8 @@ ardoise-core = { path = "../ardoise-core" }
 ardoise-ext4 = { path = "../ardoise-ext4" }
 ardoise-format = { path = "../ardoise-format" }
 ardoise-proto = { path = "../ardoise-proto" }
+# Effacement des tampons qui ont porté un secret (0.21.1), celui d'Onyx.
+zeroize = { version = "=1.9.2", default-features = false }
 
 [dev-dependencies]
 gres-essai.workspace = true

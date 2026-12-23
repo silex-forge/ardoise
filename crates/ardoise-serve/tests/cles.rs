@@ -316,3 +316,60 @@ fn phrase_change_and_rotation_go_through_the_key_client() {
         b"maison:essai"
     );
 }
+
+/// Les tampons de la boucle qui ont porté un secret sont effacés après la
+/// réponse (0.21.1, relecture A3) : la demande reçue (phrase) et la
+/// réponse rendue (clé de secours) ; une demande ordinaire n'est pas
+/// touchée. Ce que fait `ardoise-boucle` après chaque réponse, joué ici
+/// avec le vrai service.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn the_buffers_that_carried_a_secret_are_wiped_after_the_reply() {
+    use ardoise_proto::{DATA_MAX, Hidden, Request};
+    use ardoise_serve::wipe_secrets;
+    let (server, _) = activated();
+    let mut s = server.borrow_mut();
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    // Une demande servie comme par la boucle : encodée dans `data`,
+    // répondue dans `out`, puis effacée si elle le demande.
+    let call = |s: &mut Server<_>, request: Request<'_>| {
+        let mut data = [0u8; DATA_MAX];
+        let mut out = [0u8; DATA_MAX];
+        let (words, n) = request.encode(&mut data).unwrap();
+        let (reply, len) = s.serve(BUREAU, words, &data[..n], 5, &mut out);
+        assert_eq!(reply[0], 0, "{request:?}");
+        let answer = out[..len].to_vec();
+        let wiped = wipe_secrets(words, &mut data, &mut out);
+        (wiped, data, out, answer)
+    };
+    let (wiped, data, out, _) = call(&mut s, Request::Lock);
+    assert!(wiped && data.iter().all(|&b| b == 0) && out.iter().all(|&b| b == 0));
+    let unlock = Request::Unlock {
+        recovery: false,
+        secret: Hidden(PHRASE),
+    };
+    let (wiped, data, _, _) = call(&mut s, unlock);
+    assert!(wiped);
+    assert!(!contains(&data, PHRASE), "phrase restée dans la demande");
+    let rotate = Request::Rotate {
+        current: Hidden(PHRASE),
+        new: Hidden(OTHER),
+    };
+    let (wiped, data, out, key) = call(&mut s, rotate);
+    assert_eq!(key.len(), RECOVERY_LEN);
+    assert!(wiped);
+    assert!(!contains(&data, PHRASE) && !contains(&data, OTHER));
+    assert!(
+        !contains(&out, &key),
+        "clé de secours restée dans la réponse"
+    );
+    // Le `Debug` d'une réponse qui porte la clé ne la montre pas.
+    let shown = format!("{:?}", ardoise_proto::Reply::Secret(Hidden(&key)));
+    assert_eq!(shown, "Secret(Hidden(…))");
+    // Une demande ordinaire : rien d'effacé.
+    let (wiped, _, _, _) = call(&mut s, Request::Space);
+    assert!(!wiped);
+}

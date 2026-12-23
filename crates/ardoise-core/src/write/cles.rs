@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 
 use ardoise_format::{
     DomainKind, FIRST_USER_OBJECT, INCOMPAT_ENCRYPTION, KeySlot, KeyTable, OBJ_KEYS,
-    OBJECT_NONCE_LEN, Seal, SlotKind, positions,
+    OBJECT_NONCE_LEN, Seal, SlotKind, claimed_generation, positions,
 };
 use onyx_crypto::EntropySource;
 use onyx_crypto::Key32;
@@ -247,11 +247,21 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             return Err(Error::Exists);
         }
         self.quiet()?;
+        let uuid = self.fs.sb.uuid;
         let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        let fresh = Fresh::draw(&uuid, phrase, rng)?;
+        self.install(fresh)
+    }
+
+    /// Pose la table des clés de `fresh` et valide : la part de
+    /// l'activation qui ne tire plus d'aléa.
+    fn install(&mut self, fresh: Fresh) -> Result<[u8; RECOVERY_KEY_LEN], Error> {
+        let Fresh {
+            vmk,
+            recovery,
+            table,
+        } = fresh;
         let version = 1;
-        let vmk = new_vmk(rng)?;
-        let recovery = draw::<RECOVERY_KEY_LEN>(rng)?;
-        let table = self.fresh_table(version, &vmk, phrase, &recovery)?;
         let r = self.put_table(&table, true).and_then(|()| {
             self.incompat = INCOMPAT_ENCRYPTION;
             self.sync()
@@ -290,23 +300,41 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         if phrase.is_empty() {
             return Err(Error::BadSecret);
         }
+        // Tout l'aléa d'abord, Argon2id compris : passé la première
+        // écriture, plus rien ne peut manquer faute d'aléa (relecture A2).
         let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
+        let uuid = draw::<16>(rng)?;
+        let fresh = Fresh::draw(&uuid, phrase, rng)?;
         let opts = BuildOptions {
             total_blocks: self.fs.dev.block_count(),
-            uuid: draw::<16>(rng)?,
+            uuid,
             time,
             reserved_blocks: None,
         };
         self.read_only = true;
         // Les superblocs de l'ancien volume d'abord : la construction n'en
-        // écrit que deux, et une génération plus haute l'emporterait.
+        // écrit que deux, et une génération plus haute l'emporterait. Un à
+        // un, vidé chacun, du plus ancien au plus récent : coupé en route,
+        // l'ancien volume se monte encore à sa dernière génération (jamais
+        // à une plus ancienne, que son miroir porterait encore), ou il n'y
+        // a plus aucun superbloc (relecture A1).
+        let mut copies = Vec::new();
         for at in positions(opts.total_blocks) {
+            let mut block = [0; BLOCK_SIZE];
+            self.fs
+                .dev
+                .read_block(at, &mut block)
+                .map_err(|_| Error::Io)?;
+            copies.push((claimed_generation(&block), at));
+        }
+        copies.sort_unstable();
+        for (_, at) in copies {
             self.fs
                 .dev
                 .write_block(at, &[0; BLOCK_SIZE])
                 .map_err(|_| Error::Io)?;
+            self.fs.dev.flush().map_err(|_| Error::Io)?;
         }
-        self.fs.dev.flush().map_err(|_| Error::Io)?;
         // Puis tout le reste : ce que l'ancien volume tenait en clair
         // (fichiers, versions remplacées, blocs libérés) ne survit pas sur
         // la partition. Coupé ici, le volume n'a plus de superbloc : vierge,
@@ -335,7 +363,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         self.gross = 0;
         self.mem = 0;
         self.read_only = false;
-        self.activate(phrase)
+        self.install(fresh)
     }
 
     /// Change la phrase : l'emplacement que `current` ouvre reçoit la
@@ -476,26 +504,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     ) -> Result<KeyTable, Error> {
         let uuid = self.fs.sb.uuid;
         let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
-        let mut table = KeyTable::default();
-        let p = wrap(
-            &uuid,
-            PHRASE_SLOT,
-            version,
-            vmk,
-            Secret::Passphrase(phrase),
-            rng,
-        )?;
-        let r = wrap(
-            &uuid,
-            RECOVERY_SLOT,
-            version,
-            vmk,
-            Secret::Recovery(recovery),
-            rng,
-        )?;
-        put_slot(&mut table, PHRASE_SLOT, p);
-        put_slot(&mut table, RECOVERY_SLOT, r);
-        Ok(table)
+        table_for(&uuid, version, vmk, phrase, recovery, rng)
     }
 
     /// Écrit la table des clés et valide ; abandonne tout sur un refus.
@@ -590,4 +599,55 @@ fn phrase_slot(
         }
     }
     Err(Error::BadSecret)
+}
+
+/// Les secrets d'une activation, tous tirés avant d'écrire.
+struct Fresh {
+    vmk: Key32,
+    recovery: [u8; RECOVERY_KEY_LEN],
+    table: KeyTable,
+}
+
+impl Fresh {
+    fn draw(uuid: &[u8; 16], phrase: &[u8], rng: &mut Rng) -> Result<Self, Error> {
+        let vmk = new_vmk(rng)?;
+        let recovery = draw::<RECOVERY_KEY_LEN>(rng)?;
+        let table = table_for(uuid, 1, &vmk, phrase, &recovery, rng)?;
+        Ok(Self {
+            vmk,
+            recovery,
+            table,
+        })
+    }
+}
+
+/// Table neuve du volume `uuid` : la phrase en 0, la clé de secours en 1.
+fn table_for(
+    uuid: &[u8; 16],
+    version: u32,
+    vmk: &Key32,
+    phrase: &[u8],
+    recovery: &[u8; RECOVERY_KEY_LEN],
+    rng: &mut Rng,
+) -> Result<KeyTable, Error> {
+    let mut table = KeyTable::default();
+    let p = wrap(
+        uuid,
+        PHRASE_SLOT,
+        version,
+        vmk,
+        Secret::Passphrase(phrase),
+        rng,
+    )?;
+    let r = wrap(
+        uuid,
+        RECOVERY_SLOT,
+        version,
+        vmk,
+        Secret::Recovery(recovery),
+        rng,
+    )?;
+    put_slot(&mut table, PHRASE_SLOT, p);
+    put_slot(&mut table, RECOVERY_SLOT, r);
+    Ok(table)
 }

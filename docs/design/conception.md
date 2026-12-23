@@ -682,6 +682,9 @@ Ce qui est fixé dès le v2, quelle que soit la construction :
   (16 octets) sous une clé de noms dérivée de la clé de domaine et le
   nonce du dossier : la recherche par nom reste en `O(log n)` sans révéler
   le nom, et l'égalité de deux noms dans deux dossiers ne fuit pas.
+  Dans un même dossier, le hachage est déterministe : deux images du
+  dossier montrent le même hachage pour le même nom (note du
+  chiffrement, §13.3).
   **Choisi (0.21.0)** : hachage à clé (HKDF-SHA-512, « ardoise.name-hash.v1 »)
   suivi d'un XChaCha20-Poly1305 à nonce aléatoire rangé, l'option des
   étendues ; clé des noms : HKDF-SHA-512 (« ardoise.names-key.v1 ») de la

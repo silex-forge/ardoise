@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.21.1 — 2026-12-23 · « Ce que la relecture a trouvé »
+
+**Suites de la relecture de sécurité indépendante du chiffrement (05caa75..8d62c79) : six points, chacun vérifié dans le code. Quatre corrigés par du code avec un essai rouge puis vert, deux par la documentation, qui dit désormais exactement ce qui est tenu. Rien ne change au format ni au protocole (une variante de réponse de plus côté service, encodée à l'identique).**
+
+- **A1, l'activation sous coupure** (`reformat_encrypted`) :
+  - Nouvel essai `ardoise-sim` : coupure à chaque événement du reformatage, sous tous les sorts des écritures non vidées (pertes, déchirures), puis décision de `claim` au redémarrage.
+  - Chaque état est l'un de quatre : l'ancien volume à sa dernière génération, une partition vierge ou au formatage inachevé (reformatée en clair), le volume neuf en clair, le volume neuf chiffré (ouvert par la phrase et la clé de secours). Jamais refusé, jamais abîmé ; l'état des clés annoncé est le vrai.
+  - Rouge deux fois : les superblocs effacés en un lot laissaient remonter l'ancien volume à une génération plus ancienne (son miroir) ; la construction posait ses superblocs sans vider l'arbre d'abord, et une coupure laissait une partition refusée pour toujours (`Broken`).
+  - Corrigé : superblocs effacés un à un, du plus ancien au plus récent, chacun vidé ; `build` vide l'arbre avant le superbloc primaire, puis le primaire avant le miroir. Les octets des images ne changent pas. Le formatage d'une partition vierge par `claim` en profite.
+  - La documentation ne promet plus « ancienne ou nouvelle génération » pour l'activation : la note, §12, écrit les quatre états et ce que perd une coupure (l'ancien contenu, ou la clé de secours jamais montrée).
+- **A2, `NoEntropy`** : l'aléa des clés (clé maîtresse, clé de secours, enveloppes, Argon2id) se tirait après l'effacement. Il est tiré d'abord, avec l'UUID. Essai : une source qui tombe en panne au n-ième tirage, pour chaque n, rend `NoEntropy` sur une image identique à l'octet, volume toujours inscriptible (rouge avant : image changée dès le deuxième tirage).
+- **A3, l'effacement des secrets** :
+  - `ardoise_serve::wipe_secrets` efface la demande (la phrase) et la réponse (la clé de secours) d'une demande de clés (16 à 21) ; la boucle d'`ardoised` l'appelle après chaque réponse et remet sa page de messages à zéro.
+  - Le tampon de travail du service est effacé après l'encodage ; la copie de la clé de secours dans le service aussi ; la réponse qui la porte est `Reply::Secret`, au `Debug` muet.
+  - Deux essais, rouges sans l'effacement. Ce qui n'est pas prouvé est écrit (note, §5) : copies faites par le compilateur en déplaçant une valeur, mémoire interne d'Argon2id, tampons du client et du noyau.
+  - `zeroize` 1.9.2, déjà dans les verrous par Onyx, devient une dépendance directe d'`ardoise-serve`.
+- **A4, l'égalité des noms** : la note disait l'égalité de deux noms invisible. Inexact dans un même dossier : le hachage de recherche est déterministe, deux images du dossier montrent le même hachage pour le même nom. Écrit (note, §13.3 ; conception, 5.13) ; seule l'égalité entre dossiers et entre volumes est cachée.
+- **A5, le tampon après une erreur** : une lecture de plusieurs étendues qui échouait sur une suivante laissait dans le tampon le clair des précédentes. Le lecteur et l'écrivain remettent tout le tampon à zéro. Essai rouge puis vert : étiquette d'une étendue changée sous des sommes justes.
+- **A6, la réactivation** : la note, le README, les questions ouvertes et l'entrée 0.21.0 proposaient de « réactiver » ; le protocole refuse (`Exists`). Corrigé : la note, §13.4, donne la marche (sauvegarder, rendre la partition vierge hors de Silex, activer) et dit que `KeyState` ne mesure pas la couverture.
+- **Essais (section 2 de la relecture)** :
+  - Chaque bit d'une étendue scellée, nonce et étiquette compris, retourné un à un : `Integrity`, tampon nul (nouvel essai, un bit sur 97 sous Miri).
+  - Chaque bit d'un nom scellé retourné un à un (avant : chaque octet, un seul bit) ; l'essai par le moteur, cinq bits choisis, est renommé pour ne plus dire « chaque bit ».
+  - Nonces : 300 réécritures, puis l'image d'une génération ancienne (la 101ᵉ, plus la dernière) remontée et réécrite ; la note ne dit plus 10 000.
+  - Écrits comme non faits : le rejeu d'un seul ancien pointeur d'étendue ; l'essai de la phrase une fois par génération sous coupure ; la recherche de la phrase limitée aux chemins du scénario `chiffre`.
+
 ## 0.21.0 — 2026-12-22 · « Les noms sous clé »
 
 **Étape 2 du chiffrement au repos, et deux demandes de l'explorateur. Format : un dossier peut porter le drapeau `ENCRYPTED` (noms scellés), sous le bit incompatible 0 déjà posé. Protocole : demandes 24 et 25, réponse « version ».**
@@ -14,7 +39,7 @@
   - Rotation : les noms de chaque dossier scellé sont rescellés sous la clé neuve, dans la même génération que le contenu.
   - Déplacements : un dossier vide reçoit ou perd son nonce en changeant de domaine ; un dossier non vide aux noms scellés ne sort pas vers un domaine en clair (`CrossDomain`).
 - **Ce qui reste visible sans clé**, affirmé par des essais : la forme, le nombre d'entrées, les tailles exactes, les dates (en clair : l'en-tête n'est pas authentifié, les sceller voudrait un nouveau format pour peu de gain tant que les tailles se voient, et `check` les lit sans clé), la longueur de chaque nom à 32 octets près. Le retour arrière hors ligne reste accepté.
-- **Volumes chiffrés d'avant** : rien n'est réécrit. `home` y reste en clair, comme les noms des dossiers privés existants, et les blocs libres gardent ce qui y fut écrit en clair. Réactiver reformate la partition (chemin décidé).
+- **Volumes chiffrés d'avant** : rien n'est réécrit. `home` y reste en clair, comme les noms des dossiers privés existants, et les blocs libres gardent ce qui y fut écrit en clair. Réactiver reformate la partition (chemin décidé). *Inexact, corrigé en 0.21.1 : le protocole refuse l'activation d'un volume déjà chiffré (`Exists`) ; la partition est à rendre vierge hors de Silex.*
 - **Le client ne vérifie plus que les noms d'un listage croissent**, seulement qu'un nom rendu n'est ni vide ni celui donné : l'ordre d'un dossier aux noms chiffrés est celui des hachages.
 - **Supprimer un arbre** (demande 24, `Client::remove_tree`, demande 7 de l'explorateur) : le dossier est renommé dans son parent sous un nom tu (`.~sfs-<identifiant>`, `TREE_PREFIX`, réservé), en une modification, puis vidé par le service, des feuilles vers lui, en validant en route. Une coupure laisse un reste tu que le listage suivant finit de vider. Un fichier est simplement supprimé.
 - **Version d'un dossier** (demande 25, `Client::version`, demande 8 de l'explorateur) : un nombre en mémoire, qui change à chaque création, suppression, renommage (des deux côtés), écriture, troncature ou copie d'une de ses entrées, et à chaque changement d'état des clés. Un explorateur l'interroge et ne relit le dossier que s'il a changé. Pas de flux d'événements, aucune capacité de Basalte.

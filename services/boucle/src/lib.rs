@@ -15,7 +15,7 @@
 
 use ardoise_proto::{DATA_MAX, LABEL, Status, Words};
 use ardoise_rt::{Buffer, EXIT_KERNEL, data_len, fail, handles, protocol};
-use ardoise_serve::{DERIVED, Server, Volume};
+use ardoise_serve::{DERIVED, Server, Volume, wipe_secrets};
 use core::cell::RefCell;
 
 use basalte_sys::{
@@ -109,6 +109,12 @@ fn serve_with<V: Volume>(
         // « fait ».
         while let Some(tag) = server.take_revoked() {
             let _ = endpoint_revoke(endpoint, u64::MAX, tag);
+        }
+        // Une demande de clés : la phrase reçue et la clé de secours
+        // rendue ne restent ni dans les tampons de la boucle ni dans la
+        // page de messages (0.21.1, relecture A3).
+        if wipe_secrets(message.words, &mut data, &mut out) {
+            buffer.borrow_mut().put(&[0; DATA_MAX]);
         }
         // Le volume reformaté (activation du chiffrement) : l'admission se
         // refait avant la demande suivante.

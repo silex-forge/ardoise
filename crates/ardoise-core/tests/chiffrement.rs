@@ -181,6 +181,7 @@ fn every_rewrite_draws_a_fresh_nonce() {
     let id = put(&mut v.w, v.prive, b"f", &[1u8; 2 * BLOCK_SIZE]);
     v.w.sync().unwrap();
     let mut seen = BTreeSet::new();
+    let mut old = None;
     for i in 0..300u32 {
         v.w.write_at(id, 7, &i.to_le_bytes(), &mut budget())
             .unwrap();
@@ -189,10 +190,18 @@ fn every_rewrite_draws_a_fresh_nonce() {
         for e in exts {
             assert!(seen.insert(e.seal.unwrap().nonce), "nonce réemployé");
         }
+        // Une image d'une génération ancienne, gardée (0.21.1 : avant, la
+        // copie était celle de la dernière génération).
+        if i == 100 {
+            old = Some(v.w.committed().device().clone());
+        }
     }
-    // Recharger un ancien état et réécrire : nonces toujours neufs.
-    let old = v.w.committed().device().clone();
+    // Revenir à cette génération ancienne et réécrire : les nonces des
+    // 199 générations suivantes, perdues pour le volume, ne reviennent pas.
+    let old = old.unwrap();
     let mut w = mount(old, 99);
+    let generation = w.committed().superblock().generation;
+    assert!(generation < v.w.committed().superblock().generation - 150);
     w.unlock(Secret::Passphrase(PHRASE)).unwrap();
     w.write_at(id, 0, b"rejoue", &mut budget()).unwrap();
     w.sync().unwrap();
@@ -451,6 +460,44 @@ fn reformat_gives_a_new_encrypted_volume() {
     let mut fs = reopen(w);
     fs.unlock(Secret::Recovery(&recovery)).unwrap();
     assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+}
+
+/// L'aléa qui tombe en panne à n'importe quel tirage d'un reformatage
+/// chiffré (0.21.1, relecture A2) : refusé `NoEntropy`, image identique à
+/// l'octet, volume toujours inscriptible. Tout l'aléa se tire avant la
+/// première écriture destructive.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_reformat_whose_randomness_fails_at_any_draw_changes_nothing() {
+    let mut refused = 0;
+    for n in 0.. {
+        let mut w = FsWriter::mount(blank(256), WriteOptions::default()).unwrap();
+        let (src, left) = countdown(40 + n);
+        w.set_entropy(src).unwrap();
+        put(&mut w, OBJ_ROOT, b"clair", b"lisible");
+        w.sync().unwrap();
+        let before = image(w.committed().device());
+        left.set(n);
+        match w.reformat_encrypted(PHRASE, 5_000) {
+            Err(e) => {
+                assert_eq!(e, Error::NoEntropy, "panne au tirage {n}");
+                assert!(
+                    image(w.committed().device()) == before,
+                    "image changée, tirage {n}"
+                );
+                assert!(!w.read_only(), "tirage {n}");
+                left.set(u64::MAX);
+                put(&mut w, OBJ_ROOT, b"encore", b"inscriptible");
+                w.sync().unwrap();
+                refused += 1;
+            }
+            Ok(_) => break,
+        }
+    }
+    assert!(refused >= 3, "{refused} tirages essayés");
 }
 
 /// La limite de §4.3, écrite et non cachée : une image ancienne remise

@@ -221,3 +221,97 @@ fn power_cuts_during_activation_leave_the_clear_volume_or_the_encrypted_one() {
     }
     assert_eq!(seen, [true, true]);
 }
+
+/// Le reformatage chiffré, tel que le service l'appelle (0.21.1, relecture
+/// A1), coupé à chaque événement, sous tous les sorts des écritures non
+/// vidées. Au redémarrage, le service examine la partition (`examine`,
+/// `claim`) ; chaque état est l'un de ceux-ci, jamais un autre :
+/// 1. l'ancien volume en clair, intact (coupure avant le premier
+///    effacement de superbloc vidé) ;
+/// 2. une partition vierge ou au formatage inachevé, que le service
+///    reformate en clair : l'activation n'a pas eu lieu, et l'état des
+///    clés le dit (`Clear`) ;
+/// 3. le volume neuf, en clair et vide (coupure entre sa construction et
+///    la validation de l'activation) : `Clear` aussi ;
+/// 4. le volume neuf chiffré, que la phrase et la clé de secours ouvrent.
+///
+/// Jamais un volume abîmé, refusé ou étranger, jamais « chiffré » sans
+/// que ses secrets l'ouvrent.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn power_cuts_during_the_reformat_leave_the_old_volume_a_blank_or_the_new_one() {
+    use ardoise_disk::{Content, Fresh, Origin, claim, examine};
+    let blocks = 256;
+    let mut w = mount(empty(blocks), 7);
+    put(&mut w, OBJ_ROOT, b"clair", b"lisible");
+    w.sync().unwrap();
+    let old_uuid = w.committed().superblock().uuid;
+    let base = w.into_device();
+    let mut w = mount(SimDisk::new(base), 8);
+    let recovery = w.reformat_encrypted(PHRASE, 9_000).unwrap();
+    let new_uuid = w.committed().superblock().uuid;
+    assert_ne!(new_uuid, old_uuid);
+    let disk = w.committed().device();
+    let limits = Limits {
+        max_choices: 64,
+        torn: true,
+        seed: 2,
+    };
+    let root = ardoise_core::Dir::new();
+    let fresh = Fresh {
+        root: &root,
+        uuid: [3; 16],
+        time: 1,
+    };
+    // Vus : ancien, vierge, neuf en clair, neuf chiffré.
+    let mut seen = [0u32; 4];
+    for cut in 0..disk.cuts() {
+        disk.cut_states(cut, limits).visit(|_, image| {
+            let content = examine(image).unwrap_or_else(|e| panic!("coupure {cut} : {e:?}"));
+            assert!(
+                matches!(
+                    content,
+                    Content::Ardoise | Content::Blank | Content::Unfinished
+                ),
+                "coupure {cut} : {content:?}"
+            );
+            let opts = WriteOptions {
+                allow_volatile: true,
+                ..WriteOptions::default()
+            };
+            let (w, origin) = claim(image.clone(), &fresh, opts)
+                .unwrap_or_else(|e| panic!("coupure {cut} : {e:?}"));
+            let mut fs = Filesystem::mount(w.into_device()).unwrap();
+            assert!(
+                check(&fs, &CheckLimits::default()).errors.is_empty(),
+                "coupure {cut}"
+            );
+            let uuid = fs.superblock().uuid;
+            if origin == Origin::Formatted {
+                seen[1] += 1;
+                assert_eq!(fs.key_state().unwrap(), KeyState::Clear);
+            } else if uuid == old_uuid {
+                seen[0] += 1;
+                assert_eq!(fs.key_state().unwrap(), KeyState::Clear);
+                assert_eq!(read(&fs, b"clair").unwrap(), b"lisible", "coupure {cut}");
+            } else {
+                assert_eq!(uuid, new_uuid, "coupure {cut}");
+                assert_eq!(read(&fs, b"clair"), Err(Error::NotFound), "coupure {cut}");
+                if fs.key_state().unwrap() == KeyState::Clear {
+                    seen[2] += 1;
+                } else {
+                    seen[3] += 1;
+                    assert_eq!(fs.key_state().unwrap(), KeyState::Locked);
+                    fs.unlock(Secret::Recovery(&recovery)).unwrap();
+                }
+            }
+        });
+    }
+    assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+    // La phrase ouvre le volume final.
+    let mut fs = Filesystem::mount(disk.current()).unwrap();
+    fs.unlock(Secret::Passphrase(PHRASE)).unwrap();
+}

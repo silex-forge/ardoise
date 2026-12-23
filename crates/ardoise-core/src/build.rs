@@ -453,7 +453,16 @@ pub fn build_with<D: BlockDeviceMut>(
     };
     let primary = sb.encode()?;
     let mirror = Superblock { mirror: true, ..sb }.encode()?;
+    // Tout ce que les superblocs désignent est vidé avant eux, puis le
+    // primaire seul, vidé, puis le miroir (0.21.1). Une coupure laisse
+    // donc : aucun superbloc (vierge) ; un primaire déchiré et pas de
+    // miroir (formatage inachevé, que `claim` reprend) ; ou un primaire
+    // entier sur un arbre entier. Avant, les trois écritures volaient
+    // ensemble : un superbloc sur un arbre incomplet, ou les deux copies
+    // déchirées, et la partition était refusée comme abîmée.
+    w.dev.flush().map_err(|_| BuildError::Io)?;
     w.write(sb.location(), &primary)?;
+    w.dev.flush().map_err(|_| BuildError::Io)?;
     w.write(Superblock { mirror: true, ..sb }.location(), &mirror)?;
     w.dev.flush().map_err(|_| BuildError::Io)?;
     Ok(BuildReport {

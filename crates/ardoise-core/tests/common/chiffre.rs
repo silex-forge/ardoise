@@ -53,6 +53,36 @@ pub fn source(seed: u64) -> (Box<dyn EntropySource>, Rc<Cell<bool>>) {
     (Box::new(s), alive)
 }
 
+/// Aléa qui répond `left` fois puis refuse : une panne qui survient au
+/// milieu d'une opération (0.21.1, relecture A2).
+pub struct Countdown {
+    pub inner: Fixed,
+    pub left: Rc<Cell<u64>>,
+}
+
+impl EntropySource for Countdown {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        let left = self.left.get();
+        if left == 0 {
+            return Err(RandomError);
+        }
+        self.left.set(left - 1);
+        self.inner.fill(out)
+    }
+}
+
+pub fn countdown(seed: u64) -> (Box<dyn EntropySource>, Rc<Cell<u64>>) {
+    let left = Rc::new(Cell::new(u64::MAX));
+    let s = Countdown {
+        inner: Fixed {
+            state: seed,
+            alive: Rc::new(Cell::new(true)),
+        },
+        left: left.clone(),
+    };
+    (Box::new(s), left)
+}
+
 pub fn budget() -> Budget {
     Budget::new(1 << 20)
 }

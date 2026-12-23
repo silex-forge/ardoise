@@ -639,6 +639,47 @@ mod tests {
         );
     }
 
+    /// Chaque bit d'une étendue scellée retourné, un à un : chiffré, nonce
+    /// et étiquette (0.21.1, relecture §2 : l'essai sur disque ne voyait
+    /// que la somme CRC). Refusée `Integrity`, tampon nul, sans panique.
+    /// Sous Miri, un bit sur 97.
+    #[test]
+    fn every_flipped_bit_of_a_sealed_extent_is_refused() {
+        let mut rng = generator(2);
+        let keys = keyring(&mut rng);
+        let place = Place {
+            domain: 1,
+            object: 20,
+            nonce: [7; OBJECT_NONCE_LEN],
+        };
+        let mut sealed = [0x33_u8; 256];
+        let seal = place
+            .seal_extent(&keys, &mut rng, 0, &mut sealed)
+            .unwrap_or_else(|_| panic!("scellement"));
+        let step = if cfg!(miri) { 97 } else { 1 };
+        let total = (sealed.len() + seal.nonce.len() + seal.tag.len()) * 8;
+        for bit in (0..total).step_by(step) {
+            let (mut buf, mut forged) = (sealed, seal);
+            let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
+            let at = if byte < buf.len() {
+                buf.get_mut(byte)
+            } else if byte < buf.len() + forged.nonce.len() {
+                forged.nonce.get_mut(byte - buf.len())
+            } else {
+                forged.tag.get_mut(byte - buf.len() - forged.nonce.len())
+            };
+            if let Some(b) = at {
+                *b ^= mask;
+            }
+            assert_eq!(
+                place.open_extent(&keys, &forged, 0, &mut buf),
+                Err(Error::Integrity { object: 20 }),
+                "bit {bit}"
+            );
+            assert_eq!(buf, [0; 256], "bit {bit}");
+        }
+    }
+
     #[test]
     fn sealed_inline_data_is_bound_to_its_object_and_length() {
         let mut rng = generator(2);
@@ -852,12 +893,13 @@ mod tests {
         let s = k
             .seal(&mut rng, b"secret", 40, ObjectKind::File)
             .unwrap_or_default();
-        // Chaque octet retourné (sous Miri, un sur sept).
-        let step = if cfg!(miri) { 7 } else { 1 };
-        for at in (0..s.len()).step_by(step) {
+        // Chaque bit retourné, un à un (sous Miri, un bit sur 61, toutes
+        // les positions dans l'octet passant tour à tour).
+        let step = if cfg!(miri) { 61 } else { 1 };
+        for bit in (0..s.len() * 8).step_by(step) {
             let mut f = s.clone();
-            if let Some(b) = f.get_mut(at) {
-                *b ^= 0x10;
+            if let Some(b) = f.get_mut(bit / 8) {
+                *b ^= 1 << (bit % 8);
             }
             assert!(matches!(
                 k.open(&f, 40, ObjectKind::File),

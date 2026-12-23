@@ -413,7 +413,7 @@ impl<D: BlockDevice> Filesystem<D> {
         ObjectNode::decode(&b).map_err(bad)
     }
 
-    fn node(&self, id: u64, budget: &mut Budget) -> Result<ObjectNode, Error> {
+    pub(crate) fn node(&self, id: u64, budget: &mut Budget) -> Result<ObjectNode, Error> {
         public_id(id)?;
         self.node_any(id, budget)
     }
@@ -494,6 +494,26 @@ impl<D: BlockDevice> Filesystem<D> {
             NodeContent::Extents(_) | NodeContent::ExtentTree(_) => {}
         }
         out.fill(0);
+        // Refusée en route (étendue qui ne s'authentifie pas, somme fausse,
+        // budget), la lecture ne laisse rien de ce qu'elle avait déjà
+        // copié : le tampon est remis à zéro (0.21.1, relecture A5).
+        if let Err(e) = self.extents_into(node, offset, end, out, budget) {
+            out.fill(0);
+            return Err(e);
+        }
+        Ok(len)
+    }
+
+    /// Copie dans `out` les étendues de `node` qui couvrent
+    /// `offset..end` ; `out` est déjà à zéro (les trous le restent).
+    fn extents_into(
+        &self,
+        node: &ObjectNode,
+        offset: u64,
+        end: u64,
+        out: &mut [u8],
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
         let mut logical = offset / BLOCK_SIZE_U64;
         while logical.saturating_mul(BLOCK_SIZE_U64) < end {
             let Some(e) = self.next_extent(node, logical, budget)? else {
@@ -509,7 +529,7 @@ impl<D: BlockDevice> Filesystem<D> {
             copy_range(&data, e_start, from, to, out, offset);
             logical = e.logical_end();
         }
-        Ok(len)
+        Ok(())
     }
 
     /// Première étendue du fichier qui finit après le bloc logique `l`.
