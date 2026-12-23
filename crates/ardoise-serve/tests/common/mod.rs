@@ -7,19 +7,23 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ardoise_core::{BuildOptions, Dir, Entry, FsWriter, MemDevice, WriteOptions, build};
+use ardoise_core::{
+    BlockDeviceMut, BuildOptions, Dir, Entry, FsWriter, MemDevice, WriteOptions, build,
+};
 use ardoise_proto::{Client, DATA_MAX, Error, Link, NAME_MAX, OpenFlags, Status, Words};
 use ardoise_serve::{ArdoiseVolume, Server};
 
-pub type Shared = Rc<RefCell<Server<ArdoiseVolume<MemDevice>>>>;
+/// Un serveur partagé entre clients, sur un disque en mémoire (ou sur un
+/// disque d'essai qui l'enveloppe).
+pub type Shared<D = MemDevice> = Rc<RefCell<Server<ArdoiseVolume<D>>>>;
 
 /// Transport en mémoire : l'appelant `caller`, à une horloge qui avance.
-pub struct Loop {
-    pub server: Shared,
+pub struct Loop<D: BlockDeviceMut = MemDevice> {
+    pub server: Shared<D>,
     pub caller: u64,
 }
 
-impl Link for Loop {
+impl<D: BlockDeviceMut> Link for Loop<D> {
     type Error = ();
 
     fn call(
@@ -107,7 +111,7 @@ pub fn world() -> Shared {
     server
 }
 
-pub fn client(server: &Shared, caller: u64) -> Client<Loop> {
+pub fn client<D: BlockDeviceMut>(server: &Shared<D>, caller: u64) -> Client<Loop<D>> {
     Client::new(Loop {
         server: Rc::clone(server),
         caller,
@@ -134,7 +138,7 @@ pub fn names(c: &mut Client<Loop>, path: &[u8]) -> Vec<String> {
     out
 }
 
-pub fn content(c: &mut Client<Loop>, path: &[u8]) -> Vec<u8> {
+pub fn content<D: BlockDeviceMut>(c: &mut Client<Loop<D>>, path: &[u8]) -> Vec<u8> {
     let opened = c.open(path, OpenFlags::READ).unwrap();
     let mut buf = vec![0; opened.size as usize + 10];
     let n = c.read(opened.handle, 0, &mut buf).unwrap();

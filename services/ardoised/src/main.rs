@@ -68,11 +68,13 @@ mod partition;
 use ardoise_boucle::serve_derivable;
 #[cfg(feature = "partition")]
 use ardoise_core::WriteOptions;
+use ardoise_proto::Status;
 use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, say};
 #[cfg(feature = "partition")]
 use ardoise_serve::ArdoiseVolume;
 use ardoise_serve::{
-    Accounted, Adoption, Readmission, SHARED_DIR, Server, Space, Volume, parse_table,
+    Accounted, Adoption, GrantError, Readmission, ReadmitError, SHARED_DIR, Server, Space, Volume,
+    parse_table,
 };
 use basalte_sys::heap::{ProcessHeap, heap_words};
 use basalte_sys::{clock_now, process_exit};
@@ -131,15 +133,31 @@ fn fail(why: &[u8], code: u64) -> ! {
     process_exit(code)
 }
 
-/// Donne les droits : ceux de la table des clients, ou `home` à tous.
-fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
+/// Pourquoi une admission n'a pas tout donné (0.21.4).
+enum Refusal {
+    /// Rien ne peut être servi : au démarrage, le service s'arrête.
+    Fatal(&'static [u8], u64, Status),
+    /// Un compte n'a pas pu être vérifié (aléa, place, volume abîmé…) :
+    /// ses clients n'ont aucun droit sur des données ; le reste sert.
+    Accounts(Status),
+}
+
+/// Donne les droits : ceux de la table des clients, ou `home` à tous. Un
+/// client n'a de droit sur des données qu'une fois ses dossiers vérifiés
+/// dans son compte (`Server::account`) ; verrouillé, ce qui demande la
+/// clé attend le déverrouillage, après lequel l'admission se refait.
+fn admit<V: Volume>(server: &mut Server<V>, now: u64) -> Result<(), Refusal> {
     let Some(text) = CLIENTS else {
-        if server.grant_others(SHARED_DIR, true).is_err() {
-            fail(b"home not granted", EXIT_VOLUME);
+        if let Err(e) = server.grant_others(SHARED_DIR, true) {
+            return Err(Refusal::Fatal(
+                b"home not granted",
+                EXIT_VOLUME,
+                grant_status(e),
+            ));
         }
         say(b"ardoised: no client table, every caller shares home, no private folder\n");
         say(b"ardoised: serving home\n");
-        return;
+        return Ok(());
     };
     // Une table douteuse est une erreur de l'assemblage : relancé, le
     // service ne ferait pas mieux.
@@ -156,9 +174,13 @@ fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
                 Space::Shared => b" shares home, private folder by handle".as_slice(),
                 Space::Private => b" in its private folder only",
             });
-        if server.admit(client, now).is_err() {
+        if let Err(e) = server.admit(client, now) {
             line.say();
-            fail(b"private folder refused, nothing served", EXIT_DEFINITIVE);
+            return Err(Refusal::Fatal(
+                b"private folder refused, nothing served",
+                EXIT_DEFINITIVE,
+                grant_status(e),
+            ));
         }
         line.say();
         for file in &client.adopt {
@@ -177,38 +199,59 @@ fn admit<V: Volume>(server: &mut Server<V>, now: u64) {
                 .say();
         }
     }
-    // Verrouillé, un compte chiffré à faire attend le déverrouillage,
-    // après lequel l'admission se refait (0.21.3).
-    let locked = server.key_state() == Ok(ardoise_proto::KeyState::Locked);
+    // Seul `Locked` attend (le déverrouillage refait l'admission) ; tout
+    // autre échec refuse les données à ses clients (0.21.4).
+    let mut refused = None;
     for accounted in server.account(&table, now) {
-        say_account(&accounted, locked);
+        say_account(&accounted);
+        match accounted.result {
+            Ok(_) | Err(Status::Locked) => {}
+            Err(status) => refused = refused.or(Some(status)),
+        }
     }
     // Dossiers faits, fichiers et comptes repris : durables avant toute
     // demande.
-    if server.commit().is_err() {
-        fail(b"private folders not committed", EXIT_VOLUME);
+    if let Err(status) = server.commit() {
+        return Err(Refusal::Fatal(
+            b"private folders not committed",
+            EXIT_VOLUME,
+            status,
+        ));
+    }
+    if let Some(status) = refused {
+        return Err(Refusal::Accounts(status));
     }
     Line::new()
         .text(b"ardoised: serving ")
         .decimal(u64::try_from(table.len()).unwrap_or(u64::MAX))
         .text(b" clients of the table, private folders under prive/")
         .say();
+    Ok(())
+}
+
+fn grant_status(e: GrantError) -> Status {
+    match e {
+        GrantError::Root(status) => status,
+        GrantError::Full | GrantError::Taken => Status::Denied,
+    }
 }
 
 /// Dit au journal le compte d'un client : ce qu'il tient, son quota.
-fn say_account(accounted: &Accounted<'_>, locked: bool) {
+fn say_account(accounted: &Accounted<'_>) {
     let line = Line::new()
         .text(b"ardoised: quota of ")
         .text(accounted.name);
     let account = match &accounted.result {
         Ok(account) => account,
-        Err(_) if locked => {
-            line.text(b" applied once unlocked").say();
+        Err(Status::Locked) => {
+            line.text(b" applied once unlocked, no access to data until then")
+                .say();
             return;
         }
         Err(status) => {
             line.text(b" not applied, FAILED status ")
                 .decimal(status.code())
+                .text(b", its clients get no access to data")
                 .say();
             return;
         }
@@ -354,7 +397,12 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 .formatting_onto(partition::system),
         )
     };
-    admit(&mut server, now);
+    match admit(&mut server, now) {
+        Ok(()) => {}
+        Err(Refusal::Fatal(why, code, _)) => fail(why, code),
+        // Les autres clients, et le client des clés, sont servis.
+        Err(Refusal::Accounts(_)) => {}
+    }
 
     #[cfg(feature = "essai-mort")]
     let spy = |words: [u64; 4], data: &[u8]| death::check(words, data, restarts);
@@ -368,7 +416,35 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             Readmission::Unlocked => b"ardoised: volume unlocked, clients admitted again\n",
         });
         let now = clock_now(1).unwrap_or(0);
-        admit(server, now);
+        // Faite avant la réponse à l'activation ou au déverrouillage : un
+        // échec est dit au client des clés, jamais un succès suivi d'un
+        // arrêt (0.21.4), et au journal après la ligne d'admission.
+        admit(server, now).map_err(|refusal| {
+            let (error, status) = match refusal {
+                // Rien de validé : aucun client n'a plus de droit, le
+                // volume est reverrouillé (`Server::readmitted`).
+                Refusal::Fatal(why, _, status) => {
+                    Line::new().text(b"ardoised: FAILED ").text(why).say();
+                    match server.give_up() {
+                        Ok(()) => Line::new()
+                            .text(b"ardoised: volume locked again, no client has access to data")
+                            .say(),
+                        Err(e) => Line::new()
+                            .text(b"ardoised: volume NOT locked again, status ")
+                            .decimal(e.code())
+                            .text(b", still unlocked, no client has access to data")
+                            .say(),
+                    }
+                    (ReadmitError::Fatal(status), status)
+                }
+                Refusal::Accounts(status) => (ReadmitError::Accounts(status), status),
+            };
+            Line::new()
+                .text(b"ardoised: clients not all admitted again, status ")
+                .decimal(status.code())
+                .say();
+            error
+        })
     };
     serve_derivable(b"ardoised", ENDPOINT, &buffer, &mut server, spy, readmit)
 }

@@ -1135,7 +1135,8 @@ fn the_checksum_of_an_extent_block_is_verified() {
 /// ci-dessus ne protège qu'un processus ; nextest, ou plusieurs binaires
 /// d'essai, la demandent ensemble). Quatre fabrications lancées en même
 /// temps sur un dossier neuf réussissent toutes, ne laissent qu'un
-/// dossier fini et aucun dossier de travail, et l'image se monte.
+/// dossier fini et aucun dossier de travail, et l'image se monte ; refaites
+/// (`--refaire`), elles remplacent l'ancienne fabrication d'un coup.
 #[test]
 #[cfg_attr(miri, ignore = "lance des processus de l'hôte")]
 fn image_making_is_safe_across_processes() {
@@ -1162,16 +1163,52 @@ fn image_making_is_safe_across_processes() {
         );
     }
     assert!(dir.join("pret").exists());
+    // 0.21.4 : le dossier est un lien vers une fabrication de `mktemp -d`,
+    // mis en place par renommage ; le verrou reste ; rien d'autre.
+    let made = std::fs::read_link(&dir).expect("un lien vers la fabrication");
+    let made = made.to_string_lossy().into_owned();
     let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-    let leftovers: Vec<_> = std::fs::read_dir(&target)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(&format!("{name}.fabrique")))
-        .collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let siblings = |n: &str| -> Vec<String> {
+        std::fs::read_dir(&target)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|e| e.starts_with(&format!("{n}.")))
+            .collect()
+    };
+    let mut left = siblings(&name);
+    left.sort();
+    let mut expected = vec![made.clone(), format!("{name}.verrou")];
+    expected.sort();
+    assert_eq!(left, expected);
     let bytes = std::fs::read(dir.join("defaut.img")).unwrap();
     mount(&bytes, &[]).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    // Refaites : un autre dossier, l'ancien gardé pour un lecteur qui
+    // l'aurait résolu avant ; effacé au lancement suivant, sous le verrou.
+    let run = |refaire: bool| {
+        let mut c = std::process::Command::new(root.join("scripts/images-ext4.sh"));
+        if refaire {
+            c.arg("--refaire");
+        }
+        assert!(c.arg(&dir).output().unwrap().status.success());
+    };
+    run(true);
+    let remade = std::fs::read_link(&dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(remade, made);
+    assert!(
+        target.join(&made).join("pret").exists(),
+        "l'ancienne gardée"
+    );
+    run(false);
+    let mut left = siblings(&name);
+    left.sort();
+    let mut expected = vec![remade.clone(), format!("{name}.verrou")];
+    expected.sort();
+    assert_eq!(left, expected);
+    let _ = std::fs::remove_dir_all(target.join(&remade));
+    let _ = std::fs::remove_file(&dir);
     let _ = std::fs::remove_file(target.join(format!("{name}.verrou")));
 }

@@ -4,7 +4,8 @@
 # dans des fichiers ordinaires, sans droits d'administrateur. Rien n'est
 # versé au dépôt : les images se refont à l'identique à la demande.
 #
-# Usage : scripts/images-ext4.sh <dossier>   (par défaut target/ext4-images)
+# Usage : scripts/images-ext4.sh [--refaire] <dossier>
+#         (par défaut target/ext4-images ; --refaire les refait même finies)
 # Résultat : <dossier>/arbre (la source, l'oracle des essais),
 # <dossier>/<variante>.img, et <dossier>/disque/ (disque à table GPT du
 # service `ext4d` : sain, à journal à rejouer, sans sommes, à superbloc
@@ -13,22 +14,37 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Sûr entre processus (0.21.3 : des essais de plusieurs binaires, ou
-# nextest, la demandent ensemble) : un verrou de fichier à côté du
-# dossier ; sous le verrou, des images déjà finies (`pret`) sont gardées ;
-# sinon, fabrication dans un dossier propre à ce processus, mis en place
-# d'un coup par renommage. Un lecteur ne voit jamais un dossier à moitié
-# fait ni effacé sous lui. Pour refaire les images : effacer le dossier.
+# nextest, la demandent ensemble ; 0.21.4 : suites de la relecture) :
+# - un verrou de fichier à côté du dossier, jamais effacé (ni par ce
+#   script, ni par `--refaire`) : tout ce qui touche au dossier le prend ;
+# - sous le verrou, des images déjà finies (`pret`) sont gardées ;
+# - sinon, fabrication dans un dossier neuf de `mktemp -d`, puis
+#   `<dossier>` devient, par un seul renommage, un lien vers lui : il n'y a
+#   jamais d'instant sans `<dossier>`, ni de dossier à moitié fait ou
+#   effacé sous un lecteur.
+refaire=0
+if [[ "${1:-}" == --refaire ]]; then
+    refaire=1
+    shift
+fi
 final="${1:-target/ext4-images}"
 mkdir -p "$(dirname "$final")"
-exec 9>"$final.verrou"
+exec 9>>"$final.verrou"
 flock 9
-if [[ -f "$final/pret" ]]; then
+# Les fabrications que `--refaire` a remplacées ne sont effacées qu'ici,
+# au lancement suivant, sous le verrou (relecture de la 0.21.4 : un
+# lecteur qui avait résolu le lien avant le remplacement lit encore
+# l'ancienne). Celle que le lien désigne reste.
+current="$(readlink "$final" 2>/dev/null || true)"
+for made in "$final".images.* "$final".ancien.*; do
+    [[ -e "$made" && "$(basename "$made")" != "$current" ]] && rm -rf "$made"
+done
+if [[ $refaire == 0 && -f "$final/pret" ]]; then
     echo "images ext4 : $final (déjà faites)"
     exit 0
 fi
-out="$final.fabrique.$$"
+out="$(mktemp -d "$final.images.XXXXXX")"
 trap 'rm -rf "$out"' EXIT
-rm -rf "$out"
 mkdir -p "$out/arbre"
 
 python3 - "$out/arbre" <<'PY'
@@ -199,7 +215,15 @@ assert spoiled >= 5, f"{spoiled} inodes abîmés seulement"
 open(f"{disk}/disque-inodes.img", "wb").write(bad)
 PY
 touch "$out/pret"
-rm -rf "$final"
-mv "$out" "$final"
+# Mise en place, toujours sous le verrou. Un `<dossier>` réel (fait avant
+# la 0.21.4, ou inachevé) est d'abord écarté ; un lien est remplacé par
+# renommage, d'un coup ; l'ancienne fabrication reste jusqu'au lancement
+# suivant.
+link="$(mktemp -u "$final.lien.XXXXXX")"
+ln -s "$(basename "$out")" "$link"
+if [[ -e "$final" && ! -L "$final" ]]; then
+    mv -T "$final" "$(mktemp -u "$final.ancien.XXXXXX")"
+fi
+mv -T "$link" "$final"
 trap - EXIT
 echo "images ext4 : $final"

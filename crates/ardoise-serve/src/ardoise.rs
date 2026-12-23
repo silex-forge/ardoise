@@ -335,6 +335,23 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
                 self.adopt_tree(dir, id, now)?;
             }
         }
+        // Chaque dossier est vérifié dans le compte, sans quoi aucun droit
+        // n'est donné sur lui (0.21.4). Sur un volume chiffré, il doit en
+        // plus être scellé dans un domaine chiffré (relecture de la 0.21.4,
+        // M1) : un `home` d'un volume 0.19 ou 0.20, ou entré non vide dans
+        // son domaine, garde ses noms en clair, et ce qu'on y créerait
+        // aurait le sien en clair. Le dossier du haut suffit : un dossier
+        // fait dans un dossier scellé l'est, et un dossier ne change pas de
+        // domaine plein ; un sous-dossier en clair ne vient que d'un arbre
+        // adopté en clair, dont le haut l'est aussi.
+        let encrypted = self.key_state()? != KeyState::Clear;
+        for &dir in dirs {
+            if self.fs.stat(dir, &mut budget()).map_err(status)?.domain != id
+                || (encrypted && !self.fs.sealed(dir, &mut budget()).map_err(status)?)
+            {
+                return Err(Status::Corrupted);
+            }
+        }
         let held = self.record(id)?;
         let blocks = quota.bytes.div_ceil(BLOCK_SIZE_U64);
         // Ce qui y est reste : la limite ne descend pas sous l'usage.
@@ -353,6 +370,14 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             objects: held.objects,
             over: held.usage > blocks || held.objects > quota.objects,
         })
+    }
+
+    fn forget_pending(&mut self) -> Result<(), Status> {
+        self.fs.discard().map_err(status)
+    }
+
+    fn can_seal(&mut self) -> Result<(), Status> {
+        self.fs.can_seal().map_err(status)
     }
 
     fn key_state(&mut self) -> Result<KeyState, Status> {

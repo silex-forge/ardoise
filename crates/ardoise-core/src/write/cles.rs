@@ -151,6 +151,40 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         crypt::object_nonce(rng)
     }
 
+    /// L'objet `id` est-il rangé sous la clé d'un domaine chiffré (nonce
+    /// d'objet posé : noms d'un dossier, contenu d'un fichier),
+    /// modifications en attente comprises (0.21.4) ? Un dossier entré non
+    /// vide dans un domaine chiffré garde ses noms en clair : non.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`]…
+    pub fn sealed(&self, id: u64, budget: &mut crate::Budget) -> Result<bool, Error> {
+        let nonce = match self.dirty.get(&id) {
+            Some(o) if o.removed => return Err(Error::NotFound),
+            Some(o) => o.node.object_nonce.is_some(),
+            None => self.fs.node(id, budget)?.object_nonce.is_some(),
+        };
+        let domain = self.stat(id, budget)?.domain;
+        Ok(nonce && self.encrypted_domain(domain))
+    }
+
+    /// Peut-on faire ici un objet chiffré (0.21.4) ? Toujours sur un volume
+    /// en clair, où rien n'est à chiffrer ; sur un volume chiffré, il faut
+    /// la clé ([`Error::Locked`]) et de l'aléa ([`Error::NoEntropy`]).
+    /// Le service n'y crée rien tant que la réponse est non : sur un volume
+    /// chiffré, rien ne se fait en clair faute de pouvoir le chiffrer.
+    ///
+    /// # Errors
+    /// [`Error::Locked`], [`Error::NoEntropy`], table des clés illisible.
+    pub fn can_seal(&self) -> Result<(), Error> {
+        match self.fs.key_state()? {
+            crate::KeyState::Clear => Ok(()),
+            crate::KeyState::Locked => Err(Error::Locked),
+            crate::KeyState::Unlocked if self.rng.is_none() => Err(Error::NoEntropy),
+            crate::KeyState::Unlocked => Ok(()),
+        }
+    }
+
     /// État du chiffrement du volume.
     ///
     /// # Errors

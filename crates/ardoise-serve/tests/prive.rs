@@ -22,8 +22,8 @@ use std::rc::Rc;
 use ardoise_core::{BuildOptions, FsWriter, MemDevice, WriteOptions, build};
 use ardoise_proto::{DATA_MAX, Kind, Metadata, NAME_MAX, Status, Words};
 use ardoise_serve::{
-    ADOPT_MAX, Admission, Adoption, ArdoiseVolume, DERIVED, GRANTS_MAX, GrantError, PRIVATE_DIR,
-    Quota, SHARED_DIR, Server, Space, TableError, Volume, parse_table,
+    ADOPT_MAX, Account, Admission, Adoption, ArdoiseVolume, DERIVED, GRANTS_MAX, GrantError,
+    PRIVATE_DIR, Quota, SHARED_DIR, Server, Space, TableError, Volume, parse_table,
 };
 use common::*;
 
@@ -49,9 +49,13 @@ fn admitted_on(spec: &[(&str, &[u8])]) -> Shared {
     {
         let mut s = server.borrow_mut();
         s.allow_derive();
-        for admission in parse_table(TABLE).unwrap() {
-            s.admit(&admission, 5).unwrap();
+        let table = parse_table(TABLE).unwrap();
+        for admission in &table {
+            s.admit(admission, 5).unwrap();
         }
+        // Les droits ne valent qu'une fois les dossiers vérifiés dans leur
+        // compte (0.21.4), comme le fait `ardoised`.
+        assert!(s.account(&table, 5).iter().all(|a| a.result.is_ok()));
     }
     server
 }
@@ -383,9 +387,11 @@ fn every_service_gets_its_private_folder_as_a_handle() {
 fn without_kernel_handles_or_a_table_there_is_no_private_folder() {
     // Pas de quoi donner une poignée : `Unsupported`, comme dériver.
     let server = volume(BEFORE, 1024, WriteOptions::default());
-    for admission in parse_table(TABLE).unwrap() {
-        server.borrow_mut().admit(&admission, 5).unwrap();
+    let table = parse_table(TABLE).unwrap();
+    for admission in &table {
+        server.borrow_mut().admit(admission, 5).unwrap();
     }
+    server.borrow_mut().account(&table, 5);
     refused(client(&server, BUREAU).private(true), Status::Unsupported);
     // L'ancienne façon (`home` à tout appelant) : aucun dossier privé.
     let server = volume(BEFORE, 1024, WriteOptions::default());
@@ -445,9 +451,11 @@ fn private_folders_and_moves_survive_a_remount() {
     let server = Rc::new(RefCell::new(Server::new(ArdoiseVolume::new(writer))));
     {
         let mut s = server.borrow_mut();
-        for admission in parse_table(TABLE).unwrap() {
-            s.admit(&admission, 9).unwrap();
+        let table = parse_table(TABLE).unwrap();
+        for admission in &table {
+            s.admit(admission, 9).unwrap();
         }
+        s.account(&table, 9);
         assert_eq!(s.adopt(RESEAU, b".reseau", 9), Ok(Adoption::Absent));
     }
     let mut reseau = client(&server, RESEAU);
@@ -542,6 +550,16 @@ impl Volume for Linked {
     fn create(&mut self, dir: u64, name: &[u8], kind: Kind, now: u64) -> Result<u64, Status> {
         self.inner.create(dir, name, kind, now)
     }
+    fn account(
+        &mut self,
+        dirs: &[u64],
+        quota: Quota,
+        guard: bool,
+        taken: &[u32],
+        now: u64,
+    ) -> Result<Account, Status> {
+        self.inner.account(dirs, quota, guard, taken, now)
+    }
     fn write(&mut self, id: u64, offset: u64, data: &[u8], now: u64) -> Result<(), Status> {
         self.inner.write(id, offset, data, now)
     }
@@ -604,6 +622,7 @@ fn a_link_never_leads_into_a_private_folder() {
     for admission in &table {
         server.borrow_mut().admit(admission, 5).unwrap();
     }
+    server.borrow_mut().account(&table, 5);
     server.borrow_mut().allow_derive();
     let mut out = [0; DATA_MAX];
     let mut ask = |words: Words, data: &[u8]| {

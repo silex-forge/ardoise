@@ -15,7 +15,7 @@
 
 use ardoise_proto::{DATA_MAX, LABEL, Status, Words};
 use ardoise_rt::{Buffer, EXIT_KERNEL, data_len, fail, handles, protocol};
-use ardoise_serve::{DERIVED, Readmission, Server, Volume, wipe_secrets};
+use ardoise_serve::{DERIVED, Readmission, ReadmitError, Server, Volume, wipe_secrets};
 use core::cell::RefCell;
 
 use basalte_sys::{
@@ -72,7 +72,7 @@ pub fn serve<V: Volume>(
     server: &mut Server<V>,
     spy: impl FnMut(Words, &[u8]),
 ) -> ! {
-    serve_with(name, endpoint, buffer, server, spy, |_, _| {})
+    serve_with(name, endpoint, buffer, server, spy, |_, _| Ok(()))
 }
 
 fn serve_with<V: Volume>(
@@ -81,7 +81,7 @@ fn serve_with<V: Volume>(
     buffer: &RefCell<Buffer>,
     server: &mut Server<V>,
     mut spy: impl FnMut(Words, &[u8]),
-    mut reformatted: impl FnMut(&mut Server<V>, Readmission),
+    mut reformatted: impl FnMut(&mut Server<V>, Readmission) -> Result<(), ReadmitError>,
 ) -> ! {
     let mut data = [0u8; DATA_MAX];
     let mut out = [0u8; DATA_MAX];
@@ -92,9 +92,17 @@ fn serve_with<V: Volume>(
             Ok(message) => message,
             Err(_) => fail(name, b"receive", EXIT_KERNEL),
         };
-        let (words, len) = answer(
+        let (mut words, mut len) = answer(
             &message, &mut data, &mut out, &mut last, buffer, server, &mut spy,
         );
+        // Le volume reformaté (activation du chiffrement) ou déverrouillé :
+        // l'admission se refait **avant** la réponse (0.21.4), un
+        // déverrouillage qu'elle ne suit pas est répondu par son échec.
+        let answered = server.readmitted(words, &mut reformatted);
+        if answered != words {
+            words = answered;
+            len = 0;
+        }
         buffer.borrow_mut().put(out.get(..len).unwrap_or(&[]));
         let len = u64::try_from(len).unwrap_or(0);
         match server.take_given() {
@@ -116,12 +124,6 @@ fn serve_with<V: Volume>(
         if wipe_secrets(message.words, &mut data, &mut out) {
             buffer.borrow_mut().put(&[0; DATA_MAX]);
         }
-        // Le volume reformaté (activation du chiffrement) ou déverrouillé
-        // (0.21.3 : ce qu'une admission verrouillée n'a pas pu poser) :
-        // l'admission se refait avant la demande suivante.
-        if let Some(why) = server.take_readmission() {
-            reformatted(server, why);
-        }
     }
 }
 
@@ -138,7 +140,7 @@ pub fn serve_derivable<V: Volume>(
     buffer: &RefCell<Buffer>,
     server: &mut Server<V>,
     spy: impl FnMut(Words, &[u8]),
-    reformatted: impl FnMut(&mut Server<V>, Readmission),
+    reformatted: impl FnMut(&mut Server<V>, Readmission) -> Result<(), ReadmitError>,
 ) -> ! {
     server.allow_derive();
     serve_with(name, endpoint, buffer, server, spy, reformatted)

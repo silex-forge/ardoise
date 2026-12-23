@@ -28,16 +28,16 @@ env:
 jobs:
   check:
     name: dépendances git, fmt, clippy, tests, doc, no_std, fuzzing court
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Sans argument, rustup installe la chaîne de rust-toolchain.toml
       # (1.96.0, rustfmt, clippy, cible x86_64-unknown-none).
       - name: Chaîne de rust-toolchain.toml
         run: rustup toolchain install
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -59,10 +59,10 @@ jobs:
     # chemin : elles sont prises aux révisions épinglées, sans rien en
     # construire.
     name: point d'arrêt d'essai absent d'ardoised de version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Chaîne de rust-toolchain.toml
         run: rustup toolchain install
       - name: Sources de Basalte et de Quartz (basalte.rev, quartz.rev)
@@ -74,7 +74,7 @@ jobs:
 
   miri:
     name: Miri (${{ matrix.crate }} ${{ matrix.slice }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Un travail par tranche (MIRI_SLICE), le découpage de check.sh
     # (MIRI_SLICES, vérifié par la porte) :
     # chacun reste sous 20 minutes (plafond par test dans check.sh,
@@ -93,13 +93,13 @@ jobs:
           - { crate: ardoise-serve, slice: 3/3 }
           - { crate: ardoise-disk, slice: 1/1 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Chaîne nocturne et Miri
         run: |
           rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
           cargo "+$MIRI_TOOLCHAIN" miri setup
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -118,10 +118,10 @@ jobs:
 
   std-dep:
     name: ardoise-proto comme dépendance de std
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Chaîne nocturne et ses sources
         run: rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component rust-src
       - name: scripts/std-dep.sh

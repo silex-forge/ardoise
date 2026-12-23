@@ -218,12 +218,10 @@ fn a_client_that_fills_the_volume_leaves_the_others_able_to_write() {
 }
 
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "remplit un volume entier, 256 octets par demande : hors de portée de Miri"
-)]
-fn without_a_kept_room_the_same_filling_starves_the_others() {
-    // Le défaut d'avant 0.18.0, rejoué par le cœur : rien de gardé.
+fn without_accounts_no_client_can_starve_the_others() {
+    // Le défaut d'avant 0.18.0 (admis sans compte, rien de gardé, le
+    // bureau remplissait le volume) n'est plus atteignable : sans compte
+    // vérifié, aucun droit sur des données (0.21.4).
     let server = volume(SPEC, 1024, WriteOptions::default());
     {
         let mut s = server.borrow_mut();
@@ -232,10 +230,11 @@ fn without_a_kept_room_the_same_filling_starves_the_others() {
         }
         s.commit().unwrap();
     }
-    let mut bureau = client(&server, BUREAU);
-    let mut reseau = client(&server, RESEAU);
-    fill(&mut bureau, b"gros");
-    refused(reseau.replace(b".etat", b"x"), Status::NoSpace);
+    refused(client(&server, BUREAU).open(b"gros", NEW), Status::Denied);
+    refused(
+        client(&server, RESEAU).replace(b".etat", b"x"),
+        Status::Denied,
+    );
 }
 
 #[test]

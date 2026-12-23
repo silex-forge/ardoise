@@ -265,6 +265,15 @@ pub trait Volume {
         Ok(KeyState::Clear)
     }
 
+    /// Peut-on y faire un dossier sans qu'il soit en clair sur un volume
+    /// chiffré (0.21.4) ? Un volume qui ne chiffre pas : toujours.
+    ///
+    /// # Errors
+    /// [`Status::Locked`] (pas de clé), [`Status::NoEntropy`] (pas d'aléa).
+    fn can_seal(&mut self) -> Result<(), Status> {
+        Ok(())
+    }
+
     /// Reformate en volume neuf et chiffré sous `phrase` ; rend la clé de
     /// secours.
     ///
@@ -308,6 +317,17 @@ pub trait Volume {
     /// [`Status::Unsupported`], [`Status::NotEmpty`]…
     fn lock(&mut self) -> Result<(), Status> {
         Err(Status::Unsupported)
+    }
+
+    /// Abandonne ce qui attend d'être validé : retour à la dernière
+    /// génération validée (0.21.4, après une réadmission dont la
+    /// validation a échoué). Un volume sans modifications en attente n'a
+    /// rien à faire.
+    ///
+    /// # Errors
+    /// [`Status::Io`]… : la génération validée n'a pas pu être relue.
+    fn forget_pending(&mut self) -> Result<(), Status> {
+        Ok(())
     }
 }
 
@@ -357,6 +377,16 @@ pub enum GrantError {
     Full,
     /// Ce dossier privé est déjà celui d'un autre appelant.
     Taken,
+}
+
+/// Pourquoi une réadmission a échoué ([`Server::readmitted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadmitError {
+    /// Un compte n'a pas pu être vérifié : ses clients sont sans droit,
+    /// les autres servis.
+    Accounts(Status),
+    /// Rien n'a pu être validé : aucun client n'a de droit sur des données.
+    Fatal(Status),
 }
 
 /// Pourquoi l'admission est à refaire ([`Server::take_readmission`]).
@@ -428,6 +458,12 @@ pub struct Server<V> {
     /// Le volume vient d'être déverrouillé : l'admission est à refaire
     /// pour poser ce qu'elle n'a pas pu poser verrouillée (0.21.3).
     unlocked: bool,
+    /// [`Server::give_up`] déjà fait pour la réadmission en cours.
+    given_up: bool,
+    /// Clients admis dont les dossiers ne sont pas encore vérifiés dans
+    /// leur compte (0.21.4) : aucun droit sur des données, seulement les
+    /// demandes de clés pour le client des clés.
+    unverified: Vec<u64>,
     /// Numéros de version des dossiers (0.21.0).
     versions: versions::Versions,
 }
@@ -454,6 +490,8 @@ impl<V: Volume> Server<V> {
             keys: None,
             reformatted: false,
             unlocked: false,
+            given_up: false,
+            unverified: Vec::new(),
             versions: versions::Versions::new(),
         }
     }
@@ -474,6 +512,7 @@ impl<V: Volume> Server<V> {
     pub const fn take_readmission(&mut self) -> Option<Readmission> {
         let reformatted = core::mem::replace(&mut self.reformatted, false);
         let unlocked = core::mem::replace(&mut self.unlocked, false);
+        self.given_up = false;
         if reformatted {
             Some(Readmission::Reformatted)
         } else if unlocked {
@@ -483,11 +522,86 @@ impl<V: Volume> Server<V> {
         }
     }
 
+    /// Refait l'admission que la dernière demande appelle (activation,
+    /// déverrouillage) **avant** que sa réponse `reply` parte, et rend la
+    /// réponse à donner (0.21.4 ; avant, le succès partait d'abord). Un
+    /// déverrouillage dont la réadmission échoue est répondu par cet
+    /// échec : le volume reste ouvert (la phrase était juste, les clients
+    /// vérifiés lisent et écrivent), les autres restent sans droit sur des
+    /// données, et l'état des clés le dit. Une activation garde sa
+    /// réponse, la clé de secours, seule à rouvrir le volume avec la
+    /// phrase ; ses clients non vérifiés restent sans droit.
+    ///
+    /// Un échec [`ReadmitError::Fatal`] (rien de validé) retire tout droit
+    /// sur des données à tous les clients et reverrouille le volume :
+    /// l'état des clés le dit (`Locked`), et le client des clés peut
+    /// déverrouiller de nouveau, ce qui refait l'admission (relecture de
+    /// la 0.21.4, m3).
+    pub fn readmitted(
+        &mut self,
+        reply: Words,
+        readmit: impl FnOnce(&mut Self, Readmission) -> Result<(), ReadmitError>,
+    ) -> Words {
+        let Some(why) = self.take_readmission() else {
+            return reply;
+        };
+        match readmit(self, why) {
+            Ok(()) => reply,
+            Err(ReadmitError::Accounts(status)) if why == Readmission::Unlocked => {
+                [status.code(), 0, 0, 0]
+            }
+            Err(ReadmitError::Accounts(_)) => reply,
+            Err(ReadmitError::Fatal(status)) => {
+                // Déjà fait (et dit au journal) par `readmit` le plus
+                // souvent ; sinon ici. Réussi ou non, `key_state` dit l'état
+                // réel, et aucun client n'a plus de droit.
+                if !self.given_up {
+                    let _ = self.give_up();
+                }
+                match why {
+                    Readmission::Unlocked => [status.code(), 0, 0, 0],
+                    // La clé de secours est rendue quand même : sans elle,
+                    // seule la phrase rouvre le volume.
+                    Readmission::Reformatted => reply,
+                }
+            }
+        }
+    }
+
+    /// Après une réadmission qui n'a rien pu valider : aucun client n'a
+    /// plus de droit sur des données, la table des dossiers vérifiés est
+    /// vidée (ses identifiants d'objets, abandonnés, seraient réattribués :
+    /// relecture du correctif, point 2), ce qui attend est abandonné, puis
+    /// le volume est reverrouillé. Un abandon impossible ne reverrouille
+    /// pas (verrouiller validerait ce qui devait être abandonné) : le volume
+    /// reste déverrouillé, sans aucun droit, et l'erreur est rendue pour le
+    /// journal.
+    ///
+    /// # Errors
+    /// L'échec de l'abandon ou du verrouillage.
+    pub fn give_up(&mut self) -> Result<(), Status> {
+        self.given_up = true;
+        let callers: Vec<u64> = self
+            .grants
+            .iter()
+            .map(|(c, _)| *c)
+            .chain(self.private.iter().map(|(c, _)| *c))
+            .collect();
+        for caller in callers {
+            self.disown(caller);
+        }
+        self.grants.clear();
+        self.private.clear();
+        self.volume.forget_pending()?;
+        self.volume.lock()
+    }
+
     /// Oublie tout ce qui désignait l'ancien volume ; le client des clés
     /// le reste.
     fn reset(&mut self) {
         self.grants.clear();
         self.private.clear();
+        self.unverified.clear();
         self.others = None;
         self.sessions.clear();
         let tags: Vec<u64> = self.derived.iter().map(|d| d.tag).collect();
@@ -537,11 +651,11 @@ impl<V: Volume> Server<V> {
                     self.reset();
                 }
                 let key = key?;
-                // Le volume neuf est vide : l'espace partagé y est refait,
-                // durable avant que la clé de secours ne soit rendue.
-                let root = self.volume.root();
-                self.volume.create(root, SHARED_DIR, Kind::Directory, now)?;
-                self.volume.sync()?;
+                // `home` n'est plus fait ici, en clair puis rendu durable
+                // avant les comptes (relecture de 0.21.3, constat 2) : la
+                // réadmission, que la boucle fait avant de rendre cette
+                // réponse, le fait chiffré, comptes compris, en une seule
+                // validation.
                 recovery(scratch, key)
             }
             Request::Unlock { recovery, secret } => {
@@ -670,6 +784,9 @@ impl<V: Volume> Server<V> {
             .find(|(c, _)| *c == caller)
             .map(|(_, root)| *root)
             .ok_or(Status::Denied)?;
+        if self.unverified.contains(&caller) {
+            return Err(Status::Denied);
+        }
         if !self.deriving {
             return Err(Status::Unsupported);
         }
@@ -686,11 +803,15 @@ impl<V: Volume> Server<V> {
     /// touchés ici ([`Server::adopt`]).
     ///
     /// `home` est fait s'il manque (0.21.3 : un volume coupé entre sa
-    /// construction et la fin de l'activation n'en a pas), sauf sur un
-    /// volume verrouillé, où il serait en clair : le client partagé est
-    /// alors admis sans `home` (client des clés compris, qui peut
-    /// déverrouiller), et la réadmission qui suit le déverrouillage
-    /// ([`Server::take_readmission`]) le fait.
+    /// construction et la fin de l'activation n'en a pas). Sur un volume
+    /// chiffré sans clé ou sans aléa ([`Volume::can_seal`]), aucun dossier
+    /// manquant n'est fait, il le serait en clair (0.21.4) : le client est
+    /// admis sans aucun droit (le client des clés garde ses demandes de
+    /// clés), et la réadmission qui suit le déverrouillage
+    /// ([`Server::readmitted`]) le fait.
+    ///
+    /// Admis, un client n'a de droit sur des données qu'une fois ses
+    /// dossiers vérifiés dans leur compte par [`Server::account`] (0.21.4).
     ///
     /// # Errors
     /// [`GrantError::Root`] si `prive`, `prive/<nom>` ou `home` n'est pas
@@ -698,10 +819,27 @@ impl<V: Volume> Server<V> {
     /// dossier est déjà celui d'un autre appelant, [`GrantError::Full`].
     pub fn admit(&mut self, admission: &Admission<'_>, now: u64) -> Result<(), GrantError> {
         let root = self.volume.root();
-        let dir = self
+        let dir = match self
             .directory(root, PRIVATE_DIR, now)
             .and_then(|parent| self.directory(parent, admission.name, now))
-            .map_err(GrantError::Root)?;
+        {
+            Ok(dir) => dir,
+            // Volume chiffré, sans clé ou sans aléa : son dossier n'est pas
+            // fait (il le serait en clair) ; admis sans aucun droit, son
+            // compte dira pourquoi, et la réadmission le fera (0.21.4).
+            Err(Status::Locked | Status::NoEntropy) => {
+                self.grants.retain(|(c, _)| *c != admission.caller);
+                self.private.retain(|(c, _)| *c != admission.caller);
+                if !self.unverified.contains(&admission.caller) {
+                    self.unverified.push(admission.caller);
+                }
+                if admission.keys {
+                    self.keys = Some(admission.caller);
+                }
+                return Ok(());
+            }
+            Err(status) => return Err(GrantError::Root(status)),
+        };
         if self
             .private
             .iter()
@@ -728,9 +866,16 @@ impl<V: Volume> Server<V> {
             }
             None => self.grants.retain(|(c, _)| *c != admission.caller),
         }
+        // Aucun droit sur des données avant que `account` ait vérifié ses
+        // dossiers dans son compte (relecture de 0.21.3, constats 1 et 2) ;
+        // réadmis au même dossier déjà vérifié, rien ne change.
+        let same = self.private.contains(&(admission.caller, dir));
         self.private
             .retain(|(caller, _)| *caller != admission.caller);
         self.private.push((admission.caller, dir));
+        if !same && !self.unverified.contains(&admission.caller) {
+            self.unverified.push(admission.caller);
+        }
         if admission.keys {
             self.keys = Some(admission.caller);
         }
@@ -742,16 +887,15 @@ impl<V: Volume> Server<V> {
     fn shared_grant(&mut self, root: u64, now: u64) -> Result<Option<Grant>, GrantError> {
         match self.root_grant(SHARED_DIR, true) {
             Err(GrantError::Root(Status::NotFound)) => {
-                if self.volume.key_state() == Ok(KeyState::Locked) {
-                    return Ok(None);
+                match self.directory(root, SHARED_DIR, now) {
+                    // Pas de quoi le faire chiffré : pas de `home`, pas de droit.
+                    Err(Status::Locked | Status::NoEntropy) => Ok(None),
+                    Err(status) => Err(GrantError::Root(status)),
+                    Ok(home) => Ok(Some(Grant {
+                        root: home,
+                        write: true,
+                    })),
                 }
-                let home = self
-                    .directory(root, SHARED_DIR, now)
-                    .map_err(GrantError::Root)?;
-                Ok(Some(Grant {
-                    root: home,
-                    write: true,
-                }))
             }
             grant => grant.map(Some),
         }
@@ -765,7 +909,12 @@ impl<V: Volume> Server<V> {
         match self.volume.lookup(parent, name) {
             Ok((id, Kind::Directory)) => Ok(id),
             Ok(_) => Err(Status::NotADirectory),
-            Err(Status::NotFound) => self.volume.create(parent, name, Kind::Directory, now),
+            // Sur un volume chiffré, rien ne se fait qui ne puisse être
+            // chiffré aussitôt par son compte (0.21.4).
+            Err(Status::NotFound) => {
+                self.volume.can_seal()?;
+                self.volume.create(parent, name, Kind::Directory, now)
+            }
             Err(status) => Err(status),
         }
     }
@@ -840,9 +989,13 @@ impl<V: Volume> Server<V> {
                     objects: sum.objects.saturating_add(a.quota.objects),
                 },
             );
+            // Un dossier absent faute de pouvoir le faire chiffré : la
+            // raison (clé, aléa) plutôt que « absent ».
+            let missing = self.volume.can_seal().err().unwrap_or(Status::NotFound);
             let result = self
                 .root_grant(SHARED_DIR, true)
                 .map_err(|e| match e {
+                    GrantError::Root(Status::NotFound) => missing,
                     GrantError::Root(status) => status,
                     _ => Status::NotFound,
                 })
@@ -851,8 +1004,22 @@ impl<V: Volume> Server<V> {
                     dirs.extend(shared.iter().filter_map(|a| private(self, a.caller)));
                     self.volume.account(&dirs, quota, false, &taken, now)
                 });
-            if let Ok(account) = result {
-                taken.push(account.id);
+            match result {
+                Ok(account) => {
+                    taken.push(account.id);
+                    for a in &shared {
+                        if private(self, a.caller).is_some() {
+                            self.unverified.retain(|c| *c != a.caller);
+                        }
+                    }
+                }
+                Err(_) => {
+                    for a in &shared {
+                        self.withdraw(a, now);
+                    }
+                    let root = self.volume.root();
+                    self.unseal_withdraw(root, SHARED_DIR, now);
+                }
             }
             done.push(Accounted {
                 name: SHARED_DIR,
@@ -862,14 +1029,19 @@ impl<V: Volume> Server<V> {
             });
         }
         for admission in table.iter().filter(|a| a.space == Space::Private) {
+            let missing = self.volume.can_seal().err().unwrap_or(Status::Denied);
             let result = private(self, admission.caller)
-                .ok_or(Status::Denied)
+                .ok_or(missing)
                 .and_then(|dir| {
                     self.volume
                         .account(&[dir], admission.quota, true, &taken, now)
                 });
-            if let Ok(account) = result {
-                taken.push(account.id);
+            match result {
+                Ok(account) => {
+                    taken.push(account.id);
+                    self.unverified.retain(|c| *c != admission.caller);
+                }
+                Err(_) => self.withdraw(admission, now),
             }
             done.push(Accounted {
                 name: admission.name,
@@ -879,6 +1051,47 @@ impl<V: Volume> Server<V> {
             });
         }
         done
+    }
+
+    /// Le compte d'`admission` a échoué : sur un volume chiffré, son
+    /// dossier privé, s'il est vide, est retiré plutôt que validé hors de
+    /// son domaine chiffré (0.21.4) ; il sera refait à la réadmission.
+    fn withdraw(&mut self, admission: &Admission<'_>, now: u64) {
+        let root = self.volume.root();
+        if let Ok((prive, Kind::Directory)) = self.volume.lookup(root, PRIVATE_DIR)
+            && self.unseal_withdraw(prive, admission.name, now)
+        {
+            self.private.retain(|(c, _)| *c != admission.caller);
+            self.grants.retain(|(c, _)| *c != admission.caller);
+        }
+        self.disown(admission.caller);
+    }
+
+    /// `caller` perd tout droit sur des données (compte en échec) :
+    /// plus de droit propre tant qu'un compte ne l'a pas vérifié, ses
+    /// poignées dérivées oubliées (étiquettes à révoquer), ses ouvertures
+    /// fermées (relecture de la 0.21.4, m4).
+    fn disown(&mut self, caller: u64) {
+        if !self.unverified.contains(&caller) {
+            self.unverified.push(caller);
+        }
+        let tags: Vec<u64> = self
+            .derived
+            .iter()
+            .filter(|derived| derived.origin == caller)
+            .map(|derived| derived.tag)
+            .collect();
+        for tag in tags {
+            self.forget(tag);
+        }
+        self.sessions.retain(|session| session.caller != caller);
+    }
+
+    /// Retire le dossier vide `name` de `parent` sur un volume chiffré ;
+    /// dit s'il l'a été. Plein, il reste (et reste sans droit).
+    fn unseal_withdraw(&mut self, parent: u64, name: &[u8], now: u64) -> bool {
+        self.volume.key_state().is_ok_and(|k| k != KeyState::Clear)
+            && self.volume.remove(parent, name, now).is_ok()
     }
 
     /// Valide tout ce qui précède (dossiers faits, fichiers repris) ; rend
@@ -937,11 +1150,17 @@ impl<V: Volume> Server<V> {
         Ok(())
     }
 
-    /// Donne à tout appelant sans droit propre le dossier `path`.
+    /// Donne à tout appelant sans droit propre le dossier `path`. Refusé
+    /// sur un volume chiffré (0.21.4) : sans table, aucun compte ne
+    /// vérifie que `path` est scellé, et tout appelant y écrirait peut-être
+    /// en clair.
     ///
     /// # Errors
-    /// [`GrantError::Root`].
+    /// [`GrantError::Root`] ; `Root(Denied)` sur un volume chiffré.
     pub fn grant_others(&mut self, path: &[u8], write: bool) -> Result<(), GrantError> {
+        if self.volume.key_state().map_err(GrantError::Root)? != KeyState::Clear {
+            return Err(GrantError::Root(Status::Denied));
+        }
         self.others = Some(self.root_grant(path, write)?);
         Ok(())
     }
@@ -950,12 +1169,17 @@ impl<V: Volume> Server<V> {
         // Une étiquette dérivée vaut ce que le service lui a donné, ou rien
         // (jamais le droit des autres appelants).
         if caller & DERIVED != 0 {
+            // Et jamais pour un appelant d'origine sans compte vérifié.
             return self
                 .derived
                 .iter()
                 .find(|derived| derived.tag == caller)
+                .filter(|derived| !self.unverified.contains(&derived.origin))
                 .map(|derived| derived.grant)
                 .ok_or(Status::Denied);
+        }
+        if self.unverified.contains(&caller) {
+            return Err(Status::Denied);
         }
         self.grants
             .iter()
