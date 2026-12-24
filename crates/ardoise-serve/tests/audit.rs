@@ -275,6 +275,59 @@ fn accounting_a_tree_with_twice_named_directories_is_bounded() {
     assert!(reads.get() < 64, "{} lectures", reads.get());
 }
 
+/// Troisième relecture de la 0.21.8, m8 : la mémoire de la reprise est
+/// bornée. La borne abaissée à deux dossiers, un arbre sain de vingt
+/// dossiers est repris en entier, et l'image aux dossiers nommés deux fois
+/// reste refusée, par la borne des pas cette fois, sans épuiser les
+/// lectures.
+#[test]
+fn the_memory_of_an_adoption_is_bounded_and_the_step_bound_still_holds() {
+    let quota = Quota {
+        bytes: 1 << 20,
+        objects: 100,
+    };
+    // Sain, plus large que la mémoire : repris.
+    let wide: Vec<String> = (0..20).map(|i| format!("home/d{i}/f")).collect();
+    let spec: Vec<(&str, &[u8])> = wide.iter().map(|p| (p.as_str(), &b"x"[..])).collect();
+    let device = image(&spec);
+    let home = id_of(&device, b"home");
+    let (volume, _) = limited(device);
+    let mut volume = volume.remembering(2);
+    let account = volume
+        .account(b"home", &[(home, b"home")], quota, false, &[], 5)
+        .unwrap();
+    assert_eq!(account.objects, 41);
+
+    // Forgé, au-delà de la mémoire : le jumeau du douzième niveau n'est
+    // plus reconnu à vue, la borne des pas refuse.
+    const DEPTH: usize = 12;
+    let deep = format!("home/{}", "a/".repeat(DEPTH + 1));
+    let mut device = image(&[(deep.as_str(), b"")]);
+    let mut path = String::from("home");
+    for _ in 0..DEPTH {
+        path.push_str("/a");
+        let dir = id_of(&device, path.as_bytes());
+        forge_entries(&mut device, dir, |entries| {
+            let twin = DirEntry {
+                name: b"b".to_vec(),
+                object: entries[0].object,
+                kind: ObjectKind::Directory,
+            };
+            entries.push(twin);
+        });
+    }
+    let home = id_of(&device, b"home");
+    let (volume, reads) = limited(device);
+    let mut volume = volume.remembering(0);
+    assert_eq!(
+        volume
+            .account(b"home", &[(home, b"home")], quota, false, &[], 5)
+            .map(|_| ()),
+        Err(Status::Corrupted)
+    );
+    assert!(reads.get() < READS, "{} lectures", reads.get());
+}
+
 // ---------------------------------------------------------------- A4
 
 /// A4 : une application dérive sept poignées, ouvre un fichier par chacune

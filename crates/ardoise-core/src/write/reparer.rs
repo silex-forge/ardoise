@@ -82,6 +82,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                         stack.pop();
                         match stack.last() {
                             // Un sous-dossier vidé : retiré par son nom.
+                            // Il est forcément la première entrée de
+                            // `up` : on n'empile jamais que la première,
+                            // et rien n'est retiré de `up` entre-temps.
                             Some(&up) => {
                                 let name = w
                                     .list(up, None, 1, budget)?

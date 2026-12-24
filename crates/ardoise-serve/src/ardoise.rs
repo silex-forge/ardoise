@@ -23,6 +23,8 @@ pub struct ArdoiseVolume<D> {
     fs: FsWriter<D>,
     watch: fn(Activation),
     base: fn() -> Dir,
+    /// Dossiers dont une reprise d'arbre se souvient, au plus.
+    seen_max: usize,
 }
 
 impl<D: BlockDeviceMut> ArdoiseVolume<D> {
@@ -32,7 +34,18 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
             fs,
             watch: |_| {},
             base: Dir::default,
+            seen_max: SEEN_MAX,
         }
+    }
+
+    /// Borne la mémoire des reprises d'arbre à `max` dossiers retenus
+    /// (par défaut 16 384) : au-delà, un dossier rencontré deux fois n'est
+    /// plus reconnu tout de suite, et c'est la borne des pas qui arrête un
+    /// arbre qui n'en est pas un.
+    #[must_use]
+    pub const fn remembering(mut self, max: usize) -> Self {
+        self.seen_max = max;
+        self
     }
 
     /// L'arbre **en clair** que le volume neuf porte dès sa construction,
@@ -149,7 +162,7 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
                     if seen.contains(&entry.object) {
                         return Err(Status::Corrupted);
                     }
-                    if seen.len() < SEEN_MAX {
+                    if seen.len() < self.seen_max {
                         seen.insert(entry.object);
                     }
                     stack.push((entry.object, Vec::new()));
