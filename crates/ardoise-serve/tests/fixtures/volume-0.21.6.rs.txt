@@ -1,0 +1,167 @@
+//! Les clés au service (0.19.0) : seul le client des clés de la table
+//! (`+cles`) active, déverrouille, change la phrase et tourne la clé
+//! maîtresse ; activer reformate et l'admission se refait ; un volume
+//! chiffré et verrouillé sert ce qui est en clair et refuse le reste.
+//! Phrases d'essai publiques, aléa fixé.
+
+// Code de test : paniquer est sa façon d'échouer.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ardoise_core::{
+    BuildOptions, EntropySource, FsWriter, MemDevice, RandomError, WriteOptions, build,
+};
+use ardoise_proto::{KeyState, RECOVERY_LEN, Status};
+use ardoise_serve::{ArdoiseVolume, DERIVED, Server, TableError, parse_table};
+use common::*;
+
+const TABLE: &[u8] = b"9:bureau:partage+cles:1M/64;14:reseau:prive:64K/16";
+const BUREAU: u64 = 9;
+const RESEAU: u64 = 14;
+const PHRASE: &[u8] = b"phrase d'essai du service";
+const OTHER: &[u8] = b"seconde phrase d'essai";
+
+/// SplitMix64 à graine fixée.
+struct Fixed(u64);
+
+impl EntropySource for Fixed {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        for chunk in out.chunks_mut(8) {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+fn serve(device: MemDevice, seed: u64) -> Shared {
+    let mut w = FsWriter::mount(device, WriteOptions::default()).unwrap();
+    w.set_entropy(Box::new(Fixed(seed))).unwrap();
+    let server = Rc::new(RefCell::new(Server::new(ArdoiseVolume::new(w))));
+    admit(&server);
+    server
+}
+
+/// Ce que fait `ardoised` au démarrage, et après un reformatage.
+fn admit(server: &Shared) {
+    let table = parse_table(TABLE).unwrap();
+    let mut s = server.borrow_mut();
+    s.allow_derive();
+    for admission in &table {
+        s.admit(admission, 5).unwrap();
+    }
+    for accounted in s.account(&table, 5) {
+        accounted.result.unwrap();
+    }
+    s.commit().unwrap();
+}
+
+fn blank() -> MemDevice {
+    let mut device = MemDevice::new(1024);
+    let opts = BuildOptions {
+        total_blocks: 1024,
+        uuid: [3; 16],
+        time: 1,
+        reserved_blocks: None,
+    };
+    // Comme le volume neuf d'`ardoised` : `home` et un fichier d'accueil.
+    build(
+        &mut device,
+        &tree(&[("home/Bienvenue.txt", b"bonjour")]),
+        &opts,
+    )
+    .unwrap();
+    device
+}
+
+fn device(server: Shared) -> MemDevice {
+    Rc::try_unwrap(server)
+        .ok()
+        .unwrap()
+        .into_inner()
+        .into_volume()
+        .into_writer()
+        .into_device()
+}
+
+fn write(c: &mut Client<Loop>, path: &[u8], data: &[u8]) {
+    let h = c.open(path, NEW).unwrap().handle;
+    c.write(h, 0, data).unwrap();
+    c.close(h).unwrap();
+    c.sync().unwrap();
+}
+
+/// Active : le volume est reformaté, l'admission refaite.
+fn activated() -> (Shared, [u8; RECOVERY_LEN]) {
+    let server = serve(blank(), 1);
+    let key = client(&server, BUREAU).activate(PHRASE).unwrap();
+    assert!(server.borrow_mut().take_reformatted());
+    admit(&server);
+    (server, key)
+}
+
+use ardoise_proto::Client;
+
+
+const FOUR: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:partage:1M/64;\
+14:reseau:prive:64K/16;15:reglages:prive:64K/16";
+const EXPLORATEUR: u64 = 10;
+const REGLAGES: u64 = 15;
+
+fn admit_four(server: &Shared) {
+    let table = parse_table(FOUR).unwrap();
+    let mut s = server.borrow_mut();
+    s.allow_derive();
+    for admission in &table {
+        s.admit(admission, 5).unwrap();
+    }
+    for accounted in s.account(&table, 5) {
+        accounted.result.unwrap();
+    }
+    s.commit().unwrap();
+}
+
+/// Écrit l'image d'un volume tel que le fait le code de ce commit : activé,
+/// quatre dossiers privés, un secret dans chacun, `home` non vide.
+#[test]
+fn write_the_image() {
+    let mut w = FsWriter::mount(blank(), WriteOptions::default()).unwrap();
+    w.set_entropy(Box::new(Fixed(1))).unwrap();
+    let server: Shared = Rc::new(RefCell::new(Server::new(ArdoiseVolume::new(w))));
+    admit_four(&server);
+    client(&server, BUREAU).activate(PHRASE).unwrap();
+    assert!(server.borrow_mut().take_reformatted());
+    admit_four(&server);
+    write(&mut client(&server, BUREAU), b"Bienvenue.txt", b"bonjour");
+    write(&mut client(&server, RESEAU), b"secret", b"de reseau");
+    write(&mut client(&server, REGLAGES), b"secret", b"de reglages");
+    for caller in [BUREAU, EXPLORATEUR] {
+        let tag = client(&server, caller).private(true).unwrap();
+        write(&mut client(&server, tag), b"secret", b"du client partage");
+    }
+    let bytes = device(server).to_bytes();
+    let mut out = Vec::new();
+    out.extend_from_slice(&((bytes.len() / 4096) as u32).to_le_bytes());
+    for (i, block) in bytes.chunks(4096).enumerate() {
+        if block.iter().any(|&b| b != 0) {
+            out.extend_from_slice(&(i as u32).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+    }
+    std::fs::write(std::env::var("IMAGE_OUT").unwrap(), out).unwrap();
+}

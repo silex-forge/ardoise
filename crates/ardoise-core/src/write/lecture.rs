@@ -143,8 +143,24 @@ impl<D: BlockDevice> FsWriter<D> {
         Ok(())
     }
 
-    /// L'entrée stockée du nom clair `name` dans `dir`, s'il y est.
+    /// L'entrée stockée du nom clair `name` dans `dir`, s'il y est,
+    /// confrontée à l'objet qu'elle désigne.
     pub(crate) fn find_stored(
+        &self,
+        dir: u64,
+        name: &[u8],
+        budget: &mut Budget,
+    ) -> Result<Option<DirEntry>, Error> {
+        let found = self.find_raw(dir, name, budget)?;
+        if let Some(e) = &found {
+            self.vouch(dir, core::slice::from_ref(e), budget)?;
+        }
+        Ok(found)
+    }
+
+    /// L'entrée stockée de `name` dans `dir`, telle qu'elle est : rien
+    /// n'est exigé de l'objet désigné (pour [`FsWriter::detach`]).
+    pub(crate) fn find_raw(
         &self,
         dir: u64,
         name: &[u8],
@@ -160,9 +176,6 @@ impl<D: BlockDevice> FsWriter<D> {
                 .into_iter()
                 .find(|e| e.name == name),
         };
-        if let Some(e) = &found {
-            self.vouch(dir, core::slice::from_ref(e), budget)?;
-        }
         Ok(found)
     }
 

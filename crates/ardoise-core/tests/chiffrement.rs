@@ -291,7 +291,7 @@ fn rotation_reseals_everything_in_one_generation() {
         v.w.domains()
             .iter()
             .filter(|d| d.encrypted())
-            .all(|d| d.key_version == 2)
+            .all(|d| d.key_version == (ardoise_core::BOUND_KEY_VERSION | 2))
     );
     let mut fs = reopen(v.w);
     assert!(check(&fs, &CheckLimits::default()).errors.is_empty());

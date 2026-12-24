@@ -226,7 +226,7 @@ fn accounting_a_tree_where_a_directory_contains_itself_ends() {
     };
     assert_eq!(
         volume
-            .account(0, &[(home, b"home")], quota, false, &[], 5)
+            .account(b"home", &[(home, b"home")], quota, false, &[], 5)
             .map(|_| ()),
         Err(Status::Corrupted)
     );
@@ -264,11 +264,15 @@ fn accounting_a_tree_with_twice_named_directories_is_bounded() {
     };
     assert_eq!(
         volume
-            .account(0, &[(home, b"home")], quota, false, &[], 5)
+            .account(b"home", &[(home, b"home")], quota, false, &[], 5)
             .map(|_| ()),
         Err(Status::Corrupted)
     );
     assert!(reads.get() < READS, "{} lectures", reads.get());
+    // Refusé au premier dossier nommé deux fois, pas à la borne (relecture
+    // de la 0.21.7, m7) : quelques lectures, quelle que soit la taille du
+    // volume.
+    assert!(reads.get() < 64, "{} lectures", reads.get());
 }
 
 // ---------------------------------------------------------------- A4

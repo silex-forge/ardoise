@@ -764,6 +764,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             written: 0,
             budget: Budget::new(u64::MAX),
         };
+        // Dernier point avant l'écriture (relecture de la 0.21.7, m5) :
+        // rien ne se valide dont le chiffrement contredit le domaine — un
+        // fichier sans nonce d'un domaine qui chiffre partirait en clair.
+        // Aucun chemin n'y mène aujourd'hui (`edit` le refuse avant).
+        for o in self.dirty.values().filter(|o| !o.removed) {
+            self.cipher_agrees(&o.node)?;
+        }
         // Adresses des données neuves, donc blocs comptés définitifs : un
         // fichier coupé par la fragmentation compte ses nœuds d'arbre en
         // plus, portés à l'usage de son domaine, dans sa limite.

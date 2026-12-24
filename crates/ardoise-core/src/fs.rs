@@ -528,19 +528,26 @@ impl<D: BlockDevice> Filesystem<D> {
             return Ok(0);
         };
         let end = offset.saturating_add(len as u64);
-        // Un fichier en clair dans un domaine dont le trousseau tient la
-        // clé : falsifié hors ligne (constat A1), rien n'en est rendu.
-        // Verrouillé, le lecteur seul ne connaît pas les domaines : la
-        // règle complète est celle de l'écrivain, qui tient leur table.
+        // Un fichier en clair dans un domaine qui chiffre : falsifié hors
+        // ligne (constat A1), rien n'en est rendu. Déverrouillé, le
+        // trousseau dit quels domaines chiffrent ; verrouillé, c'est la
+        // table des domaines, relue (relecture de la 0.21.7, m5) — sur un
+        // volume chiffré seulement, et pour un fichier sans nonce.
         if node.kind == ObjectKind::File
             && node.id >= FIRST_USER_OBJECT
             && node.object_nonce.is_none()
-            && self
-                .keys
-                .as_ref()
-                .is_some_and(|k| k.has_domain(node.domain))
+            && self.sb.encrypted()
         {
-            return Err(corrupt(0, node.id)(FormatError::CipherMismatch));
+            let encrypts = match &self.keys {
+                Some(k) => k.has_domain(node.domain),
+                None => usize::try_from(node.domain)
+                    .ok()
+                    .and_then(|i| self.load_domains().ok()?.get(i).copied())
+                    .is_some_and(|d| d.encrypted()),
+            };
+            if encrypts {
+                return Err(corrupt(0, node.id)(FormatError::CipherMismatch));
+            }
         }
         // Scellé et sans clé : refusé avant toute lecture, quel que soit
         // le rangement (liste ou arbre).

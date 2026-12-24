@@ -200,6 +200,20 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         })
     }
 
+    /// Le nonce qui lie `dir` à `label` : valeur publique, que chacun
+    /// recalcule (les essais s'en servent pour jouer l'attaquant qui
+    /// l'écrit lui-même).
+    ///
+    /// # Errors
+    /// [`Error::InvalidName`] (nom vide).
+    pub fn bound_nonce(
+        &self,
+        dir: u64,
+        label: &[u8],
+    ) -> Result<[u8; ardoise_format::OBJECT_NONCE_LEN], Error> {
+        crypt::bound_nonce(&self.fs.sb.uuid, dir, label)
+    }
+
     /// Le dossier `dir` est-il lié à `label` ([`FsWriter::bind_names`]),
     /// modifications en attente comprises ? Se lit sans clé. Un nonce
     /// réécrit hors ligne pour répondre oui ne donne rien : les noms du
@@ -219,6 +233,29 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             None => self.fs.node(dir, budget)?.object_nonce,
         };
         Ok(nonce == Some(crypt::bound_nonce(&self.fs.sb.uuid, dir, label)?))
+    }
+
+    /// Les comptes de ce volume sont-ils tous liés (0.21.8) ? Vrai d'un
+    /// volume activé depuis la 0.21.8 : la version de sa clé maîtresse
+    /// porte [`crypt::BOUND_KEY_VERSION`]. Verrouillé, la réponse est lue
+    /// de la table des clés telle qu'elle est ; déverrouillé, elle est
+    /// authentifiée (la version est liée à chaque emplacement ouvert).
+    ///
+    /// # Errors
+    /// Table des clés illisible.
+    pub fn accounts_bound(&self) -> Result<bool, Error> {
+        let version = self.fs.key_table()?.and_then(|t| t.version());
+        Ok(version.is_some_and(|v| v & crypt::BOUND_KEY_VERSION != 0))
+    }
+
+    /// Le propriétaire du compte de `name`, pour le champ `application`
+    /// de son domaine ([`FsWriter::create_encrypted_domain`]) : tiré du
+    /// nom, jamais zéro.
+    ///
+    /// # Errors
+    /// [`Error::InvalidName`] (nom vide).
+    pub fn owner_id(&self, name: &[u8]) -> Result<u64, Error> {
+        crypt::owner_id(&self.fs.sb.uuid, name)
     }
 
     /// Peut-on faire ici un objet chiffré (0.21.4) ? Toujours sur un volume
@@ -348,7 +385,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             recovery,
             table,
         } = fresh;
-        let version = 1;
+        let version = crypt::FIRST_KEY_VERSION;
         let r = self.put_table(&table, true).and_then(|()| {
             self.incompat = INCOMPAT_ENCRYPTION;
             self.sync()
@@ -745,7 +782,14 @@ impl Fresh {
     fn draw(uuid: &[u8; 16], phrase: &[u8], rng: &mut Rng) -> Result<Self, Error> {
         let vmk = new_vmk(rng)?;
         let recovery = Key32::random(rng).map_err(|_| Error::NoEntropy)?;
-        let table = table_for(uuid, 1, &vmk, phrase, recovery.expose(), rng)?;
+        let table = table_for(
+            uuid,
+            crypt::FIRST_KEY_VERSION,
+            &vmk,
+            phrase,
+            recovery.expose(),
+            rng,
+        )?;
         Ok(Self {
             vmk,
             recovery,

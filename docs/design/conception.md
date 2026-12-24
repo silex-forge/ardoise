@@ -476,7 +476,7 @@ Enregistrement de domaine (128 octets) :
 | 32 | genre | 0 système, 1 `config`, 2 `cache`, 3 `data`, 4 `user` |
 | 33 | chiffrement | 0 = aucun ; 1 = XChaCha20-Poly1305 (0.19.0, 5.13), jamais pour le domaine 0 ; autre : refusé |
 | 34..36 | réservé | 0 |
-| 36..40 | version de clé | 0 en clair ; celle de la clé maîtresse pour un domaine chiffré, égale à celle des emplacements de la table des clés (5.13) |
+| 36..40 | version de clé | 0 en clair ; celle de la clé maîtresse pour un domaine chiffré, égale à celle des emplacements de la table des clés (5.13) ; son bit 31 dit, depuis la 0.21.8, que les comptes du volume sont liés à leur client (la première version d'un volume activé depuis est `0x8000_0001`, `1` avant) |
 | 40..48 | limite d'objets (0.18.0) | fichiers et dossiers ; `u64::MAX` = sans limite ; 0 pour le système |
 | 48..56 | objets (0.18.0) | fichiers et dossiers du domaine ; ≤ limite d'objets ; 0 pour le système, qui ne compte pas les siens |
 | 56..128 | réservé | 0 |

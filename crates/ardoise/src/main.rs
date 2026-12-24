@@ -111,6 +111,7 @@ fn main() -> ExitCode {
         Some("mkdir") => mkdir(rest),
         Some("put") => put(rest),
         Some("rm") => rm(rest),
+        Some("detache") => detach(rest),
         Some("scrub") => scrub(rest),
         Some("--version") => say(
             &mut io::stdout().lock(),
@@ -137,6 +138,9 @@ const USAGE: &str = "usage :
   ardoise mkdir <image> <chemin>
   ardoise put <image> <fichier de l'hôte> <chemin>
   ardoise rm <image> <chemin>     (fichier ou dossier vide)
+  ardoise detache <image> <chemin> [--phrase | --secours]
+               (retire la seule entrée, sans toucher l'objet : pour une entrée
+                que rm refuse comme corrompue ; l'objet reste, check le dit)
   ardoise scrub <image>     (sortie : 0 sain, 1 erreurs trouvées, 2 erreur)";
 
 fn describe(e: Error) -> String {
@@ -690,6 +694,35 @@ fn rm(args: &[String]) -> Result<ExitCode, String> {
     w.remove(dir, name, &mut Budget::new(COMMAND_BUDGET))
         .map_err(|e| format!("{path} : {}", describe(e)))?;
     commit(&mut w, format_args!("supprimé"))
+}
+
+/// Retire la seule entrée `chemin`, sans rien exiger de l'objet qu'elle
+/// désigne ni le toucher (relecture de la 0.21.7, m4) : une entrée
+/// falsifiée hors ligne fait refuser `rm`, `put` et `mkdir` sur ce nom.
+fn detach(args: &[String]) -> Result<ExitCode, String> {
+    let (Some(image), Some(path)) = (args.first(), args.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let mut w = writer(image)?;
+    if let Some(flag) = args.get(2) {
+        let line = secret_line()?;
+        match flag.as_str() {
+            "--phrase" => w.unlock(Secret::Passphrase(&line)),
+            "--secours" => {
+                let key = parse_recovery(&line).ok_or("clé de secours illisible")?;
+                w.unlock(Secret::Recovery(&key))
+            }
+            _ => return Err(format!("option inconnue : {flag}")),
+        }
+        .map_err(describe)?;
+    }
+    let (dir, name) = parent(&w, path)?;
+    w.detach(dir, name, &mut Budget::new(COMMAND_BUDGET))
+        .map_err(|e| format!("{path} : {}", describe(e)))?;
+    commit(
+        &mut w,
+        format_args!("entrée retirée (l'objet désigné reste : `ardoise check` le dira)"),
+    )
 }
 
 /// Nom sous lequel `put` écrit avant de renommer : le fichier n'apparaît

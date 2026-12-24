@@ -1333,6 +1333,24 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         Ok(())
     }
 
+    /// Retire de `dir` la seule entrée `name`, **sans toucher l'objet
+    /// qu'elle désigne** et sans rien exiger de lui (0.21.8). C'est l'outil
+    /// de réparation d'une entrée que la lecture refuse (objet falsifié
+    /// hors ligne, d'un autre parent, d'un autre genre) : ni la
+    /// suppression ni le remplacement ordinaires n'en viennent à bout,
+    /// puisqu'ils la refusent aussi. L'objet, s'il existe et que plus
+    /// rien ne le nomme, reste compté à son domaine et `check` le dit
+    /// orphelin. Hors ligne seulement : le service ne l'offre à personne.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`], [`Error::Locked`] (noms scellés, sans clé)…
+    pub fn detach(&mut self, dir: u64, name: &[u8], budget: &mut Budget) -> Result<(), Error> {
+        self.atomically(|w| {
+            let e = w.find_raw(dir, name, budget)?.ok_or(Error::NotFound)?;
+            w.dir_set(dir, &e.name, None, budget).map(|_| ())
+        })
+    }
+
     fn rename_raw(
         &mut self,
         from: (u64, &[u8]),

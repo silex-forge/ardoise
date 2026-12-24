@@ -257,7 +257,7 @@ pub trait Volume {
     /// [`Status::Unsupported`], ou le refus du volume.
     fn account(
         &mut self,
-        owner: u64,
+        owner: &[u8],
         dirs: &[(u64, &[u8])],
         quota: Quota,
         guard: bool,
@@ -266,6 +266,15 @@ pub trait Volume {
     ) -> Result<Account, Status> {
         let _ = (owner, dirs, quota, guard, taken, now);
         Err(Status::Unsupported)
+    }
+
+    /// `dir` peut-il entrer dans le compte dont `first` est le premier
+    /// dossier ? Faux pour le dossier plein et scellé d'un autre compte
+    /// (un client passé d'un espace à l'autre) : ce client seul est écarté,
+    /// pas le compte entier (relecture de la 0.21.8, n2).
+    fn enters(&mut self, first: u64, dir: u64, taken: &[u32]) -> bool {
+        let _ = (first, dir, taken);
+        true
     }
 
     /// L'état du chiffrement ; un volume qui ne chiffre pas est en clair.
@@ -428,11 +437,6 @@ pub fn derive_epoch(revoked: bool, clock: Option<u64>, random: Option<u64>) -> O
     }
     clock.filter(known).or_else(|| random.filter(known))
 }
-
-/// À qui est le compte commun de `home` ([`Volume::account`]) ; le compte
-/// gardé d'un client `prive` est à son appelant (son rang plus un : jamais
-/// zéro, qui dit « compte d'avant la 0.21.8, lié à personne »).
-pub const COMMON_OWNER: u64 = u64::MAX;
 
 /// Une poignée dérivée vivante.
 #[derive(Clone, Copy, Debug)]
@@ -1063,6 +1067,7 @@ impl<V: Volume> Server<V> {
             // Un dossier absent faute de pouvoir le faire chiffré : la
             // raison (clé, aléa) plutôt que « absent ».
             let missing = self.volume.can_seal().err().unwrap_or(Status::NotFound);
+            let mut strangers = Vec::new();
             let result = self
                 .root_grant(SHARED_DIR, true)
                 .map_err(|e| match e {
@@ -1072,19 +1077,28 @@ impl<V: Volume> Server<V> {
                 })
                 .and_then(|home| {
                     let mut dirs = alloc::vec![(home.root, SHARED_DIR)];
-                    dirs.extend(
-                        shared
-                            .iter()
-                            .filter_map(|a| private(self, a.caller).map(|dir| (dir, a.name))),
-                    );
+                    for a in &shared {
+                        let Some(dir) = private(self, a.caller) else {
+                            continue;
+                        };
+                        if self.volume.enters(home.root, dir, &taken) {
+                            dirs.push((dir, a.name));
+                        } else {
+                            // Le dossier plein d'un autre compte : ce
+                            // client seul perd ses droits.
+                            strangers.push(a.caller);
+                        }
+                    }
                     self.volume
-                        .account(COMMON_OWNER, &dirs, quota, false, &taken, now)
+                        .account(SHARED_DIR, &dirs, quota, false, &taken, now)
                 });
             match result {
                 Ok(account) => {
                     taken.push(account.id);
                     for a in &shared {
-                        if private(self, a.caller).is_some() {
+                        if strangers.contains(&a.caller) {
+                            self.withdraw(a, now);
+                        } else if private(self, a.caller).is_some() {
                             self.unverified.retain(|c| *c != a.caller);
                         }
                     }
@@ -1110,7 +1124,7 @@ impl<V: Volume> Server<V> {
                 .ok_or(missing)
                 .and_then(|dir| {
                     self.volume.account(
-                        admission.caller.saturating_add(1),
+                        admission.name,
                         &[(dir, admission.name)],
                         admission.quota,
                         true,

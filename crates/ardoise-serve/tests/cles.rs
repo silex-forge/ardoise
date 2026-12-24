@@ -436,7 +436,12 @@ type Accounts = Vec<(String, Result<(), Status>)>;
 /// L'admission d'`ardoised`, table `FOUR` ; rend le résultat de chaque
 /// compte, par nom.
 fn admit_four(server: &Shared) -> Accounts {
-    let table = parse_table(FOUR).unwrap();
+    admit_table(server, FOUR)
+}
+
+/// L'admission d'`ardoised` sous la table `table`.
+fn admit_table(server: &Shared, table: &[u8]) -> Accounts {
+    let table = parse_table(table).unwrap();
     let mut s = server.borrow_mut();
     s.allow_derive(0);
     for admission in &table {
@@ -500,14 +505,27 @@ fn swap_private(dev: &mut MemDevice, a: &[u8], b: &[u8]) {
 /// Redémarre sur `dev`, déverrouille, refait l'admission : le résultat de
 /// chaque compte, et le serveur.
 fn restarted(dev: MemDevice) -> (Shared, Accounts) {
-    let server = four(dev, 5);
+    restarted_under(dev, FOUR)
+}
+
+/// [`restarted`] sous une autre table de clients.
+fn restarted_under(dev: MemDevice, table: &[u8]) -> (Shared, Accounts) {
     // Les comptes se font au démarrage, verrouillé : les liens se
     // vérifient sans clé, et la réponse ne change pas une fois ouvert.
-    let locked = admit_four(&server);
-    client(&server, BUREAU).unlock(false, PHRASE).unwrap();
-    let results = admit_four(&server);
+    let (server, locked, results) = restarted_twice(dev, table);
     assert_eq!(locked, results);
     (server, results)
+}
+
+/// Redémarre sur `dev` : les comptes de l'admission faite verrouillé, puis
+/// ceux de la réadmission une fois déverrouillé (un compte refusé dont le
+/// dossier est vide est retiré puis refait, neuf).
+fn restarted_twice(dev: MemDevice, table: &[u8]) -> (Shared, Accounts, Accounts) {
+    let server = four(dev, 5);
+    let locked = admit_table(&server, table);
+    client(&server, BUREAU).unlock(false, PHRASE).unwrap();
+    let results = admit_table(&server, table);
+    (server, locked, results)
 }
 
 fn result_of(results: &[(String, Result<(), Status>)], name: &str) -> Result<(), Status> {
@@ -569,47 +587,371 @@ fn swapping_two_private_folders_of_the_shared_account_offline_is_refused() {
 fn swapping_a_guarded_folder_with_one_of_the_shared_account_is_refused() {
     let mut dev = four_private_folders();
     swap_private(&mut dev, b"reseau", b"explorateur");
-    let (_, results) = restarted(dev);
-    assert_eq!(result_of(&results, "reseau"), Err(Status::Corrupted));
-    // Le compte commun trouve le dossier de `reseau` dans un autre
-    // domaine et ne l'en sort pas (M2) : refusé avant même le lien.
-    assert_eq!(result_of(&results, "home"), Err(Status::InvalidMove));
+    let (server, results) = restarted(dev);
+    // Sous le nom de `reseau`, un dossier plein du compte commun : jugé
+    // avant de rien écrire, il n'entre pas dans un compte gardé.
+    assert_eq!(result_of(&results, "reseau"), Err(Status::InvalidMove));
+    // Le compte commun trouve sous le nom d'`explorateur` un dossier plein
+    // d'un autre domaine et ne l'en sort pas (M2) : ce client seul est
+    // écarté (relecture de la 0.21.8, n2), `home` reste servi.
+    assert_eq!(result_of(&results, "home"), Ok(()));
+    assert!(client(&server, EXPLORATEUR).private(false).is_err());
+    unreadable(&server, EXPLORATEUR, b"Bienvenue.txt");
+    unreadable(&server, RESEAU, b"secret");
+    assert_eq!(
+        shared_secret(&server, BUREAU).unwrap(),
+        b"du client partage"
+    );
 }
 
-/// Un compte d'avant la 0.21.8 (propriétaire zéro, dossier au nonce tiré de
-/// l'aléa, déjà plein) n'est lié à personne : il est servi comme avant,
-/// sans migration, et son client retrouve ses fichiers.
-#[test]
-fn an_account_from_before_is_served_unbound() {
-    use ardoise_format::{DomainKind, OBJ_ROOT, ObjectKind};
+/// L'objet du dossier privé `name`, et son domaine.
+fn private_dir(dev: &MemDevice, name: &[u8]) -> (u64, u32) {
+    let fs = ardoise_core::Filesystem::mount(dev.clone()).unwrap();
     let budget = &mut ardoise_core::Budget::new(1 << 16);
-    let mut w = FsWriter::mount(blank(), WriteOptions::default()).unwrap();
-    w.set_entropy(Box::new(Fixed(2))).unwrap();
-    w.activate(PHRASE).unwrap();
-    let prive = w
-        .create(OBJ_ROOT, b"prive", ObjectKind::Directory, budget)
-        .unwrap();
-    let reseau = w
-        .create(prive, b"reseau", ObjectKind::Directory, budget)
-        .unwrap();
-    let old = w
-        .create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config)
-        .unwrap();
-    w.set_domain(reseau, old, budget).unwrap();
-    let file = w
-        .create(reseau, b".reseau", ObjectKind::File, budget)
-        .unwrap();
-    w.write_at(file, 0, b"maison:essai", budget).unwrap();
-    w.sync().unwrap();
-    assert!(!w.names_bound(reseau, b"reseau", budget).unwrap());
+    let path = [b"prive/".as_slice(), name].concat();
+    let (dir, _) = fs.resolve(&path, budget).unwrap();
+    (dir, forge::node(dev, dir).domain)
+}
 
-    let server = four(w.into_device(), 5);
+fn unreadable(server: &Shared, caller: u64, path: &[u8]) {
+    assert!(
+        client(server, caller)
+            .open(path, ardoise_proto::OpenFlags::READ)
+            .is_err(),
+        "{caller} lit {}",
+        String::from_utf8_lossy(path)
+    );
+}
+
+/// Les noms du dossier que sert la poignée `tag`.
+fn listing(server: &Shared, tag: u64) -> Result<Vec<Vec<u8>>, ()> {
+    let mut c = client(server, tag);
+    let dir = c
+        .open(b"", ardoise_proto::OpenFlags::DIRECTORY)
+        .map_err(|_| ())?
+        .handle;
+    let mut out = Vec::new();
+    let mut name = [0; 255];
+    let mut after = Vec::new();
+    while let Some(entry) = c.next_entry(dir, &after, &mut name).map_err(|_| ())? {
+        after = name[..entry.len].to_vec();
+        out.push(after.clone());
+    }
+    Ok(out)
+}
+
+/// Le secret du dossier privé d'un client `partage`.
+fn shared_secret(server: &Shared, caller: u64) -> Result<Vec<u8>, ()> {
+    let tag = client(server, caller).private(false).map_err(|_| ())?;
+    let mut c = client(server, tag);
+    let opened = c
+        .open(b"secret", ardoise_proto::OpenFlags::READ)
+        .map_err(|_| ())?;
+    let mut buf = vec![0; 64];
+    let n = c.read(opened.handle, 0, &mut buf).map_err(|_| ())?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+/// Relecture de la 0.21.8, N1 : le propriétaire d'un compte vient du **nom**
+/// du client, pas de son rang dans le manifeste, qui bouge d'une version du
+/// système à l'autre. Même volume, un service ajouté avant, des rangs
+/// décalés, un ordre changé : chacun retrouve son compte et son secret.
+#[test]
+fn accounts_follow_the_names_when_the_manifest_is_reordered() {
+    const MOVED: &[u8] = b"16:reglages:prive:64K/16;3:horloge:prive:64K/16;\
+9:bureau:partage+cles:1M/64;11:explorateur:partage:1M/64;15:reseau:prive:64K/16";
+    // Verrouillé, le dossier du client neuf ne peut pas être fait scellé :
+    // seul son compte attend la clé.
+    let (server, locked, results) = restarted_twice(four_private_folders(), MOVED);
+    for (name, result) in &locked {
+        assert_eq!(result.is_ok(), name != "horloge", "{name}");
+    }
+    for (name, result) in &results {
+        assert_eq!(*result, Ok(()), "{name}");
+    }
+    assert_eq!(content(&mut client(&server, 15), b"secret"), b"de reseau");
+    assert_eq!(content(&mut client(&server, 16), b"secret"), b"de reglages");
+    assert_eq!(shared_secret(&server, 11).unwrap(), b"du client partage");
+    assert_eq!(
+        shared_secret(&server, BUREAU).unwrap(),
+        b"du client partage"
+    );
+}
+
+/// Relecture de la 0.21.8, N2 : hors ligne, le propriétaire de deux comptes
+/// gardés est remis à zéro et leurs dossiers sont vidés, pour en faire des
+/// « comptes d'avant » que plus rien ne lie (l'échange de M1 passerait à la
+/// visite suivante). Le volume sait, par la version de sa clé maîtresse,
+/// que ses comptes sont liés : un compte chiffré sans propriétaire y est
+/// refusé.
+#[test]
+fn a_bound_account_is_not_downgraded_to_an_account_from_before() {
+    let mut dev = four_private_folders();
+    let (reseau, d1) = private_dir(&dev, b"reseau");
+    let (reglages, d2) = private_dir(&dev, b"reglages");
+    forge::forge_domains(&mut dev, |list| {
+        list[d1 as usize].application = 0;
+        list[d2 as usize].application = 0;
+    });
+    forge::forge_empty(&mut dev, reseau);
+    forge::forge_empty(&mut dev, reglages);
+    let (server, locked, results) = restarted_twice(dev, FOUR);
+    assert_eq!(result_of(&locked, "reseau"), Err(Status::Corrupted));
+    assert_eq!(result_of(&locked, "reglages"), Err(Status::Corrupted));
+    // Refusés, et vides : les deux dossiers sont retirés, puis refaits à
+    // la réadmission dans des comptes **neufs et liés** (une suppression,
+    // non couverte ; pas un compte d'avant).
+    assert_eq!(result_of(&results, "reseau"), Ok(()));
+    assert_eq!(result_of(&results, "reglages"), Ok(()));
+    write(&mut client(&server, RESEAU), b"secret", b"ressaisi");
+    write(&mut client(&server, REGLAGES), b"secret", b"autre");
+    let mut dev = device(server);
+    let list = forge::domains(&dev);
+    for name in [b"reseau".as_slice(), b"reglages"] {
+        let (_, domain) = private_dir(&dev, name);
+        assert_ne!(list[domain as usize].application, 0);
+    }
+    // La seconde visite : l'échange de M1 est refusé comme sur un volume
+    // jamais touché.
+    swap_private(&mut dev, b"reseau", b"reglages");
+    let (server, results) = restarted(dev);
+    assert_eq!(result_of(&results, "reseau"), Err(Status::Corrupted));
+    assert_eq!(result_of(&results, "reglages"), Err(Status::Corrupted));
+    unreadable(&server, RESEAU, b"secret");
+    unreadable(&server, REGLAGES, b"secret");
+}
+
+/// N2, la marque elle-même : la version de la clé maîtresse est liée à
+/// chaque emplacement de la table des clés. La réécrire hors ligne pour
+/// faire passer le volume pour un volume d'avant (avec les propriétaires
+/// remis à zéro) donne un volume que ni la phrase ni rien n'ouvre : aucun
+/// secret n'y sera jamais écrit.
+#[test]
+fn the_mark_of_bound_accounts_cannot_be_removed_offline() {
+    let mut dev = four_private_folders();
+    let (reseau, d1) = private_dir(&dev, b"reseau");
+    forge::forge_keys(&mut dev, |table| {
+        for slot in table.slots.iter_mut().flatten() {
+            slot.version &= !ardoise_core::BOUND_KEY_VERSION;
+        }
+    });
+    forge::forge_domains(&mut dev, |list| {
+        for d in list.iter_mut().filter(|d| d.encrypted()) {
+            d.key_version &= !ardoise_core::BOUND_KEY_VERSION;
+        }
+        list[d1 as usize].application = 0;
+    });
+    forge::forge_empty(&mut dev, reseau);
+    let server = four(dev, 5);
     admit_four(&server);
-    client(&server, BUREAU).unlock(false, PHRASE).unwrap();
-    let results = admit_four(&server);
+    assert!(client(&server, BUREAU).unlock(false, PHRASE).is_err());
+    assert!(client(&server, RESEAU).open(b"secret", NEW).is_err());
+}
+
+/// Relecture de la 0.21.8, n1 : le nonce lié est public, l'attaquant peut
+/// l'écrire lui-même. Deux dossiers du compte commun (même domaine, même
+/// clé) sont échangés **et** chacun reçoit le nonce attendu pour l'autre
+/// nom : le compte est accepté, mais les noms, scellés sous l'ancien nonce,
+/// ne s'ouvrent plus. Personne ne lit le secret de l'autre.
+#[test]
+fn a_swap_with_the_expected_nonce_rewritten_opens_no_name() {
+    let mut dev = four_private_folders();
+    let (bureau, _) = private_dir(&dev, b"bureau");
+    let (explorateur, _) = private_dir(&dev, b"explorateur");
+    let w = FsWriter::mount(dev.clone(), WriteOptions::default()).unwrap();
+    let to_explorateur = w.bound_nonce(bureau, b"explorateur").unwrap();
+    let to_bureau = w.bound_nonce(explorateur, b"bureau").unwrap();
+    drop(w);
+    swap_private(&mut dev, b"bureau", b"explorateur");
+    forge::forge_node(&mut dev, bureau, |n| n.object_nonce = Some(to_explorateur));
+    forge::forge_node(&mut dev, explorateur, |n| n.object_nonce = Some(to_bureau));
+    let (server, results) = restarted(dev);
+    assert_eq!(result_of(&results, "home"), Ok(()));
+    for caller in [BUREAU, EXPLORATEUR] {
+        assert!(shared_secret(&server, caller).is_err(), "{caller}");
+        let tag = client(&server, caller).private(false).unwrap();
+        assert!(listing(&server, tag).is_err());
+    }
+}
+
+/// n1 : deux dossiers gardés échangés, et le domaine écrit dans chaque
+/// nœud remplacé par celui de l'autre client, pour passer le contrôle du
+/// propriétaire. Le lien du dossier à son nom refuse.
+#[test]
+fn a_swap_with_the_domain_of_the_node_rewritten_is_refused() {
+    let mut dev = four_private_folders();
+    let (reseau, d1) = private_dir(&dev, b"reseau");
+    let (reglages, d2) = private_dir(&dev, b"reglages");
+    swap_private(&mut dev, b"reseau", b"reglages");
+    forge::forge_node(&mut dev, reseau, |n| n.domain = d2);
+    forge::forge_node(&mut dev, reglages, |n| n.domain = d1);
+    let (server, results) = restarted(dev);
+    assert_eq!(result_of(&results, "reseau"), Err(Status::Corrupted));
+    assert_eq!(result_of(&results, "reglages"), Err(Status::Corrupted));
+    unreadable(&server, RESEAU, b"secret");
+    unreadable(&server, REGLAGES, b"secret");
+}
+
+/// n1 : l'entrée d'un client recopiée sous le nom d'un autre (deux noms,
+/// un dossier) est refusée dès l'admission.
+#[test]
+fn a_private_folder_named_twice_is_refused_at_admission() {
+    let mut dev = four_private_folders();
+    let fs = ardoise_core::Filesystem::mount(dev.clone()).unwrap();
+    let (prive, _) = fs
+        .resolve(b"prive", &mut ardoise_core::Budget::new(1 << 16))
+        .unwrap();
+    let (reseau, _) = private_dir(&dev, b"reseau");
+    forge::forge_entries(&mut dev, prive, |entries| {
+        let twin = entries.iter_mut().find(|e| e.name == b"reglages").unwrap();
+        twin.object = reseau;
+    });
+    let server = four(dev, 5);
+    let table = parse_table(FOUR).unwrap();
+    let mut s = server.borrow_mut();
+    s.allow_derive(0);
+    let admitted: Vec<bool> = table.iter().map(|a| s.admit(a, 5).is_ok()).collect();
+    // bureau, explorateur, reseau passent ; reglages, second nom du même
+    // dossier, non.
+    assert_eq!(admitted, [true, true, true, false]);
+}
+
+/// n1, la limite dite, fixée pour qu'elle ne s'élargisse pas sans bruit :
+/// deux dossiers du compte commun **vidés** puis échangés sont acceptés,
+/// vides, et liés à nouveau. La suppression n'est pas couverte ; aucun
+/// secret ne passe d'un client à l'autre.
+#[test]
+fn folders_emptied_then_swapped_are_accepted_empty() {
+    let mut dev = four_private_folders();
+    let (bureau, _) = private_dir(&dev, b"bureau");
+    let (explorateur, _) = private_dir(&dev, b"explorateur");
+    forge::forge_empty(&mut dev, bureau);
+    forge::forge_empty(&mut dev, explorateur);
+    swap_private(&mut dev, b"bureau", b"explorateur");
+    let (server, results) = restarted(dev);
+    assert_eq!(result_of(&results, "home"), Ok(()));
+    for caller in [BUREAU, EXPLORATEUR] {
+        assert!(shared_secret(&server, caller).is_err(), "{caller}");
+        let tag = client(&server, caller).private(false).unwrap();
+        assert!(listing(&server, tag).unwrap().is_empty());
+    }
+    // Le même échange entre deux comptes gardés reste refusé : la clé du
+    // domaine dit à qui il est.
+    let mut dev = four_private_folders();
+    let (reseau, _) = private_dir(&dev, b"reseau");
+    let (reglages, _) = private_dir(&dev, b"reglages");
+    forge::forge_empty(&mut dev, reseau);
+    forge::forge_empty(&mut dev, reglages);
+    swap_private(&mut dev, b"reseau", b"reglages");
+    let (server, locked, _) = restarted_twice(dev, FOUR);
+    assert_eq!(result_of(&locked, "reseau"), Err(Status::Corrupted));
+    assert_eq!(result_of(&locked, "reglages"), Err(Status::Corrupted));
+    unreadable(&server, RESEAU, b"secret");
+    unreadable(&server, REGLAGES, b"secret");
+}
+
+/// Relecture de la 0.21.8, n2 : un client passé de `prive` à `partage`
+/// garde son dossier plein dans son ancien compte, qui ne peut pas entrer
+/// dans le compte commun. Lui seul est écarté : `home` et les autres
+/// clients `partage` sont servis.
+#[test]
+fn a_client_moved_to_the_shared_space_does_not_take_the_shared_account_down() {
+    const MOVED: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:partage:1M/64;\
+14:reseau:partage:64K/16;15:reglages:prive:64K/16";
+    let (server, results) = restarted_under(four_private_folders(), MOVED);
+    assert_eq!(result_of(&results, "home"), Ok(()));
+    assert_eq!(result_of(&results, "reglages"), Ok(()));
+    assert_eq!(
+        content(&mut client(&server, BUREAU), b"Bienvenue.txt"),
+        b"bonjour"
+    );
+    assert_eq!(
+        shared_secret(&server, EXPLORATEUR).unwrap(),
+        b"du client partage"
+    );
+    // `reseau` n'a ni `home` ni son ancien dossier.
+    unreadable(&server, RESEAU, b"Bienvenue.txt");
+    assert!(client(&server, RESEAU).private(false).is_err());
+}
+
+/// n2, l'autre sens : un client passé de `partage` à `prive` voit son
+/// compte refusé, et **rien n'est écrit** : pas de domaine neuf laissé à
+/// chaque démarrage.
+#[test]
+fn a_client_moved_to_the_private_space_leaves_no_domain_behind() {
+    const MOVED: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:prive:64K/16;\
+14:reseau:prive:64K/16;15:reglages:prive:64K/16";
+    let dev = four_private_folders();
+    let before = forge::domains(&dev).len();
+    let (server, results) = restarted_under(dev, MOVED);
+    assert_eq!(result_of(&results, "explorateur"), Err(Status::InvalidMove));
+    assert_eq!(result_of(&results, "home"), Ok(()));
+    assert_eq!(result_of(&results, "reseau"), Ok(()));
+    let dev = device(server);
+    assert_eq!(forge::domains(&dev).len(), before);
+    let (server, _) = restarted_under(dev, MOVED);
+    assert_eq!(forge::domains(&device(server)).len(), before);
+}
+
+/// Un volume **réellement fait par la 0.21.6** (`bfa5ae3`) : l'image
+/// `fixtures/volume-0.21.6.img` a été écrite par le code de ce commit
+/// (essai générateur gardé à côté, `volume-0.21.6.rs.txt` : activé, table
+/// `FOUR`, un secret par dossier privé ; blocs non nuls seulement). Ses
+/// comptes n'ont pas de propriétaire et ses dossiers ne sont liés à
+/// personne : il se monte, se déverrouille et se lit sans migration, et
+/// l'on y écrit encore. Il reste non lié (c'est dit : reformater).
+#[test]
+fn a_volume_made_by_0_21_6_is_served_without_migration() {
+    let image = include_bytes!("fixtures/volume-0.21.6.img");
+    let blocks = u32::from_le_bytes(image[..4].try_into().unwrap()) as usize;
+    let mut bytes = vec![0u8; blocks * 4096];
+    for record in image[4..].chunks_exact(4 + 4096) {
+        let at = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize * 4096;
+        bytes[at..at + 4096].copy_from_slice(&record[4..]);
+    }
+    let dev = MemDevice::from_bytes(&bytes);
+    let w = FsWriter::mount(dev.clone(), WriteOptions::default()).unwrap();
+    assert!(!w.accounts_bound().unwrap());
+    drop(w);
+    assert!(
+        forge::domains(&dev)
+            .iter()
+            .all(|d| d.application == 0 && d.key_version <= 1)
+    );
+    let (server, results) = restarted(dev);
+    for (name, result) in &results {
+        assert_eq!(*result, Ok(()), "{name}");
+    }
+    assert_eq!(
+        content(&mut client(&server, BUREAU), b"Bienvenue.txt"),
+        b"bonjour"
+    );
+    assert_eq!(
+        content(&mut client(&server, RESEAU), b"secret"),
+        b"de reseau"
+    );
+    assert_eq!(
+        content(&mut client(&server, REGLAGES), b"secret"),
+        b"de reglages"
+    );
+    for caller in [BUREAU, EXPLORATEUR] {
+        assert_eq!(
+            shared_secret(&server, caller).unwrap(),
+            b"du client partage"
+        );
+    }
+    write(
+        &mut client(&server, RESEAU),
+        b"neuf",
+        b"ecrit par le code neuf",
+    );
+    let (server, results) = restarted(device(server));
     assert_eq!(result_of(&results, "reseau"), Ok(()));
     assert_eq!(
-        content(&mut client(&server, RESEAU), b".reseau"),
-        b"maison:essai"
+        content(&mut client(&server, RESEAU), b"neuf"),
+        b"ecrit par le code neuf"
     );
+    let w = FsWriter::mount(device(server), WriteOptions::default()).unwrap();
+    assert!(!w.accounts_bound().unwrap());
 }

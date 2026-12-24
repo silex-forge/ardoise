@@ -37,6 +37,19 @@ const EXTENT_AD: &[u8] = b"ardoise.extent.v1";
 const INLINE_AD: &[u8] = b"ardoise.inline.v1";
 const NAMES_KEY: Label = Label::new(b"ardoise.names-key.v1");
 const BOUND_NAMES: Label = Label::new(b"ardoise.bound-names.v1");
+const ACCOUNT_OWNER: Label = Label::new(b"ardoise.account-owner.v1");
+
+/// Marque des versions de clé maîtresse d'un volume **aux comptes liés**
+/// (0.21.8) : un volume activé depuis porte ce bit dans chaque version de
+/// sa clé, rotations comprises. La version est dans les données associées
+/// de chaque emplacement de la table des clés : seul qui tient la phrase
+/// ou la clé de secours peut l'écrire, et la réécrire hors ligne empêche
+/// d'ouvrir le volume. C'est ce qui dit, de façon authentifiée, qu'aucun
+/// compte de ce volume n'est « d'avant » (propriétaire zéro).
+pub const BOUND_KEY_VERSION: u32 = 1 << 31;
+
+/// Première version de la clé maîtresse d'un volume activé.
+pub(crate) const FIRST_KEY_VERSION: u32 = BOUND_KEY_VERSION | 1;
 const NAME_HASH: Label = Label::new(b"ardoise.name-hash.v1");
 const NAME_AD: &[u8] = b"ardoise.name.v1";
 const SLOT_AD: &[u8] = b"ardoise.keyslot.v1";
@@ -539,11 +552,34 @@ pub(crate) fn bound_nonce(
     dir: u64,
     label: &[u8],
 ) -> Result<[u8; OBJECT_NONCE_LEN], Error> {
+    if label.is_empty() {
+        return Err(Error::InvalidName);
+    }
     let key = hkdf_sha512(&BOUND_NAMES, uuid, &[label], &[&dir.to_le_bytes()]).map_err(bug)?;
     key.expose()
         .first_chunk::<OBJECT_NONCE_LEN>()
         .copied()
         .ok_or(Error::TooLarge)
+}
+
+/// Le propriétaire d'un compte, tel qu'il s'écrit dans le champ
+/// `application` de son domaine (0.21.8) : tiré du **nom** de qui le
+/// compte sert (le nom du client, ou `home` pour le compte commun), seule
+/// identité qui ne change pas d'une version du système à l'autre — le rang
+/// d'un client dans le manifeste, lui, bouge. Jamais zéro, qui dit « compte
+/// d'avant, lié à personne ». Fonction publique : ce qui lie, c'est que le
+/// champ entre dans la dérivation de la clé du domaine.
+pub(crate) fn owner_id(uuid: &[u8; 16], name: &[u8]) -> Result<u64, Error> {
+    if name.is_empty() {
+        return Err(Error::InvalidName);
+    }
+    let key = hkdf_sha512(&ACCOUNT_OWNER, uuid, &[name], &[]).map_err(bug)?;
+    let id = key
+        .expose()
+        .first_chunk::<8>()
+        .map(|b| u64::from_le_bytes(*b))
+        .ok_or(Error::TooLarge)?;
+    Ok(id.max(1))
 }
 
 #[cfg(test)]

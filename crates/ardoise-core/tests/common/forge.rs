@@ -21,8 +21,8 @@
 use ardoise_core::{BlockDevice, MemDevice};
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
-    Block, DirEntry, DirNode, HEADER_SIZE, NodeContent, ObjectNode, POINTER_SIZE, Pointer,
-    Superblock, position, radix_digit, radix_entry,
+    Block, DOMAIN_SIZE, DirEntry, DirNode, Domain, HEADER_SIZE, KeyTable, NodeContent, OBJ_DOMAINS,
+    OBJ_KEYS, ObjectNode, POINTER_SIZE, Pointer, Superblock, position, radix_digit, radix_entry,
 };
 
 /// Le superbloc que le montage retiendra (la plus haute génération des
@@ -148,4 +148,48 @@ pub fn forge_superblock(dev: &mut MemDevice, edit: impl FnOnce(&mut Superblock))
         let at = position(n.min(sb.total_blocks), sb.slot(), mirror);
         *dev.block_mut(at).unwrap() = copy.encode().unwrap();
     }
+}
+
+/// La table des domaines, telle qu'elle est sur le disque (rangée en
+/// ligne : peu de domaines).
+pub fn domains(dev: &MemDevice) -> Vec<Domain> {
+    let NodeContent::Inline(data) = node(dev, OBJ_DOMAINS).content else {
+        panic!("table des domaines en ligne attendue");
+    };
+    data.chunks_exact(DOMAIN_SIZE)
+        .map(|c| Domain::decode(c.try_into().unwrap()).unwrap())
+        .collect()
+}
+
+/// Réécrit la table des domaines par `edit` (elle n'est gardée que par des
+/// sommes).
+pub fn forge_domains(dev: &mut MemDevice, edit: impl FnOnce(&mut Vec<Domain>)) {
+    let mut list = domains(dev);
+    edit(&mut list);
+    let data: Vec<u8> = list.iter().flat_map(Domain::encode).collect();
+    forge_node(dev, OBJ_DOMAINS, |n| {
+        n.size = data.len() as u64;
+        n.content = NodeContent::Inline(data);
+    });
+}
+
+/// Réécrit la table des clés par `edit` (ses emplacements sont liés à la
+/// clé ; la table elle-même n'est gardée que par des sommes).
+pub fn forge_keys(dev: &mut MemDevice, edit: impl FnOnce(&mut KeyTable)) {
+    let NodeContent::Inline(data) = node(dev, OBJ_KEYS).content else {
+        panic!("table des clés en ligne attendue");
+    };
+    let mut table = KeyTable::decode(&data).unwrap();
+    edit(&mut table);
+    let data = table.encode().unwrap().to_vec();
+    forge_node(dev, OBJ_KEYS, |n| n.content = NodeContent::Inline(data));
+}
+
+/// Vide le dossier `dir` comme le ferait un attaquant : plus d'entrées,
+/// taille nulle, sommes refaites (ses blocs restent perdus).
+pub fn forge_empty(dev: &mut MemDevice, dir: u64) {
+    forge_node(dev, dir, |n| {
+        n.size = 0;
+        n.content = NodeContent::Directory(None);
+    });
 }

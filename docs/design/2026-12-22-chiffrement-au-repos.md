@@ -76,31 +76,58 @@ d'une autre, lu et écrit sous la bonne clé. Deux liens ferment l'échange,
 sans changer le format ni rien garder hors du disque :
 
 - **le compte est à quelqu'un** : l'enregistrement du domaine porte son
-  propriétaire (champ `application` : le rang du client `prive` plus un, ou
-  celui du compte commun de `home`), et ce champ entre depuis la 0.19.0
-  dans la dérivation de la clé du domaine. Le service refuse un compte
-  trouvé à un autre ; réécrire le champ change la clé, et plus rien du
-  domaine ne s'ouvre ;
+  propriétaire (champ `application`), tiré du **nom** de qui le compte sert
+  (`home` pour le compte commun, le nom du client sinon) par une dérivation
+  d'Onyx à étiquette propre, salée par l'UUID du volume, jamais nulle. Ce
+  champ entre depuis la 0.19.0 dans la dérivation de la clé du domaine. Le
+  service refuse un compte trouvé à un autre ; réécrire le champ change la
+  clé, et plus rien du domaine ne s'ouvre. Le rang du client dans le
+  manifeste n'y entre pas : il bouge d'une version du système à l'autre
+  (seconde relecture, N1). Renommer un client, en revanche, lui fait perdre
+  son compte ;
 - **le dossier est à quelqu'un** : le nonce du dossier du haut est une
   fonction publique du volume, du dossier et du nom de qui il sert (`home`,
   ou le nom du client). Il est posé tant que le dossier est vide, exigé dès
   qu'il ne l'est plus ; la clé des noms du dossier en dérive, donc le
-  réécrire rend tous ses noms illisibles. C'est ce qui sépare les dossiers
-  privés de deux clients `partage`, qui ont le même domaine et la même clé.
+  réécrire rend tous ses noms illisibles (essai : le compte est alors
+  accepté, mais rien ne se liste ni ne se lit). C'est ce qui sépare les
+  dossiers privés de deux clients `partage`, qui ont le même domaine et la
+  même clé ;
+- **le volume sait que ses comptes sont liés** (seconde relecture, N2) : la
+  version de la clé maîtresse d'un volume activé depuis la 0.21.8 porte le
+  bit 31. Cette version est dans les données associées de chaque
+  emplacement de la table des clés et dans la dérivation de chaque clé de
+  domaine : seul qui tient la phrase ou la clé de secours l'écrit. Sur un
+  tel volume, un compte chiffré **sans propriétaire** est refusé : remettre
+  hors ligne un propriétaire à zéro et vider le dossier n'en fait pas un
+  « compte d'avant ». Retirer la marque donne un volume que la phrase
+  n'ouvre plus. Verrouillé, la marque est lue telle quelle (non
+  authentifiée) : c'est sans conséquence, rien ne s'écrit ni ne se lit dans
+  un domaine chiffré avant le déverrouillage, qui échoue si elle a été
+  touchée.
 
-Les deux se vérifient sans clé, au démarrage, volume verrouillé. Limites,
+Les liens se vérifient sans clé, au démarrage, volume verrouillé. Limites,
 dites sans détour :
 
-- un compte **d'avant la 0.21.8** (propriétaire zéro) n'est lié à
-  personne : il est servi comme avant, l'échange y reste possible. Le
-  remède est celui de la note : reformater (une activation le fait). Un
-  compte lié ne se fait pas passer pour un compte d'avant : remettre le
-  propriétaire à zéro change sa clé ;
+- un volume **activé avant la 0.21.8** n'a pas la marque : ses comptes
+  (propriétaire zéro) ne sont liés à personne, ils sont servis comme avant
+  et l'échange y reste possible. Un client ajouté depuis y reçoit un compte
+  lié, mais on peut lui substituer hors ligne le dossier d'un compte
+  d'avant, accepté : **sur un volume d'avant, personne n'est protégé de
+  l'échange**. Le remède est de reformater (une activation le fait). Une
+  migration sur place est faisable et n'est pas faite : lier un compte,
+  c'est changer la clé de son domaine et celle des noms de son dossier,
+  donc tout resceller ; une rotation de la clé maîtresse qui écrirait en
+  même temps propriétaires, nonces liés et marque le ferait, sous la
+  phrase ;
 - un dossier du haut **vidé hors ligne** de toutes ses entrées puis
-  échangé est accepté, vide, et lié à son nouveau client : c'est une
-  suppression (non couverte, voir plus bas), pas une lecture ; l'ancien
-  contenu de ce client, lui, reste lié à son nom et n'est rendu à personne
-  d'autre.
+  échangé est accepté vide dans le compte commun, et lié à son nouveau
+  client ; entre comptes gardés il est refusé, retiré puis refait vide.
+  C'est une suppression (non couverte, voir plus bas), pas une lecture ;
+  l'ancien contenu reste lié à son nom et n'est rendu à personne d'autre ;
+- un client qui **change d'espace** dans le manifeste (`prive` ↔
+  `partage`) ne retrouve pas son ancien dossier, plein, qui ne change pas
+  de domaine : lui seul est écarté, rien n'est écrit, le dossier reste.
 
 **Le drapeau « chiffré » du volume n'est gardé que par une somme (limite,
 relecture de la 0.21.7, M3).** Qui écrit le disque éteint peut retirer le
@@ -122,22 +149,22 @@ Ce qui reste vrai et n'est pas couvert : le nœud n'est toujours pas
 authentifié. Qui écrit le disque éteint peut **retirer** un fichier ou un
 dossier, remettre une **version ancienne** (§4.3), ou rendre un dossier
 illisible (toute entrée refusée fait refuser le listage entier : le défaut
-se voit, il ne se contourne pas — et il ne se **répare** pas non plus par
-le service ni par l'outil : supprimer, remplacer ou recréer ce nom rend la
-même erreur, et sous des noms scellés les entrées rangées après lui ne se
-listent plus, tout en restant atteignables par leur nom ; il n'y a pas
-encore de commande hors ligne qui retire la seule entrée fautive). Un
+se voit, il ne se contourne pas ; il se répare hors ligne, par `ardoise
+detache`, qui retire la seule entrée fautive sans toucher l'objet — le
+service, lui, n'offre cette réparation à personne). Un
 dossier aux noms clairs d'un domaine chiffré (entré plein dans le domaine,
 ou d'un volume 0.19/0.20) n'exige rien de ce qu'il tient au-delà de la
 règle 2 ; le service n'y donne aucun droit. Le lecteur seul (`Filesystem`,
-l'outil de l'hôte), **verrouillé**, n'applique pas la règle 2 : il rend le
-contenu en clair d'un fichier falsifié tenu par un dossier aux noms clairs ;
-le service passe par l'écrivain, qui le refuse. Lier le drapeau de l'enfant
+l'outil de l'hôte) applique la règle 2 même **verrouillé** (0.21.8) : il
+relit la table des domaines et refuse le contenu en clair d'un fichier d'un
+domaine qui chiffre ; la table n'étant gardée que par une somme, qui la
+réécrit aussi passe (c'est la limite du drapeau, plus haut), et le service,
+lui, passe par l'écrivain. Lier le drapeau de l'enfant
 dans les données associées du nom scellé fermerait aussi ces cas : c'est un
-changement de format, non fait ici. Une image aux noms multiples fait faire
-aux parcours du démarrage jusqu'à un pas par objet possible du volume avant
-le refus (borne juste, mais large sur une grande partition) : un déni de
-service que qui écrit le disque obtient aussi autrement.
+changement de format, non fait ici. Une image où un dossier est nommé deux fois est refusée à la
+seconde rencontre du dossier par les reprises du démarrage (0.21.8) ; la
+borne d'un pas par objet possible du volume reste en filet pour les autres
+formes.
 
 ## 2. Trois variantes
 

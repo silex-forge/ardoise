@@ -552,7 +552,7 @@ impl Volume for Linked {
     }
     fn account(
         &mut self,
-        owner: u64,
+        owner: &[u8],
         dirs: &[(u64, &[u8])],
         quota: Quota,
         guard: bool,

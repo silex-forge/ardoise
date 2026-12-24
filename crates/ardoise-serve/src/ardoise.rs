@@ -95,6 +95,17 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
         self.fs.set_object_limit(id, u64::MAX).map_err(status)
     }
 
+    /// `dir` peut-il entrer dans le compte du domaine `account` (ou d'un
+    /// domaine neuf) ? Non s'il est plein, scellé et d'un autre domaine :
+    /// la clé de ses noms est celle de son domaine (relecture de la 0.21.7,
+    /// M2). Jugé avant de rien écrire (relecture de la 0.21.8, n2).
+    fn fits(&mut self, dir: u64, account: Option<u32>) -> Result<bool, Status> {
+        let b = &mut budget();
+        let at = self.fs.stat(dir, b).map_err(status)?;
+        let elsewhere = at.domain != account.unwrap_or(0);
+        Ok(!(elsewhere && at.size != 0 && self.fs.sealed(dir, b).map_err(status)?))
+    }
+
     /// Range `top` et tout ce qu'il contient dans le compte `id`, en
     /// profondeur, chaque dossier avant ce qu'il contient ; une validation
     /// au besoin entre deux objets (les comptes sont justes après chacun).
@@ -107,6 +118,11 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
         // sous-dossier porte deux noms à chaque niveau, le travail
         // doublerait à chaque niveau (constat A3 de l'audit du 2026-12-24).
         let mut steps = self.fs.objects_bound();
+        // Et un dossier n'est repris qu'une fois : nommé deux fois par son
+        // parent, il est refusé à la seconde, sans attendre la borne
+        // (relecture de la 0.21.7, m7 : sur une grande partition elle
+        // laissait faire des millions de pas avant le refus).
+        let mut seen = alloc::collections::BTreeSet::new();
         while let Some((dir, after)) = stack.pop() {
             let after = (!after.is_empty()).then_some(after);
             let page = self
@@ -123,6 +139,9 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
                     fs.move_to_domain(entry.object, id, budget)
                 })?;
                 if entry.kind == ObjectKind::Directory {
+                    if !seen.insert(entry.object) {
+                        return Err(Status::Corrupted);
+                    }
                     stack.push((entry.object, Vec::new()));
                 }
             }
@@ -302,23 +321,31 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
     /// ce que tiennent `dirs` y est repris ; une reprise coupée (limite
     /// encore levée) reprend au montage suivant.
     ///
-    /// Sur un volume chiffré, un compte est **à** `owner` et chacun de ses
-    /// dossiers du haut est lié au nom de qui il sert (0.21.8, relecture de
-    /// la 0.21.7, M1) : les entrées qui y mènent, dans `prive` et à la
-    /// racine, ont leurs noms en clair, et s'échangeaient hors ligne.
+    /// Sur un volume chiffré, un compte est **à** `owner` (le nom du client,
+    /// ou `home`) et chacun de ses dossiers du haut est lié au nom de qui
+    /// il sert (0.21.8, relecture de la 0.21.7, M1) : les entrées qui y
+    /// mènent, dans `prive` et à la racine, ont leurs noms en clair, et
+    /// s'échangeaient hors ligne.
     ///
-    /// - Le propriétaire est écrit dans l'enregistrement du domaine, qui
-    ///   entre dans la dérivation de sa clé : le réécrire rend le domaine
-    ///   illisible. Un compte trouvé à un autre est refusé.
-    /// - Le dossier est lié par son nonce
-    ///   ([`FsWriter::bind_names`]) : posé tant qu'il est vide, exigé dès
-    ///   qu'il ne l'est plus. Le réécrire rend ses noms illisibles.
+    /// - Le propriétaire, tiré du nom ([`FsWriter::owner_id`]), est écrit
+    ///   dans l'enregistrement du domaine, qui entre dans la dérivation de
+    ///   sa clé : le réécrire rend le domaine illisible. Un compte trouvé à
+    ///   un autre est refusé.
+    /// - Le dossier est lié par son nonce ([`FsWriter::bind_names`]) : posé
+    ///   tant qu'il est vide, exigé dès qu'il ne l'est plus. Le réécrire
+    ///   rend ses noms illisibles.
     ///
-    /// Un compte d'avant (propriétaire zéro) n'est lié à personne : il est
-    /// servi comme avant, sans ce contrôle, jusqu'au reformatage.
+    /// Un compte sans propriétaire (zéro) n'est accepté, non lié, que sur
+    /// un volume activé avant la 0.21.8 ([`FsWriter::accounts_bound`], dit
+    /// par la version de la clé maîtresse, que seul le détenteur du secret
+    /// écrit) : ailleurs, c'est un compte déclassé hors ligne, refusé.
+    ///
+    /// Rien n'est écrit si un dossier ne peut pas entrer dans le compte
+    /// (plein, scellé, dans un autre domaine : la clé de ses noms est celle
+    /// de son domaine) : ni domaine neuf, ni limite levée.
     fn account(
         &mut self,
-        owner: u64,
+        owner: &[u8],
         dirs: &[(u64, &[u8])],
         quota: Quota,
         guard: bool,
@@ -331,10 +358,19 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
         let dirs = dirs.as_slice();
         let first = *dirs.first().ok_or(Status::BadRequest)?;
         let found = self.fs.stat(first, &mut budget()).map_err(status)?.domain;
+        let owner = self.fs.owner_id(owner).map_err(status)?;
+        let era = self.fs.accounts_bound().map_err(status)?;
+        let reused = found != 0 && !taken.contains(&found);
+        for &dir in dirs {
+            if !self.fits(dir, reused.then_some(found))? {
+                return Err(Status::InvalidMove);
+            }
+        }
         let mut lifted = true;
-        let id = if found != 0 && !taken.contains(&found) {
+        let id = if reused {
             let record = self.record(found)?;
-            if record.encrypted() && record.application != 0 && record.application != owner {
+            let legacy = record.application == 0 && !era;
+            if record.encrypted() && record.application != owner && !legacy {
                 return Err(Status::Corrupted);
             }
             lifted = record.limit == u64::MAX;
@@ -420,6 +456,15 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             objects: held.objects,
             over: held.usage > blocks || held.objects > quota.objects,
         })
+    }
+
+    fn enters(&mut self, first: u64, dir: u64, taken: &[u32]) -> bool {
+        let Ok(found) = self.fs.stat(first, &mut budget()).map(|s| s.domain) else {
+            return true;
+        };
+        let reused = found != 0 && !taken.contains(&found);
+        // Illisible : le compte le dira.
+        self.fits(dir, reused.then_some(found)).unwrap_or(true)
     }
 
     fn forget_pending(&mut self) -> Result<(), Status> {

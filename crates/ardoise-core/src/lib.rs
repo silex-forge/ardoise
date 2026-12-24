@@ -35,7 +35,7 @@ pub use build::{
 };
 pub use check::{CheckLimits, CheckReport, check, memory_bound};
 pub use cles::KeyState;
-pub use crypt::{PASSPHRASE_PARAMS, RECOVERY_KEY_LEN, Secret};
+pub use crypt::{BOUND_KEY_VERSION, PASSPHRASE_PARAMS, RECOVERY_KEY_LEN, Secret};
 pub use device::{BlockDevice, BlockDeviceMut, IoError, MemDevice, read_bytes};
 pub use error::Error;
 pub use fs::{CopyState, Filesystem, MAX_LIST, MAX_PATH_LEN, MountReport, Stat};

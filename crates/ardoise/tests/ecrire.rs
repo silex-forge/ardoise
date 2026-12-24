@@ -263,3 +263,42 @@ fn mkfs_says_when_a_volume_is_built_without_room_to_write() {
     assert!(text(&run(&["check", &tight])).contains("sain"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "../../ardoise-core/tests/common/forge.rs"]
+mod forge;
+
+/// `detache` (0.21.8) : une entrée falsifiée hors ligne (elle désigne le
+/// fichier d'un autre dossier) fait refuser `rm` ; `detache` retire la
+/// seule entrée, le fichier désigné reste, le nom ressert.
+#[test]
+fn a_refused_entry_is_detached_by_the_tool() {
+    use ardoise_core::{Budget, Filesystem, MemDevice};
+    let (dir, img) = image("detache");
+    let host = dir.join("src/mot");
+    assert_eq!(run(&["mkdir", &img, "a"]).status.code(), Some(0));
+    let out = run(&["put", &img, host.to_str().unwrap(), "a/x"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let mut dev = MemDevice::from_bytes(&std::fs::read(&img).unwrap());
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let b = &mut Budget::new(1 << 16);
+    let (a, _) = fs.resolve(b"a", b).unwrap();
+    let (mot, _) = fs.resolve(b"mot", b).unwrap();
+    forge::forge_entries(&mut dev, a, |entries| entries[0].object = mot);
+    std::fs::write(&img, dev.to_bytes()).unwrap();
+
+    let out = run(&["rm", &img, "a/x"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let out = run(&["detache", &img, "a/absent"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let out = run(&["detache", &img, "a/x"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(text(&out).contains("entrée retirée"), "{out:?}");
+    let out = run(&["ls", &img, "a"]);
+    assert_eq!((out.status.code(), text(&out).as_str()), (Some(0), ""));
+    assert_eq!(run(&["cat", &img, "mot"]).stdout, b"bonjour");
+    let out = run(&["put", &img, host.to_str().unwrap(), "a/x"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(run(&["cat", &img, "a/x"]).stdout, b"bonjour");
+    std::fs::remove_dir_all(dir).unwrap();
+}
