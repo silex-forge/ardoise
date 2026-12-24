@@ -38,7 +38,7 @@ gres-essai = { git = "https://github.com/silex-forge/gres", rev = "b50220c4b9cc7
 gres-gpt = { git = "https://github.com/silex-forge/gres", rev = "b50220c4b9cc7c213e6d5a06946e8f7fd68ab227" }
 
 [workspace.package]
-version = "0.21.7"
+version = "0.21.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/ardoise"

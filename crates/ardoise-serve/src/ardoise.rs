@@ -301,20 +301,43 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
     /// (tout dans le domaine système) est fait au premier montage et tout
     /// ce que tiennent `dirs` y est repris ; une reprise coupée (limite
     /// encore levée) reprend au montage suivant.
+    ///
+    /// Sur un volume chiffré, un compte est **à** `owner` et chacun de ses
+    /// dossiers du haut est lié au nom de qui il sert (0.21.8, relecture de
+    /// la 0.21.7, M1) : les entrées qui y mènent, dans `prive` et à la
+    /// racine, ont leurs noms en clair, et s'échangeaient hors ligne.
+    ///
+    /// - Le propriétaire est écrit dans l'enregistrement du domaine, qui
+    ///   entre dans la dérivation de sa clé : le réécrire rend le domaine
+    ///   illisible. Un compte trouvé à un autre est refusé.
+    /// - Le dossier est lié par son nonce
+    ///   ([`FsWriter::bind_names`]) : posé tant qu'il est vide, exigé dès
+    ///   qu'il ne l'est plus. Le réécrire rend ses noms illisibles.
+    ///
+    /// Un compte d'avant (propriétaire zéro) n'est lié à personne : il est
+    /// servi comme avant, sans ce contrôle, jusqu'au reformatage.
     fn account(
         &mut self,
-        dirs: &[u64],
+        owner: u64,
+        dirs: &[(u64, &[u8])],
         quota: Quota,
         guard: bool,
         taken: &[u32],
         now: u64,
     ) -> Result<Account, Status> {
         self.fs.set_clock(now);
+        let labels = dirs;
+        let dirs: Vec<u64> = labels.iter().map(|(dir, _)| *dir).collect();
+        let dirs = dirs.as_slice();
         let first = *dirs.first().ok_or(Status::BadRequest)?;
         let found = self.fs.stat(first, &mut budget()).map_err(status)?.domain;
         let mut lifted = true;
         let id = if found != 0 && !taken.contains(&found) {
-            lifted = self.record(found)?.limit == u64::MAX;
+            let record = self.record(found)?;
+            if record.encrypted() && record.application != 0 && record.application != owner {
+                return Err(Status::Corrupted);
+            }
+            lifted = record.limit == u64::MAX;
             found
         } else {
             // Tout compte d'un volume chiffré est chiffré : le compte gardé
@@ -330,7 +353,7 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
                 DomainKind::User
             };
             if encrypted {
-                self.fs.create_encrypted_domain(u64::MAX, 0, 0, kind)
+                self.fs.create_encrypted_domain(u64::MAX, 0, owner, kind)
             } else {
                 self.fs.create_domain(u64::MAX, 0, 0, kind)
             }
@@ -361,6 +384,22 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
                 || (encrypted && !self.fs.sealed(dir, &mut budget()).map_err(status)?)
             {
                 return Err(Status::Corrupted);
+            }
+        }
+        let record = self.record(id)?;
+        if record.encrypted() && record.application != 0 {
+            for &(dir, label) in labels {
+                let b = &mut budget();
+                if self.fs.names_bound(dir, label, b).map_err(status)? {
+                    continue;
+                }
+                // Vide : rien n'y est encore scellé, il est lié maintenant.
+                // Plein et lié à un autre nom (ou à aucun) : ce n'est pas
+                // le dossier de ce client.
+                self.fs.bind_names(dir, label, b).map_err(|e| match e {
+                    Error::NotEmpty => Status::Corrupted,
+                    other => status(other),
+                })?;
             }
         }
         let held = self.record(id)?;

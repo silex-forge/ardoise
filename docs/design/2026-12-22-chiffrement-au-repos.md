@@ -26,7 +26,7 @@ Données d'entrée vérifiées :
 | Attaquant | Protégé ? | Comment, ou pourquoi pas |
 |---|---|---|
 | **V1 — vol du disque éteint** (portable perdu, disque retiré, image copiée) | **oui, pour le contenu des domaines chiffrés** | AEAD par étendue, clé jamais écrite en clair |
-| V2 — disque modifié puis rendu (« femme de chambre », hors ligne) | **en partie** | une étendue forgée, déplacée d'un objet, d'un bloc ou d'un volume à l'autre est refusée ; une **version ancienne** d'une étendue, rejouée par ses métadonnées, ne l'est pas (§4.3) |
+| V2 — disque modifié puis rendu (« femme de chambre », hors ligne) | **en partie** | une étendue forgée, déplacée d'un objet, d'un bloc ou d'un volume à l'autre est refusée ; une **version ancienne** d'une étendue, rejouée par ses métadonnées, ne l'est pas (§4.3) ; le **volume entier remplacé par un volume en clair**, ou son drapeau « chiffré » retiré avec la table des domaines, est servi en clair sans refus (voir plus bas : rien sur le disque ne le ferme) |
 | V3 — retour du disque entier à une image ancienne | **non** | aucun état hors du disque n'existe pour le voir ; il faudra un compteur monotone matériel (TPM, plus tard), comme Obsidienne D15 |
 | V4 — noyau, `ardoised` ou pilote compromis **pendant** que le volume est ouvert | **non** | ils tiennent les clés ou le clair ; hors champ par construction |
 | V5 — mémoire lue à froid, canaux auxiliaires | **non** | hors champ d'Onyx (son `README`, « ce qu'Onyx ne garantit pas ») |
@@ -63,18 +63,81 @@ est maintenant appliquée à l'exécution, par trois contrôles :
    sous un tel dossier qui ne soit scellé et de son domaine.
 
 Le service ne donne de droit que sur des dossiers scellés d'un domaine
-chiffré (0.21.4) : tout ce qu'un client atteint passe donc par la règle 1.
-`check` applique les mêmes règles.
+chiffré (0.21.4). Tout ce qu'un client atteint **sous** le dossier du haut
+de son compte passe donc par la règle 1. Ce dossier du haut, lui, est
+désigné par un nom **en clair** (`home` à la racine, `prive/<nom>`) : la
+règle 1 n'y confronte que le genre et le parent. `check` applique les mêmes
+règles.
+
+**Le dossier du haut d'un compte est lié à qui il sert (0.21.8, relecture
+de la 0.21.7, M1).** Jusqu'à la 0.21.7, échanger hors ligne deux entrées du
+dossier clair `prive` donnait à une application le dossier privé scellé
+d'une autre, lu et écrit sous la bonne clé. Deux liens ferment l'échange,
+sans changer le format ni rien garder hors du disque :
+
+- **le compte est à quelqu'un** : l'enregistrement du domaine porte son
+  propriétaire (champ `application` : le rang du client `prive` plus un, ou
+  celui du compte commun de `home`), et ce champ entre depuis la 0.19.0
+  dans la dérivation de la clé du domaine. Le service refuse un compte
+  trouvé à un autre ; réécrire le champ change la clé, et plus rien du
+  domaine ne s'ouvre ;
+- **le dossier est à quelqu'un** : le nonce du dossier du haut est une
+  fonction publique du volume, du dossier et du nom de qui il sert (`home`,
+  ou le nom du client). Il est posé tant que le dossier est vide, exigé dès
+  qu'il ne l'est plus ; la clé des noms du dossier en dérive, donc le
+  réécrire rend tous ses noms illisibles. C'est ce qui sépare les dossiers
+  privés de deux clients `partage`, qui ont le même domaine et la même clé.
+
+Les deux se vérifient sans clé, au démarrage, volume verrouillé. Limites,
+dites sans détour :
+
+- un compte **d'avant la 0.21.8** (propriétaire zéro) n'est lié à
+  personne : il est servi comme avant, l'échange y reste possible. Le
+  remède est celui de la note : reformater (une activation le fait). Un
+  compte lié ne se fait pas passer pour un compte d'avant : remettre le
+  propriétaire à zéro change sa clé ;
+- un dossier du haut **vidé hors ligne** de toutes ses entrées puis
+  échangé est accepté, vide, et lié à son nouveau client : c'est une
+  suppression (non couverte, voir plus bas), pas une lecture ; l'ancien
+  contenu de ce client, lui, reste lié à son nom et n'est rendu à personne
+  d'autre.
+
+**Le drapeau « chiffré » du volume n'est gardé que par une somme (limite,
+relecture de la 0.21.7, M3).** Qui écrit le disque éteint peut retirer le
+drapeau du superbloc. Depuis la 0.21.8, l'écrivain refuse de monter un
+volume qui dit ne pas chiffrer alors que l'un de ses domaines chiffre
+(`Corrupted`, `CipherMismatch`) : le service ne le sert pas en clair. Cela
+n'arrête pas qui réécrit aussi la table des domaines, ou **remplace le
+volume entier par un volume en clair** de son choix (un `prive/reseau/…`
+préparé d'avance) : le service le sert, les applications lisent ce qu'il
+contient, et ce qu'elles écrivent ensuite part en clair. Le seul signe est
+que la phrase n'est plus demandée. Rien sur le disque ne peut fermer ce
+cas ; ce qui le fermerait est hors d'Ardoise : un état gardé ailleurs que
+sur ce disque (« ce volume a été vu chiffré », son UUID, dans une variable
+du micrologiciel ou sur un autre support) qui fasse refuser de le servir en
+clair, ou à tout le moins un bureau qui dise à l'écran, à chaque démarrage,
+qu'un volume n'est pas chiffré.
 
 Ce qui reste vrai et n'est pas couvert : le nœud n'est toujours pas
 authentifié. Qui écrit le disque éteint peut **retirer** un fichier ou un
 dossier, remettre une **version ancienne** (§4.3), ou rendre un dossier
 illisible (toute entrée refusée fait refuser le listage entier : le défaut
-se voit, il ne se contourne pas). Un dossier aux noms clairs d'un domaine
-chiffré (entré plein dans le domaine, ou d'un volume 0.19/0.20) n'exige
-rien de ce qu'il tient au-delà de la règle 2 ; le service n'y donne aucun
-droit. Lier le drapeau de l'enfant dans les données associées du nom scellé
-fermerait aussi ce cas : c'est un changement de format, non fait ici.
+se voit, il ne se contourne pas — et il ne se **répare** pas non plus par
+le service ni par l'outil : supprimer, remplacer ou recréer ce nom rend la
+même erreur, et sous des noms scellés les entrées rangées après lui ne se
+listent plus, tout en restant atteignables par leur nom ; il n'y a pas
+encore de commande hors ligne qui retire la seule entrée fautive). Un
+dossier aux noms clairs d'un domaine chiffré (entré plein dans le domaine,
+ou d'un volume 0.19/0.20) n'exige rien de ce qu'il tient au-delà de la
+règle 2 ; le service n'y donne aucun droit. Le lecteur seul (`Filesystem`,
+l'outil de l'hôte), **verrouillé**, n'applique pas la règle 2 : il rend le
+contenu en clair d'un fichier falsifié tenu par un dossier aux noms clairs ;
+le service passe par l'écrivain, qui le refuse. Lier le drapeau de l'enfant
+dans les données associées du nom scellé fermerait aussi ces cas : c'est un
+changement de format, non fait ici. Une image aux noms multiples fait faire
+aux parcours du démarrage jusqu'à un pas par objet possible du volume avant
+le refus (borne juste, mais large sur une grande partition) : un déni de
+service que qui écrit le disque obtient aussi autrement.
 
 ## 2. Trois variantes
 

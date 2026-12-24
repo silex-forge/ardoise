@@ -552,13 +552,14 @@ impl Volume for Linked {
     }
     fn account(
         &mut self,
-        dirs: &[u64],
+        owner: u64,
+        dirs: &[(u64, &[u8])],
         quota: Quota,
         guard: bool,
         taken: &[u32],
         now: u64,
     ) -> Result<Account, Status> {
-        self.inner.account(dirs, quota, guard, taken, now)
+        self.inner.account(owner, dirs, quota, guard, taken, now)
     }
     fn write(&mut self, id: u64, offset: u64, data: &[u8], now: u64) -> Result<(), Status> {
         self.inner.write(id, offset, data, now)

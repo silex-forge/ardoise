@@ -156,15 +156,37 @@ fn a_tag_derived_before_a_restart_names_nothing_after_it() {
     assert_eq!(content(&mut child, b"secret.txt"), b"secret");
 }
 
-/// A2 : deux processus du service qui partiraient de la même époque (une
-/// horloge qui n'avance pas) sont le cas que l'époque ne couvre pas ; le
-/// service le dit à qui l'appelle au lieu de le taire. Sans époque, on ne
-/// dérive pas.
+/// A2, la décision du processus du service (relecture de la 0.21.7, m1 et
+/// m3) : sans révocation des poignées d'avant, personne ne dérive ; une
+/// horloge nulle (un noyau sans fréquence la rend telle à chaque processus)
+/// ne fait pas une époque, l'aléa prend sa place ; sans l'un ni l'autre,
+/// personne ne dérive.
 #[test]
-fn without_an_epoch_nothing_is_derived() {
+fn the_epoch_needs_the_revocation_and_a_clock_or_randomness_that_is_not_zero() {
+    use ardoise_serve::derive_epoch;
+    assert_eq!(derive_epoch(true, Some(7), Some(9)), Some(7));
+    assert_eq!(derive_epoch(false, Some(7), Some(9)), None);
+    assert_eq!(derive_epoch(true, Some(0), Some(9)), Some(9));
+    assert_eq!(derive_epoch(true, None, Some(9)), Some(9));
+    assert_eq!(derive_epoch(true, Some(0), Some(0)), None);
+    assert_eq!(derive_epoch(true, None, None), None);
+    // Seuls les 62 bits bas font le numéro : nuls, l'époque l'est aussi.
+    assert_eq!(derive_epoch(true, Some(DERIVED), Some(3)), Some(3));
+    assert_eq!(derive_epoch(true, Some(1 << 62), None), None);
+}
+
+/// Tant que le processus n'a pas d'époque, le service refuse de dériver ;
+/// et une époque redonnée plus petite ne fait pas reculer les numéros.
+#[test]
+fn numbers_never_go_back_within_a_process() {
     let server = world();
     let mut one = client(&server, 1);
     refused(one.derive(b"", false), Status::Unsupported);
+    server.borrow_mut().allow_derive(1_000);
+    let first = one.derive(b"", false).unwrap();
+    server.borrow_mut().allow_derive(5);
+    let second = one.derive(b"", false).unwrap();
+    assert!(second > first, "{second:#x} après {first:#x}");
 }
 
 // ---------------------------------------------------------------- A3
@@ -203,7 +225,9 @@ fn accounting_a_tree_where_a_directory_contains_itself_ends() {
         objects: 100,
     };
     assert_eq!(
-        volume.account(&[home], quota, false, &[], 5).map(|_| ()),
+        volume
+            .account(0, &[(home, b"home")], quota, false, &[], 5)
+            .map(|_| ()),
         Err(Status::Corrupted)
     );
     assert!(reads.get() < READS, "{} lectures", reads.get());
@@ -239,7 +263,9 @@ fn accounting_a_tree_with_twice_named_directories_is_bounded() {
         objects: 100,
     };
     assert_eq!(
-        volume.account(&[home], quota, false, &[], 5).map(|_| ()),
+        volume
+            .account(0, &[(home, b"home")], quota, false, &[], 5)
+            .map(|_| ()),
         Err(Status::Corrupted)
     );
     assert!(reads.get() < READS, "{} lectures", reads.get());

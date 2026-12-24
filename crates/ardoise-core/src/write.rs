@@ -778,6 +778,14 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let volatile = !dev.durable() && !opts.allow_volatile;
         let fs = Filesystem::mount(dev)?;
         let domains = fs.load_domains()?;
+        // Un domaine qui chiffre sur un volume qui dit ne pas chiffrer : le
+        // drapeau du superbloc a été retiré (il n'est gardé que par une
+        // somme), et tout ce qui s'écrirait partirait en clair (relecture
+        // de la 0.21.7, M3). Qui réécrit aussi la table des domaines n'est
+        // pas arrêté ici : la note du chiffrement le dit.
+        if !fs.sb.encrypted() && domains.iter().any(Domain::encrypted) {
+            return Err(corrupt(0, OBJ_DOMAINS)(FormatError::CipherMismatch));
+        }
         // Un volume d'avant 0.18.0 ne compte pas les objets de ses
         // domaines : avec le seul domaine système (qui ne les compte pas),
         // ses comptes sont justes et la prochaine validation le dit ; avec

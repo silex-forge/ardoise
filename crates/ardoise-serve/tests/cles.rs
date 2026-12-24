@@ -418,3 +418,198 @@ fn a_lock_in_the_middle_of_a_write_keeps_what_was_accepted_and_nothing_more() {
     client(&server, BUREAU).unlock(false, PHRASE).unwrap();
     assert_eq!(content(&mut client(&server, RESEAU), b"suivi"), first);
 }
+
+// ------------------------------------------------- relecture 0.21.7, M1
+
+#[path = "../../ardoise-core/tests/common/forge.rs"]
+mod forge;
+
+/// Deux clients `prive`, deux clients `partage` : quatre dossiers privés.
+const FOUR: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:partage:1M/64;\
+14:reseau:prive:64K/16;15:reglages:prive:64K/16";
+const EXPLORATEUR: u64 = 10;
+const REGLAGES: u64 = 15;
+
+/// Le résultat de chaque compte, par nom.
+type Accounts = Vec<(String, Result<(), Status>)>;
+
+/// L'admission d'`ardoised`, table `FOUR` ; rend le résultat de chaque
+/// compte, par nom.
+fn admit_four(server: &Shared) -> Accounts {
+    let table = parse_table(FOUR).unwrap();
+    let mut s = server.borrow_mut();
+    s.allow_derive(0);
+    for admission in &table {
+        s.admit(admission, 5).unwrap();
+    }
+    let results = s
+        .account(&table, 5)
+        .into_iter()
+        .map(|a| {
+            (
+                String::from_utf8_lossy(a.name).into_owned(),
+                a.result.map(|_| ()),
+            )
+        })
+        .collect();
+    s.commit().unwrap();
+    results
+}
+
+fn four(device: MemDevice, seed: u64) -> Shared {
+    let mut w = FsWriter::mount(device, WriteOptions::default()).unwrap();
+    w.set_entropy(Box::new(Fixed(seed))).unwrap();
+    Rc::new(RefCell::new(Server::new(ArdoiseVolume::new(w))))
+}
+
+/// Le volume de M1 : activé, un secret dans chacun des quatre dossiers
+/// privés, validé, éteint.
+fn four_private_folders() -> MemDevice {
+    let server = four(blank(), 1);
+    admit_four(&server);
+    client(&server, BUREAU).activate(PHRASE).unwrap();
+    assert!(server.borrow_mut().take_reformatted());
+    for (_, result) in admit_four(&server) {
+        result.unwrap();
+    }
+    write(&mut client(&server, BUREAU), b"Bienvenue.txt", b"bonjour");
+    write(&mut client(&server, RESEAU), b"secret", b"de reseau");
+    write(&mut client(&server, REGLAGES), b"secret", b"de reglages");
+    for caller in [BUREAU, EXPLORATEUR] {
+        let tag = client(&server, caller).private(true).unwrap();
+        write(&mut client(&server, tag), b"secret", b"du client partage");
+    }
+    device(server)
+}
+
+/// Échange, disque éteint, les objets que désignent `a` et `b` dans
+/// `prive` (noms en clair, sommes recalculées).
+fn swap_private(dev: &mut MemDevice, a: &[u8], b: &[u8]) {
+    let fs = ardoise_core::Filesystem::mount(dev.clone()).unwrap();
+    let budget = &mut ardoise_core::Budget::new(1 << 16);
+    let (prive, _) = fs.resolve(b"prive", budget).unwrap();
+    forge::forge_entries(dev, prive, |entries| {
+        let at = |name: &[u8]| entries.iter().position(|e| e.name == name).unwrap();
+        let (i, j) = (at(a), at(b));
+        let (x, y) = (entries[i].object, entries[j].object);
+        entries[i].object = y;
+        entries[j].object = x;
+    });
+}
+
+/// Redémarre sur `dev`, déverrouille, refait l'admission : le résultat de
+/// chaque compte, et le serveur.
+fn restarted(dev: MemDevice) -> (Shared, Accounts) {
+    let server = four(dev, 5);
+    // Les comptes se font au démarrage, verrouillé : les liens se
+    // vérifient sans clé, et la réponse ne change pas une fois ouvert.
+    let locked = admit_four(&server);
+    client(&server, BUREAU).unlock(false, PHRASE).unwrap();
+    let results = admit_four(&server);
+    assert_eq!(locked, results);
+    (server, results)
+}
+
+fn result_of(results: &[(String, Result<(), Status>)], name: &str) -> Result<(), Status> {
+    results.iter().find(|(n, _)| n == name).unwrap().1
+}
+
+/// Sans falsification, le volume redémarre et chacun retrouve son secret.
+#[test]
+fn private_folders_survive_a_restart_each_with_its_owner() {
+    let (server, results) = restarted(four_private_folders());
+    for (name, result) in &results {
+        assert_eq!(*result, Ok(()), "{name}");
+    }
+    assert_eq!(
+        content(&mut client(&server, RESEAU), b"secret"),
+        b"de reseau"
+    );
+    assert_eq!(
+        content(&mut client(&server, REGLAGES), b"secret"),
+        b"de reglages"
+    );
+}
+
+/// M1 : les entrées `reseau` et `reglages` du dossier clair `prive` sont
+/// échangées hors ligne. Chaque dossier est lié à son client : aucun des
+/// deux comptes n'est accepté, personne ne lit le secret de l'autre.
+#[test]
+fn swapping_two_guarded_private_folders_offline_is_refused() {
+    let mut dev = four_private_folders();
+    swap_private(&mut dev, b"reseau", b"reglages");
+    let (server, results) = restarted(dev);
+    assert_eq!(result_of(&results, "reseau"), Err(Status::Corrupted));
+    assert_eq!(result_of(&results, "reglages"), Err(Status::Corrupted));
+    for caller in [RESEAU, REGLAGES] {
+        assert!(
+            client(&server, caller)
+                .open(b"secret", ardoise_proto::OpenFlags::READ)
+                .is_err()
+        );
+    }
+}
+
+/// M1, dans le compte commun : les dossiers privés de deux clients
+/// `partage` ont le même domaine, donc la même clé ; l'échange est refusé
+/// par le lien de chaque dossier à son client.
+#[test]
+fn swapping_two_private_folders_of_the_shared_account_offline_is_refused() {
+    let mut dev = four_private_folders();
+    swap_private(&mut dev, b"bureau", b"explorateur");
+    let (server, results) = restarted(dev);
+    assert_eq!(result_of(&results, "home"), Err(Status::Corrupted));
+    for caller in [BUREAU, EXPLORATEUR] {
+        assert!(client(&server, caller).private(false).is_err());
+    }
+}
+
+/// M1, entre les deux sortes de comptes.
+#[test]
+fn swapping_a_guarded_folder_with_one_of_the_shared_account_is_refused() {
+    let mut dev = four_private_folders();
+    swap_private(&mut dev, b"reseau", b"explorateur");
+    let (_, results) = restarted(dev);
+    assert_eq!(result_of(&results, "reseau"), Err(Status::Corrupted));
+    // Le compte commun trouve le dossier de `reseau` dans un autre
+    // domaine et ne l'en sort pas (M2) : refusé avant même le lien.
+    assert_eq!(result_of(&results, "home"), Err(Status::InvalidMove));
+}
+
+/// Un compte d'avant la 0.21.8 (propriétaire zéro, dossier au nonce tiré de
+/// l'aléa, déjà plein) n'est lié à personne : il est servi comme avant,
+/// sans migration, et son client retrouve ses fichiers.
+#[test]
+fn an_account_from_before_is_served_unbound() {
+    use ardoise_format::{DomainKind, OBJ_ROOT, ObjectKind};
+    let budget = &mut ardoise_core::Budget::new(1 << 16);
+    let mut w = FsWriter::mount(blank(), WriteOptions::default()).unwrap();
+    w.set_entropy(Box::new(Fixed(2))).unwrap();
+    w.activate(PHRASE).unwrap();
+    let prive = w
+        .create(OBJ_ROOT, b"prive", ObjectKind::Directory, budget)
+        .unwrap();
+    let reseau = w
+        .create(prive, b"reseau", ObjectKind::Directory, budget)
+        .unwrap();
+    let old = w
+        .create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config)
+        .unwrap();
+    w.set_domain(reseau, old, budget).unwrap();
+    let file = w
+        .create(reseau, b".reseau", ObjectKind::File, budget)
+        .unwrap();
+    w.write_at(file, 0, b"maison:essai", budget).unwrap();
+    w.sync().unwrap();
+    assert!(!w.names_bound(reseau, b"reseau", budget).unwrap());
+
+    let server = four(w.into_device(), 5);
+    admit_four(&server);
+    client(&server, BUREAU).unlock(false, PHRASE).unwrap();
+    let results = admit_four(&server);
+    assert_eq!(result_of(&results, "reseau"), Ok(()));
+    assert_eq!(
+        content(&mut client(&server, RESEAU), b".reseau"),
+        b"maison:essai"
+    );
+}

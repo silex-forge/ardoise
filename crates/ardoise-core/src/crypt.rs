@@ -36,6 +36,7 @@ const RECOVERY_KEY: Label = Label::new(b"ardoise.recovery-key.v1");
 const EXTENT_AD: &[u8] = b"ardoise.extent.v1";
 const INLINE_AD: &[u8] = b"ardoise.inline.v1";
 const NAMES_KEY: Label = Label::new(b"ardoise.names-key.v1");
+const BOUND_NAMES: Label = Label::new(b"ardoise.bound-names.v1");
 const NAME_HASH: Label = Label::new(b"ardoise.name-hash.v1");
 const NAME_AD: &[u8] = b"ardoise.name.v1";
 const SLOT_AD: &[u8] = b"ardoise.keyslot.v1";
@@ -527,6 +528,22 @@ impl NameKey {
         }
         Ok(plain)
     }
+}
+
+/// Le nonce d'un dossier **lié** à `label` (0.21.8) : fonction publique du
+/// volume, du dossier et du nom de qui il sert. Sans secret : ce qui lie,
+/// c'est que la clé des noms dérive de ce nonce — le changer rend tous
+/// les noms du dossier illisibles.
+pub(crate) fn bound_nonce(
+    uuid: &[u8; 16],
+    dir: u64,
+    label: &[u8],
+) -> Result<[u8; OBJECT_NONCE_LEN], Error> {
+    let key = hkdf_sha512(&BOUND_NAMES, uuid, &[label], &[&dir.to_le_bytes()]).map_err(bug)?;
+    key.expose()
+        .first_chunk::<OBJECT_NONCE_LEN>()
+        .copied()
+        .ok_or(Error::TooLarge)
 }
 
 #[cfg(test)]

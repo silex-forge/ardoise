@@ -76,8 +76,9 @@ au-dessus, ni `..`, ni chemin absolu, ni lien, ni renommage.
   pas les autres ; au-delà, `Limit`. Une étiquette n'est jamais redonnée,
   ni par un processus du service ni par le suivant (0.21.7) : les numéros
   partent de l'**époque** du processus, l'horloge monotone du noyau lue à
-  son démarrage (à défaut, un mot d'aléa du processeur ; sans l'un ni
-  l'autre, personne ne dérive).
+  son démarrage (nulle ou absente : un mot d'aléa du processeur, non
+  nul ; sans l'un ni l'autre, personne ne dérive — 0.21.8,
+  `ardoise_serve::derive_epoch`).
 - **Durée** : celle du processus du service. Le noyau, lui, **garde** les
   poignées des clients quand `init` relance le service (même point de
   réception, nouveau processus) : avant la 0.21.7, le service relancé

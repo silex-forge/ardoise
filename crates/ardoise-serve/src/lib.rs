@@ -257,13 +257,14 @@ pub trait Volume {
     /// [`Status::Unsupported`], ou le refus du volume.
     fn account(
         &mut self,
-        dirs: &[u64],
+        owner: u64,
+        dirs: &[(u64, &[u8])],
         quota: Quota,
         guard: bool,
         taken: &[u32],
         now: u64,
     ) -> Result<Account, Status> {
-        let _ = (dirs, quota, guard, taken, now);
+        let _ = (owner, dirs, quota, guard, taken, now);
         Err(Status::Unsupported)
     }
 
@@ -407,6 +408,31 @@ pub enum Readmission {
     /// Le volume a été déverrouillé : rien n'est oublié.
     Unlocked,
 }
+
+/// L'époque d'un processus du service, pour [`Server::allow_derive`], ou
+/// `None` : personne ne dérivera. `revoked` : le noyau a coupé toutes les
+/// poignées dérivées d'avant ; `clock` : son horloge monotone, en
+/// nanosecondes ; `random` : un mot d'aléa du processeur.
+///
+/// - Sans la révocation, rien : une vieille poignée vivrait encore.
+/// - L'horloge d'abord, que deux processus successifs ne lisent jamais
+///   égale — sauf nulle (un noyau sans fréquence d'horloge rend zéro à
+///   chacun, relecture de la 0.21.7, m1) : elle ne compte alors pas.
+/// - À défaut l'aléa, non nul (deux époques ne se suivent plus, elles ne
+///   se rencontrent qu'avec une chance sur 2⁶² par étiquette).
+#[must_use]
+pub fn derive_epoch(revoked: bool, clock: Option<u64>, random: Option<u64>) -> Option<u64> {
+    let known = |n: &u64| *n & ((DERIVED - 1) >> 1) != 0;
+    if !revoked {
+        return None;
+    }
+    clock.filter(known).or_else(|| random.filter(known))
+}
+
+/// À qui est le compte commun de `home` ([`Volume::account`]) ; le compte
+/// gardé d'un client `prive` est à son appelant (son rang plus un : jamais
+/// zéro, qui dit « compte d'avant la 0.21.8, lié à personne »).
+pub const COMMON_OWNER: u64 = u64::MAX;
 
 /// Une poignée dérivée vivante.
 #[derive(Clone, Copy, Debug)]
@@ -709,9 +735,11 @@ impl<V: Volume> Server<V> {
     /// détenteur le dossier du nouveau (constat A2 de l'audit du
     /// 2026-12-24). Le processus du service coupe en plus, avant de
     /// servir, toutes les poignées dérivées d'avant (`ardoise_boucle`).
-    pub const fn allow_derive(&mut self, epoch: u64) {
+    ///
+    /// Rappelée, elle ne fait jamais reculer les numéros.
+    pub fn allow_derive(&mut self, epoch: u64) {
         self.deriving = true;
-        self.last_derived = epoch & ((DERIVED - 1) >> 1);
+        self.last_derived = self.last_derived.max(epoch & ((DERIVED - 1) >> 1));
     }
 
     /// L'étiquette de la poignée à joindre à la réponse que [`Server::serve`]
@@ -731,8 +759,8 @@ impl<V: Volume> Server<V> {
     /// Le noyau a refusé de révoquer `tag` : l'étiquette sera rendue de
     /// nouveau par [`Server::take_revoked`] (0.21.7). Au plus
     /// [`DERIVED_MAX`] étiquettes attendent ainsi ; au-delà, la plus
-    /// ancienne est abandonnée (le service ne la connaît plus : elle ne
-    /// donne aucun droit).
+    /// ancienne est abandonnée. Aucune ne donne de droit : sortie de la
+    /// table du service, jamais redonnée, coupée à la relance suivante.
     pub fn revoke_again(&mut self, tag: u64) {
         if !self.revoked.contains(&tag) {
             if self.revoked.len() >= DERIVED_MAX {
@@ -1043,9 +1071,14 @@ impl<V: Volume> Server<V> {
                     _ => Status::NotFound,
                 })
                 .and_then(|home| {
-                    let mut dirs = alloc::vec![home.root];
-                    dirs.extend(shared.iter().filter_map(|a| private(self, a.caller)));
-                    self.volume.account(&dirs, quota, false, &taken, now)
+                    let mut dirs = alloc::vec![(home.root, SHARED_DIR)];
+                    dirs.extend(
+                        shared
+                            .iter()
+                            .filter_map(|a| private(self, a.caller).map(|dir| (dir, a.name))),
+                    );
+                    self.volume
+                        .account(COMMON_OWNER, &dirs, quota, false, &taken, now)
                 });
             match result {
                 Ok(account) => {
@@ -1076,8 +1109,14 @@ impl<V: Volume> Server<V> {
             let result = private(self, admission.caller)
                 .ok_or(missing)
                 .and_then(|dir| {
-                    self.volume
-                        .account(&[dir], admission.quota, true, &taken, now)
+                    self.volume.account(
+                        admission.caller.saturating_add(1),
+                        &[(dir, admission.name)],
+                        admission.quota,
+                        true,
+                        &taken,
+                        now,
+                    )
                 });
             match result {
                 Ok(account) => {

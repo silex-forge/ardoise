@@ -214,12 +214,14 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 return Err(Error::CrossDomain);
             }
             // Un dossier vide prend les noms de son domaine (chiffrés ou
-            // non, 0.21.0) ; plein, il garde les siens, sauf à sortir d'un
-            // domaine chiffré, refusé.
+            // non, 0.21.0) ; plein, il garde les siens, sauf s'ils sont
+            // scellés : la clé de ses noms est celle de son domaine, il
+            // n'en sort ni vers le clair ni vers un autre domaine chiffré
+            // (relecture de la 0.21.7, M2 : ses noms devenaient illisibles).
             let nonce = match (dir, w.encrypted_domain(domain), sealed, empty) {
                 (true, true, false, true) => Some(Some(w.fresh_nonce()?)),
                 (true, false, true, true) => Some(None),
-                (true, false, true, false) => return Err(Error::CrossDomain),
+                (true, _, true, false) => return Err(Error::CrossDomain),
                 _ => None,
             };
             let o = w.obj_mut(id, budget)?;

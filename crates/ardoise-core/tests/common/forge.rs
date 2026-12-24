@@ -136,3 +136,16 @@ pub fn forge_entries(dev: &mut MemDevice, dir: u64, edit: impl FnOnce(&mut Vec<D
         n.content = NodeContent::Directory(Some(root));
     });
 }
+
+/// Réécrit le superbloc retenu par `edit`, sommes refaites, sur ses deux
+/// copies (aucune n'est liée à une clé).
+pub fn forge_superblock(dev: &mut MemDevice, edit: impl FnOnce(&mut Superblock)) {
+    let mut sb = superblock(dev);
+    edit(&mut sb);
+    let n = dev.block_count();
+    for mirror in [false, true] {
+        let copy = Superblock { mirror, ..sb };
+        let at = position(n.min(sb.total_blocks), sb.slot(), mirror);
+        *dev.block_mut(at).unwrap() = copy.encode().unwrap();
+    }
+}

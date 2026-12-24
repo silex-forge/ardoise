@@ -15,7 +15,9 @@
 
 use ardoise_proto::{DATA_MAX, LABEL, Status, Words};
 use ardoise_rt::{Buffer, EXIT_KERNEL, data_len, fail, handles, protocol, say};
-use ardoise_serve::{DERIVED, Readmission, ReadmitError, Server, Volume, wipe_secrets};
+use ardoise_serve::{
+    DERIVED, DERIVED_MAX, Readmission, ReadmitError, Server, Volume, derive_epoch, wipe_secrets,
+};
 use core::cell::RefCell;
 
 use basalte_sys::{
@@ -130,11 +132,13 @@ fn serve_with<V: Volume>(
 /// jusqu'à ce que plus rien de visé ne vive (Basalte `b77e720`,
 /// `user/sys/src/lib.rs`) : un appel par étiquette suffit (constat A10 de
 /// l'audit du 2026-12-24, qui tombe à cette révision). Une révocation que
-/// le noyau refuse n'est plus tue : l'étiquette est rendue au service, qui
-/// la représentera après la demande suivante (elle ne vaut de toute façon
-/// plus rien pour lui, sortie de sa table).
+/// le noyau refuse est dite au journal, et l'étiquette rendue au service,
+/// qui la représentera après la demande suivante, dans la limite de ce
+/// qu'il garde (`Server::revoke_again`). Elle ne donne de toute façon
+/// plus aucun droit : sortie de sa table, jamais redonnée, coupée à la
+/// relance suivante.
 fn revoke<V: Volume>(endpoint: u64, server: &mut Server<V>) {
-    let mut failed = [0u64; 8];
+    let mut failed = [0u64; DERIVED_MAX];
     let mut count = 0usize;
     while let Some(tag) = server.take_revoked() {
         if endpoint_revoke(endpoint, u64::MAX, tag).is_err()
@@ -143,6 +147,9 @@ fn revoke<V: Volume>(endpoint: u64, server: &mut Server<V>) {
             *slot = tag;
             count = count.saturating_add(1);
         }
+    }
+    if count > 0 {
+        say(b"a derived handle could not be revoked, will be tried again");
     }
     for tag in failed.iter().take(count) {
         server.revoke_again(*tag);
@@ -174,21 +181,13 @@ pub fn serve_derivable<V: Volume>(
     // que tout numéro donné avant lui. Si l'une des deux protections manque
     // (révocation refusée, ni horloge ni aléa), personne ne dérive.
     let cut = endpoint_revoke(endpoint, SERVER_TAG, SERVER_TAG).is_ok();
-    match (cut, epoch()) {
-        (true, Some(epoch)) => server.allow_derive(epoch),
-        (false, _) => say(b"derived handles of a previous run not revoked, none will be given"),
-        (true, None) => say(b"neither clock nor randomness for an epoch, no derived handle"),
+    let clock = clock_now(0).ok();
+    match derive_epoch(cut, clock, basalte_sys::hardware_random()) {
+        Some(epoch) => server.allow_derive(epoch),
+        None if cut => say(b"neither clock nor randomness for an epoch, no derived handle"),
+        None => say(b"derived handles of a previous run not revoked, none will be given"),
     }
     serve_with(name, endpoint, buffer, server, spy, reformatted)
-}
-
-/// L'époque de ce processus : l'horloge monotone du noyau (genre 0), en
-/// nanosecondes depuis le démarrage de la machine, que deux processus
-/// successifs du service ne lisent jamais égale ; sans elle, un mot
-/// d'aléa du processeur (deux époques ne se suivent alors plus, elles ne
-/// se rencontrent qu'avec une chance sur 2⁶² par étiquette).
-fn epoch() -> Option<u64> {
-    clock_now(0).ok().or_else(basalte_sys::hardware_random)
 }
 
 /// Répond à une dérivation acceptée en joignant la poignée `tag`,

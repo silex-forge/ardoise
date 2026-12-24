@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-core"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "ardoise-format",
  "ardoise-proto",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-disk"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "ardoise-core",
  "ardoise-ext4",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-ext4"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "ardoise-core",
  "ardoise-format",
@@ -53,14 +53,14 @@ dependencies = [
 
 [[package]]
 name = "ardoise-format"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "gres-essai",
 ]
 
 [[package]]
 name = "ardoise-fuzz"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "ardoise-core",
  "ardoise-disk",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-proto"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "gres-essai",
  "rustc-std-workspace-core",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-serve"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "ardoise-core",
  "ardoise-disk",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-sim"
-version = "0.21.7"
+version = "0.21.8"
 dependencies = [
  "ardoise-core",
  "ardoise-disk",

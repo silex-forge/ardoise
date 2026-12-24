@@ -21,7 +21,7 @@ mod common;
 use ardoise_core::{Error, Filesystem, FsWriter, MemDevice, Secret};
 use ardoise_format::{DomainKind, FormatError, NodeContent, OBJ_ROOT, ObjectKind};
 use common::chiffre::*;
-use common::forge::{forge_entries, forge_node};
+use common::forge::{forge_entries, forge_node, forge_superblock};
 
 const INJECTED: &[u8] = b"INJECTE-PAR-L-ATTAQUANT";
 const REWRITTEN: &[u8] = b"PHRASE-WIFI-REECRITE-APRES-COUP";
@@ -258,4 +258,71 @@ fn an_entry_whose_object_has_another_parent_is_refused() {
     let w = mount(dev, 4);
     bad_parent(w.lookup(a, b"x", &mut budget()).map(|_| ()));
     bad_parent(w.list(a, None, 8, &mut budget()).map(|_| ()));
+}
+
+/// Relecture de la 0.21.7, M2 : un dossier aux noms scellés, non vide, ne
+/// change pas de domaine — la clé de ses noms est celle de son domaine,
+/// et ils devenaient tous illisibles. Refusé, et le dossier se liste
+/// toujours.
+#[test]
+fn a_sealed_directory_with_names_never_changes_domain() {
+    let mut v = activated();
+    let b = &mut budget();
+    let top =
+        v.w.create(OBJ_ROOT, b"haut", ObjectKind::Directory, b)
+            .unwrap();
+    let from = v.w.stat(v.prive, b).unwrap().domain;
+    v.w.set_domain(top, from, b).unwrap();
+    assert!(v.w.sealed(top, b).unwrap());
+    put(&mut v.w, top, b"dedans", b"contenu");
+    v.w.sync().unwrap();
+    let other =
+        v.w.create_encrypted_domain(u64::MAX, 0, 0, DomainKind::Config)
+            .unwrap();
+    assert_eq!(v.w.move_to_domain(top, other, b), Err(Error::CrossDomain));
+    assert_eq!(v.w.stat(top, b).unwrap().domain, from);
+    let names: Vec<_> =
+        v.w.list(top, None, 8, b)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+    assert_eq!(names, [b"dedans".to_vec()]);
+}
+
+/// Relecture de la 0.21.7, M3 : le drapeau « chiffré » du superbloc est
+/// retiré hors ligne (une somme le garde, pas une clé). Les domaines
+/// disent encore qu'ils chiffrent : l'écrivain, par lequel passe le
+/// service, refuse le volume au lieu de le servir en clair.
+#[test]
+fn a_volume_whose_encryption_flag_was_removed_offline_is_not_served_in_clear() {
+    let (mut dev, _, _) = private_file();
+    forge_superblock(&mut dev, |sb| {
+        sb.incompat &= !ardoise_format::INCOMPAT_ENCRYPTION;
+    });
+    let r = FsWriter::mount(dev, ardoise_core::WriteOptions::default());
+    cipher_mismatch(r.map(|_| ()));
+}
+
+/// Relecture de la 0.21.7, m6 : l'écrivain **verrouillé** refuse lui aussi
+/// d'écrire dans un fichier falsifié « en clair » d'un domaine chiffré, et
+/// une rotation passe à côté sans le lire ni le resceller : il reste
+/// refusé.
+#[test]
+fn a_forged_clear_file_is_refused_locked_and_survives_no_rotation() {
+    let (mut dev, prive, x) = private_file();
+    forge_node(&mut dev, x, |n| {
+        n.object_nonce = None;
+        n.size = INJECTED.len() as u64;
+        n.content = NodeContent::Inline(INJECTED.to_vec());
+    });
+    let mut w = mount(dev.clone(), 9);
+    cipher_mismatch(w.write_at(x, 0, REWRITTEN, &mut budget()));
+    cipher_mismatch(w.truncate(x, 0, &mut budget()));
+    assert!(!w.pending());
+    let mut w = unlocked(dev);
+    w.rotate(PHRASE, OTHER).unwrap();
+    cipher_mismatch(w.lookup(prive, b"x", &mut budget()));
+    let mut buf = [0u8; 64];
+    cipher_mismatch(w.read_at(x, 0, &mut buf, &mut budget()));
 }

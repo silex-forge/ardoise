@@ -168,6 +168,59 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         Ok(nonce && self.encrypted_domain(domain))
     }
 
+    /// Lie le dossier `dir`, scellé et **vide**, à `label` (0.21.8) : son
+    /// nonce devient celui que [`FsWriter::names_bound`] attend pour ce
+    /// nom. Le service lie ainsi le dossier du haut de chaque compte à qui
+    /// il sert : l'entrée en clair qui y mène ne se détourne plus vers le
+    /// dossier d'un autre. Sans clé (un compte se fait verrouillé).
+    ///
+    /// # Errors
+    /// [`Error::NotADirectory`], [`Error::NotEncrypted`] (noms en clair),
+    /// [`Error::NotEmpty`] (des noms y sont scellés sous l'ancien nonce).
+    pub fn bind_names(
+        &mut self,
+        dir: u64,
+        label: &[u8],
+        budget: &mut crate::Budget,
+    ) -> Result<(), Error> {
+        let nonce = crypt::bound_nonce(&self.fs.sb.uuid, dir, label)?;
+        self.atomically(|w| {
+            let o = w.obj_mut(dir, budget)?;
+            if o.node.kind != ObjectKind::Directory {
+                return Err(Error::NotADirectory);
+            }
+            if o.node.object_nonce.is_none() {
+                return Err(Error::NotEncrypted);
+            }
+            if o.node.size != 0 {
+                return Err(Error::NotEmpty);
+            }
+            o.node.object_nonce = Some(nonce);
+            Ok(())
+        })
+    }
+
+    /// Le dossier `dir` est-il lié à `label` ([`FsWriter::bind_names`]),
+    /// modifications en attente comprises ? Se lit sans clé. Un nonce
+    /// réécrit hors ligne pour répondre oui ne donne rien : les noms du
+    /// dossier, scellés sous l'ancien, ne s'ouvrent plus.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`]…
+    pub fn names_bound(
+        &self,
+        dir: u64,
+        label: &[u8],
+        budget: &mut crate::Budget,
+    ) -> Result<bool, Error> {
+        let nonce = match self.dirty.get(&dir) {
+            Some(o) if o.removed => return Err(Error::NotFound),
+            Some(o) => o.node.object_nonce,
+            None => self.fs.node(dir, budget)?.object_nonce,
+        };
+        Ok(nonce == Some(crypt::bound_nonce(&self.fs.sb.uuid, dir, label)?))
+    }
+
     /// Peut-on faire ici un objet chiffré (0.21.4) ? Toujours sur un volume
     /// en clair, où rien n'est à chiffrer ; sur un volume chiffré, il faut
     /// la clé ([`Error::Locked`]) et de l'aléa ([`Error::NoEntropy`]).
