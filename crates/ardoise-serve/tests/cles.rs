@@ -534,6 +534,10 @@ fn result_of(results: &[(String, Result<(), Status>)], name: &str) -> Result<(),
 
 /// Sans falsification, le volume redémarre et chacun retrouve son secret.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn private_folders_survive_a_restart_each_with_its_owner() {
     let (server, results) = restarted(four_private_folders());
     for (name, result) in &results {
@@ -553,6 +557,10 @@ fn private_folders_survive_a_restart_each_with_its_owner() {
 /// échangées hors ligne. Chaque dossier est lié à son client : aucun des
 /// deux comptes n'est accepté, personne ne lit le secret de l'autre.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn swapping_two_guarded_private_folders_offline_is_refused() {
     let mut dev = four_private_folders();
     swap_private(&mut dev, b"reseau", b"reglages");
@@ -572,6 +580,10 @@ fn swapping_two_guarded_private_folders_offline_is_refused() {
 /// `partage` ont le même domaine, donc la même clé ; l'échange est refusé
 /// par le lien de chaque dossier à son client.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn swapping_two_private_folders_of_the_shared_account_offline_is_refused() {
     let mut dev = four_private_folders();
     swap_private(&mut dev, b"bureau", b"explorateur");
@@ -584,6 +596,10 @@ fn swapping_two_private_folders_of_the_shared_account_offline_is_refused() {
 
 /// M1, entre les deux sortes de comptes.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn swapping_a_guarded_folder_with_one_of_the_shared_account_is_refused() {
     let mut dev = four_private_folders();
     swap_private(&mut dev, b"reseau", b"explorateur");
@@ -658,6 +674,10 @@ fn shared_secret(server: &Shared, caller: u64) -> Result<Vec<u8>, ()> {
 /// système à l'autre. Même volume, un service ajouté avant, des rangs
 /// décalés, un ordre changé : chacun retrouve son compte et son secret.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn accounts_follow_the_names_when_the_manifest_is_reordered() {
     const MOVED: &[u8] = b"16:reglages:prive:64K/16;3:horloge:prive:64K/16;\
 9:bureau:partage+cles:1M/64;11:explorateur:partage:1M/64;15:reseau:prive:64K/16";
@@ -686,6 +706,10 @@ fn accounts_follow_the_names_when_the_manifest_is_reordered() {
 /// que ses comptes sont liés : un compte chiffré sans propriétaire y est
 /// refusé.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_bound_account_is_not_downgraded_to_an_account_from_before() {
     let mut dev = four_private_folders();
     let (reseau, d1) = private_dir(&dev, b"reseau");
@@ -751,6 +775,10 @@ fn a_bound_account_is_not_downgraded_to_an_account_from_before() {
 /// remis à zéro) donne un volume que ni la phrase ni rien n'ouvre : aucun
 /// secret n'y sera jamais écrit.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn the_mark_of_bound_accounts_cannot_be_removed_offline() {
     let mut dev = four_private_folders();
     let (reseau, d1) = private_dir(&dev, b"reseau");
@@ -781,6 +809,10 @@ fn the_mark_of_bound_accounts_cannot_be_removed_offline() {
 /// nom : le compte est accepté, mais les noms, scellés sous l'ancien nonce,
 /// ne s'ouvrent plus. Personne ne lit le secret de l'autre.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_swap_with_the_expected_nonce_rewritten_opens_no_name() {
     let mut dev = four_private_folders();
     let (bureau, _) = private_dir(&dev, b"bureau");
@@ -805,6 +837,10 @@ fn a_swap_with_the_expected_nonce_rewritten_opens_no_name() {
 /// nœud remplacé par celui de l'autre client, pour passer le contrôle du
 /// propriétaire. Le lien du dossier à son nom refuse.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_swap_with_the_domain_of_the_node_rewritten_is_refused() {
     let mut dev = four_private_folders();
     let (reseau, d1) = private_dir(&dev, b"reseau");
@@ -822,6 +858,10 @@ fn a_swap_with_the_domain_of_the_node_rewritten_is_refused() {
 /// n1 : l'entrée d'un client recopiée sous le nom d'un autre (deux noms,
 /// un dossier) est refusée dès l'admission.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_private_folder_named_twice_is_refused_at_admission() {
     let mut dev = four_private_folders();
     let fs = ardoise_core::Filesystem::mount(dev.clone()).unwrap();
@@ -848,6 +888,10 @@ fn a_private_folder_named_twice_is_refused_at_admission() {
 /// vides, et liés à nouveau. La suppression n'est pas couverte ; aucun
 /// secret ne passe d'un client à l'autre.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn folders_emptied_then_swapped_are_accepted_empty() {
     let mut dev = four_private_folders();
     let (bureau, _) = private_dir(&dev, b"bureau");
@@ -882,6 +926,10 @@ fn folders_emptied_then_swapped_are_accepted_empty() {
 /// dans le compte commun. Lui seul est écarté : `home` et les autres
 /// clients `partage` sont servis.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_client_moved_to_the_shared_space_does_not_take_the_shared_account_down() {
     const MOVED: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:partage:1M/64;\
 14:reseau:partage:64K/16;15:reglages:prive:64K/16";
@@ -905,6 +953,10 @@ fn a_client_moved_to_the_shared_space_does_not_take_the_shared_account_down() {
 /// compte refusé, et **rien n'est écrit** : pas de domaine neuf laissé à
 /// chaque démarrage.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_client_moved_to_the_private_space_leaves_no_domain_behind() {
     const MOVED: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:prive:64K/16;\
 14:reseau:prive:64K/16;15:reglages:prive:64K/16";
@@ -928,6 +980,10 @@ fn a_client_moved_to_the_private_space_leaves_no_domain_behind() {
 /// personne : il se monte, se déverrouille et se lit sans migration, et
 /// l'on y écrit encore. Il reste non lié (c'est dit : reformater).
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_volume_made_by_0_21_6_is_served_without_migration() {
     let dev = made_by_0_21_6();
     let w = FsWriter::mount(dev.clone(), WriteOptions::default()).unwrap();
@@ -1017,6 +1073,10 @@ fn no_client_is_named_like_the_shared_or_the_private_folder() {
 /// clair (un volume déjà chiffré la refuse), l'ancienne table n'est plus
 /// là pour y essayer la phrase.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn an_image_from_before_put_back_opens_only_under_its_own_phrase() {
     // La phrase neuve du volume reformaté n'ouvre pas l'ancienne image.
     let server = four(made_by_0_21_6(), 5);
@@ -1036,6 +1096,10 @@ fn an_image_from_before_put_back_opens_only_under_its_own_phrase() {
 /// tous ses comptes) : le déverrouillage échoue, comme pour la marque
 /// retirée. Elle est liée à chaque emplacement de la table des clés.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn the_mark_of_bound_accounts_cannot_be_added_offline() {
     let mut dev = made_by_0_21_6();
     forge::forge_keys(&mut dev, |table| {
@@ -1059,6 +1123,10 @@ fn the_mark_of_bound_accounts_cannot_be_added_offline() {
 /// Un volume d'avant change de phrase et tourne sa clé maîtresse : il reste
 /// lisible, et reste **non lié** (la rotation ne pose pas la marque).
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_volume_from_before_changes_phrase_and_rotates_and_stays_unbound() {
     let (server, _) = restarted(made_by_0_21_6());
     client(&server, BUREAU)
@@ -1090,6 +1158,10 @@ fn a_volume_from_before_changes_phrase_and_rotates_and_stays_unbound() {
 /// dossier d'un compte d'avant, accepté — personne n'y est protégé de
 /// l'échange avant le reformatage.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_client_added_on_a_volume_from_before_is_bound_but_not_protected() {
     const MORE: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:partage:1M/64;\
 14:reseau:prive:64K/16;15:reglages:prive:64K/16;16:horloge:prive:64K/16";
@@ -1119,6 +1191,10 @@ fn a_client_added_on_a_volume_from_before_is_bound_but_not_protected() {
 /// entrées du dossier clair `prive` sont retirées ; au redémarrage chaque
 /// client retrouve un dossier neuf, vide et lié.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn detaching_the_entries_of_refused_accounts_lets_the_service_start_anew() {
     let mut dev = four_private_folders();
     swap_private(&mut dev, b"reseau", b"reglages");

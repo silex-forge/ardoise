@@ -148,6 +148,10 @@ fn an_orphan_directory_is_reclaimed_with_all_it_holds() {
 /// m4, sous des noms scellés : il faut la clé pour trouver le nom, et les
 /// entrées rangées après la fautive se listent de nouveau.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_refused_entry_under_sealed_names_is_detached_with_the_key() {
     let mut v = activated();
     let x = put(&mut v.w, v.prive, b"x", b"secret");
@@ -187,6 +191,10 @@ fn a_refused_entry_under_sealed_names_is_detached_with_the_key() {
 /// tenu par un dossier aux noms clairs, où la recherche du nom ne l'arrête
 /// pas.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn the_locked_reader_refuses_a_clear_file_of_an_encrypting_domain() {
     let mut v = activated();
     let b = &mut budget();
@@ -219,6 +227,10 @@ fn the_locked_reader_refuses_a_clear_file_of_an_encrypting_domain() {
 /// le refuse (`BadSize`, même règle à la lecture et à l'écriture) : il
 /// n'atteint jamais `bind_names`.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_directory_node_said_empty_that_keeps_its_entries_is_no_node() {
     let mut v = activated();
     put(&mut v.w, v.prive, b"x", b"secret");
@@ -234,6 +246,10 @@ fn a_directory_node_said_empty_that_keeps_its_entries_is_no_node() {
 /// n4 : un nom vide ne lie rien, et le dit (`InvalidName`, pas une erreur
 /// interne).
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn an_empty_label_binds_nothing() {
     let mut v = activated();
     let b = &mut budget();
@@ -282,6 +298,10 @@ fn inject(dev: &mut MemDevice, f: u64) {
 /// domaine **n'est pas dans la table** n'est pas « en clair » pour autant :
 /// refusé, jamais rendu.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn the_locked_reader_refuses_a_clear_file_of_an_unknown_domain() {
     let (mut dev, _, f) = clear_names_over_a_sealed_file();
     inject(&mut dev, f);
@@ -297,6 +317,10 @@ fn the_locked_reader_refuses_a_clear_file_of_an_unknown_domain() {
 /// verrouillé rend l'erreur, pas le contenu injecté ; rien n'est écrit dans
 /// le tampon de l'appelant.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn the_locked_reader_gives_the_error_of_an_unreadable_domain_table_not_the_content() {
     let (mut dev, _, f) = clear_names_over_a_sealed_file();
     inject(&mut dev, f);
@@ -321,6 +345,10 @@ fn the_locked_reader_gives_the_error_of_an_unreadable_domain_table_not_the_conte
 /// pas la table, à chaque lecture. Un budget trop court d'une unité rend
 /// `WorkLimit`, jamais le contenu ; le coût ne dépend pas du morceau lu.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn the_locked_reader_charges_its_look_at_the_domain_table_and_little() {
     let (dev, _, _) = clear_names_over_a_sealed_file();
     let fs = Filesystem::mount(dev).unwrap();

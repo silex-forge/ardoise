@@ -61,6 +61,10 @@ fn private_file() -> (MemDevice, u64, u64) {
 /// nom comme par identifiant, et rien de ce qu'on voulait y écrire ne
 /// touche le disque en clair.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_file_made_clear_offline_is_refused_and_never_rewritten_in_clear() {
     let (mut dev, prive, x) = private_file();
     forge_node(&mut dev, x, |n| {
@@ -101,6 +105,10 @@ fn a_file_made_clear_offline_is_refused_and_never_rewritten_in_clear() {
 /// ne chiffre jamais. Atteint par un dossier aux noms scellés, il doit être
 /// de son domaine : refusé par nom, et le listage du dossier aussi.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_file_moved_offline_to_the_clear_system_domain_is_refused_by_name() {
     let (mut dev, prive, x) = private_file();
     forge_node(&mut dev, x, |n| {
@@ -128,6 +136,10 @@ fn a_file_moved_offline_to_the_clear_system_domain_is_refused_by_name() {
 /// ensuite aurait son nom en clair. Sous un dossier aux noms scellés, un
 /// dossier a les siens scellés : refusé.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_subdirectory_whose_names_were_made_clear_offline_is_refused() {
     let mut v = activated();
     let b = &mut budget();
@@ -151,6 +163,10 @@ fn a_subdirectory_whose_names_were_made_clear_offline_is_refused() {
 /// tenu par un dossier aux noms scellés ne quitte pas son domaine, et un
 /// dossier aux noms clairs n'entre pas sous un dossier aux noms scellés.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn nothing_under_sealed_names_leaves_its_domain_or_enters_in_clear() {
     let mut v = activated();
     let b = &mut budget();
@@ -195,6 +211,10 @@ fn nothing_under_sealed_names_leaves_its_domain_or_enters_in_clear() {
 
 /// La vérification complète voit la même règle que l'exécution.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn check_reports_a_clear_child_under_sealed_names() {
     let (mut dev, _, x) = private_file();
     forge_node(&mut dev, x, |n| {
@@ -265,6 +285,10 @@ fn an_entry_whose_object_has_another_parent_is_refused() {
 /// et ils devenaient tous illisibles. Refusé, et le dossier se liste
 /// toujours.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_sealed_directory_with_names_never_changes_domain() {
     let mut v = activated();
     let b = &mut budget();
@@ -295,6 +319,10 @@ fn a_sealed_directory_with_names_never_changes_domain() {
 /// disent encore qu'ils chiffrent : l'écrivain, par lequel passe le
 /// service, refuse le volume au lieu de le servir en clair.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_volume_whose_encryption_flag_was_removed_offline_is_not_served_in_clear() {
     let (mut dev, _, _) = private_file();
     forge_superblock(&mut dev, |sb| {
@@ -309,6 +337,10 @@ fn a_volume_whose_encryption_flag_was_removed_offline_is_not_served_in_clear() {
 /// une rotation passe à côté sans le lire ni le resceller : il reste
 /// refusé.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
 fn a_forged_clear_file_is_refused_locked_and_survives_no_rotation() {
     let (mut dev, prive, x) = private_file();
     forge_node(&mut dev, x, |n| {
