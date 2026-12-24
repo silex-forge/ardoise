@@ -21,6 +21,12 @@ sommes du chiffré, et liste le fichier avec `chiffre` à la place de la
 somme du contenu ; comme Ardoise verrouillé, il ne lit rien au-delà de
 leur nœud.
 
+En clair dans un domaine qui chiffre (0.21.8) : sur un volume chiffré, un
+fichier sans nonce n'est lu que si l'enregistrement de son domaine, relu
+dans la table des domaines (objet 1) et vérifié, ne chiffre pas ; un
+domaine hors de la table est refusé. C'est la règle du lecteur d'Ardoise
+verrouillé : un fichier repassé « en clair » hors ligne n'est pas rendu.
+
 Noms chiffrés (0.21.0) : un dossier peut aussi porter le drapeau et son
 nonce ; ses entrées portent alors des noms scellés (88 à 312 octets, par
 pas de 32). Sans clé, ce lecteur vérifie leur forme, leur ordre et leur
@@ -39,6 +45,8 @@ BS = 4096
 VERSION = 2
 KNOWN_INCOMPAT = 3  # bit 0 : chiffrement (0.19.0) ; bit 1 : dates (0.20.0)
 INCOMPAT_DATES = 2
+INCOMPAT_ENCRYPTED = 1
+DOMAIN_SIZE = 128  # un enregistrement de la table des domaines (5.11)
 F_ENCRYPTED, F_DATED = 1, 2
 RADIX = 127
 HEADER = 32
@@ -298,6 +306,9 @@ class Volume:
         self.next_object = u64(sb, 128)
         # Fonction des dates (0.20.0) : seule à rendre valide un nœud daté.
         self.dates = u32(sb, 20) & INCOMPAT_DATES != 0
+        # Volume chiffré (0.19.0) : un fichier sans nonce n'y est lu que si
+        # son domaine ne chiffre pas (0.21.8).
+        self.encrypted = u32(sb, 20) & INCOMPAT_ENCRYPTED != 0
 
     # -- Table des objets (5.7) -------------------------------------------
 
@@ -319,7 +330,7 @@ class Volume:
 
     def node(self, oid):
         """Nœud de l'objet `oid` (≥ 16, ou 2), vérifié (5.9)."""
-        need(oid == 2 or FIRST_USER <= oid < ID_LIMIT, f"identifiant {oid} réservé")
+        need(oid in (1, 2) or FIRST_USER <= oid < ID_LIMIT, f"identifiant {oid} réservé")
         need(0 < oid < self.next_object, f"objet {oid} au-delà du prochain identifiant")
         p, level, base = self.table, self.table[4], 0
         need(oid < RADIX ** (level + 1), f"objet {oid} hors de la table")
@@ -377,6 +388,9 @@ class Volume:
         # Identité et place (5.9, 5.11).
         if oid == 2:
             need(kind == O_DIR and domain == 0 and parent == 0, "racine")
+        elif oid == 1:
+            need(kind == O_DOMAINS and domain == 0 and parent == 0, "table des domaines")
+            need(size != 0 and size % DOMAIN_SIZE == 0, "table des domaines : taille")
         else:
             need(kind not in (O_DOMAINS, O_KEYS), "genre table hors des objets 1 et 4")
             need(parent != oid and (parent == 2 or FIRST_USER <= parent < ID_LIMIT), "parent")
@@ -409,7 +423,23 @@ class Volume:
             if content[1] is not None:
                 need(content[1][3] == K_DIR and content[1][4] < 8, "racine d'arbre de dossier")
         return {"kind": kind, "size": size, "parent": parent, "content": content,
-                "nblocks": nblocks, "sealed": sealed}
+                "nblocks": nblocks, "sealed": sealed, "domain": domain}
+
+    def domain_encrypts(self, index):
+        """L'enregistrement du domaine `index` (5.11), vérifié : chiffre-t-il
+        ses fichiers ? Un domaine hors de la table est refusé."""
+        n = self.node(1)
+        need((index + 1) * DOMAIN_SIZE <= n["size"], f"domaine {index} hors de la table")
+        rec = self.content(1, n)[index * DOMAIN_SIZE:(index + 1) * DOMAIN_SIZE]
+        limit, usage = u64(rec, 0), u64(rec, 8)
+        kind, cipher, version = rec[32], rec[33], u32(rec, 36)
+        need(kind <= 4, "domaine : genre")
+        zeros(rec, 34, 36, "domaine : réservé")
+        need(cipher == 1 or (cipher == 0 and version == 0), "domaine : chiffrement")
+        objects_limit, objects = u64(rec, 40), u64(rec, 48)
+        zeros(rec, 56, DOMAIN_SIZE, "domaine : réservé")
+        need(usage <= limit and objects <= objects_limit, "domaine au-delà de sa limite")
+        return cipher != 0
 
     # -- Arbres B+ (5.10) ---------------------------------------------------
 
@@ -519,6 +549,13 @@ class Volume:
         # Ardoise verrouillé.
         if n["sealed"]:
             return None if n["size"] else b""
+        # En clair dans un domaine qui chiffre : falsifié hors ligne, rien
+        # n'en est rendu (0.21.8 ; Ardoise le refuse à la première lecture,
+        # donc pas pour un fichier vide). La table des domaines, elle, est
+        # toujours en clair.
+        if (self.encrypted and oid >= FIRST_USER and n["kind"] == O_FILE and n["size"]):
+            need(not self.domain_encrypts(n["domain"]),
+                 f"objet {oid} en clair dans un domaine qui chiffre")
         if kind == "inline":
             return c
         if kind == "list":
