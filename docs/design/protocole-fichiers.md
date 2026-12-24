@@ -71,9 +71,16 @@ au-dessus, ni `..`, ni chemin absolu, ni lien, ni renommage.
   servir ; le service fait révoquer leurs étiquettes par le noyau
   (`endpoint_revoke`), un appel suivant échoue au transport. Un appelant
   d'`init` n'a rien à quoi renoncer (`Denied`).
-- **Bornes** : 64 poignées dérivées vivantes au plus, 16 par origine (un
-  appelant d'`init` et tout ce qui descend de lui) : un client ne prive
-  pas les autres ; au-delà, `Limit`. Une étiquette n'est jamais redonnée,
+- **Bornes** : 16 poignées dérivées vivantes par origine (un appelant
+  d'`init` et tout ce qui descend de lui), et **chaque appelant nommé a sa
+  réserve** (0.22.0, constat A9 de l'audit du 2026-12-24 ; les appelants
+  du droit commun en partagent une) : aucun client ne prive les autres,
+  quoi qu'il prenne ; au-delà, `Limit`. Jusqu'à la 0.21.8 il y en avait 64
+  en tout : quatre applications les prenaient toutes. La poignée du
+  dossier privé (demande 15) **redemandée remplace la précédente**, qui
+  est révoquée avec ce qui en descend : un client qui la redemande à
+  chaque démarrage sans y renoncer n'épuise plus sa réserve — et ne doit
+  pas compter sur l'ancienne. Une étiquette n'est jamais redonnée,
   ni par un processus du service ni par le suivant (0.21.7) : les numéros
   partent de l'**époque** du processus, l'horloge monotone du noyau lue à
   son démarrage (nulle ou absente : un mot d'aléa du processeur, non
@@ -223,6 +230,21 @@ million) ; ni l'un ni l'autre nul. Exemple :
   maîtresse (20) réécrit tout le contenu chiffré sous une clé neuve et rend
   une clé de secours neuve (l'ancienne n'ouvre plus rien). Les deux
   valident aussitôt ce qui était en attente, puis eux-mêmes.
+- **Ce que répondent 19 et 20** (0.22.0) : une réussite porte, dans son
+  mot 2, ce qu'il reste de l'ancien secret — `0` (`Old::Erased`) :
+  l'ancienne table des clés est effacée du périphérique, l'ancien secret
+  n'ouvre plus rien ; `1` (`Old::Left`) : l'opération est faite et
+  tient, mais le périphérique a refusé l'effacement, l'ancien secret
+  ouvre peut-être encore un état ancien, et l'effacement sera repris au
+  démarrage suivant. L'échec `Unsettled` (25) dit une **issue
+  incertaine** : le périphérique n'a pas confirmé, le volume s'ouvrira
+  au démarrage suivant avec l'ancien secret **ou** le nouveau, et aucune
+  clé de secours n'est rendue ; le client doit dire à l'utilisateur de
+  garder les deux et de refaire l'opération. Tout autre échec : rien
+  n'a changé. Le service écrit les trois premiers cas à son journal
+  (`key change done, old secret not erased…`, `key change unsettled…`,
+  `key change not done…`). Un client d'avant la 0.22.0, qui ne lit pas
+  le mot 2, voit une réussite dans les deux premiers cas.
 - Les secrets ne sont jamais journalisés : le client et le service les
   tiennent dans `Hidden`, dont le `Debug` ne montre rien. Depuis 0.21.1,
   la réponse qui porte la clé de secours est `Reply::Secret` (encodée
@@ -269,8 +291,8 @@ absente, sinon `BadRequest`.
 | 16 | état des clés (0.19.0) | | | | | octets : 0 en clair, 1 verrouillé, 2 déverrouillé |
 | 17 | activer le chiffrement | | | | phrase, 1 à 128 octets | octets : la clé de secours (32) |
 | 18 | déverrouiller | 1 : clé de secours | | | phrase (1 à 128 octets), ou la clé (32) | fait |
-| 19 | changer la phrase | longueur de l'actuelle | | | actuelle puis nouvelle, accolées, chacune non vide | fait |
-| 20 | tourner la clé maîtresse | longueur de la phrase actuelle | | | actuelle puis nouvelle | octets : la clé de secours neuve (32) |
+| 19 | changer la phrase | longueur de l'actuelle | | | actuelle puis nouvelle, accolées, chacune non vide | fait ; mot 2 : 0 ancien secret effacé, 1 non effacé (0.22.0) |
+| 20 | tourner la clé maîtresse | longueur de la phrase actuelle | | | actuelle puis nouvelle | octets : la clé de secours neuve (32) ; mot 2 : comme 19 |
 | 21 | verrouiller | | | | | fait |
 | 22 | espace (0.20.0) | | | | | espace |
 | 23 | copier (0.20.0) | poignée source | poignée destination | longueur, 1 à 1 Mio | décalage source, décalage destination (16 octets LE) | copié |
@@ -337,15 +359,39 @@ identifiant en 16 chiffres hexadécimaux, `TREE_PREFIX`) : **une**
 modification du volume, donc pour tout autre client l'arbre disparaît
 d'un coup, et une validation le garde entier ou disparu. Le service le
 vide ensuite, des feuilles vers lui, par des suppressions ordinaires,
-validant en route quand sa mémoire en attente est pleine. Coupé pendant
-le vidage (service tué, courant), il reste un dossier tu, à moitié vide,
-que le **listage suivant** du parent finit de vider, comme les restes de
-remplacement. Le nom `.~sfs-…` est réservé, comme le suffixe `.~sfs`.
-Quota et espace reviennent au compte. Une réponse refusée en route
-(`Io`, `Locked`…) laisse le dossier tu ; il sera fini plus tard. Le
-service ne sert personne d'autre pendant le vidage (un fil) : un arbre de
-cent mille fichiers fait attendre les autres clients le temps de cent
-mille suppressions.
+validant en route quand sa mémoire en attente est pleine — **par parts
+bornées** (0.22.0, constat A11 de l'audit du 2026-12-24) : la demande est
+acquittée dès le renommage, et le service fait ensuite au plus 64 pas de
+vidage (`TREE_STEPS`) à chaque demande qu'il sert, de qui que ce soit.
+Aucune demande ne tient donc le service plus longtemps que ces 64 pas ;
+en contrepartie, **quota et espace reviennent au compte au fil des
+demandes suivantes**, plus à la réponse (un client qui supprime un grand
+arbre pour faire de la place peut recevoir `NoSpace` ou `QuotaExceeded`
+quelques demandes encore). Le service se souvient de 4 arbres en attente
+par appelant nommé, descendance comprise, et de 4 pour le droit commun
+(`GRAVES_PER_ORIGIN`), 68 en tout au plus (`GRAVES_MAX`) ; chaque arbre
+avance à son tour, un petit n'attend pas la fin d'un grand. Les autres,
+comme ce que laisse une coupure (service tué, courant), restent un
+dossier tu, à moitié vide, que le **listage suivant** du parent remet en
+file. **Le préfixe `.~sfs-` est réservé au service** sur un volume
+Ardoise : toute demande d'un client dont un chemin a une composante qui
+commence ainsi est refusée — `InvalidName` pour ce qui créerait ce nom
+(ouverture avec `CREATE`, création de dossier, arrivée d'un renommage),
+`NotFound` pour ce qui le chercherait (ces dossiers sont tus) ; un nom
+tu déjà pris sur le disque (image écrite hors ligne) fait prendre au
+service le suivant (`-01` à `-0f` ajoutés), si bien que le vidage ne
+dépend d'aucun nom qu'un client ou une image pourrait occuper. Le
+suffixe `.~sfs` reste réservé lui aussi. Un vidage arrêté par `Io`
+laisse le dossier tu, repris au listage suivant ; arrêté par `Locked`
+(volume reverrouillé), l'arbre reste en file et reprend au
+déverrouillage. L'activation du chiffrement, qui reformate, vide la
+file. Chaque part
+repart du haut de l'arbre (rien n'est retenu d'une demande à l'autre) : un
+sous-dossier rencontré à 32 niveaux est **remonté** au pied de l'arbre
+supprimé, sous son nom tu, au lieu d'être descendu, de sorte qu'un arbre
+plus profond qu'une part est vidé quand même. Un « arbre » qui n'en est
+pas un (image falsifiée) sort de la file après quatre pas par objet
+possible du volume.
 
 **Version d'un dossier** (0.21.0, demande 8 de l'explorateur) : un nombre
 qui change dès qu'une entrée du dossier est créée, retirée, renommée (au
@@ -435,6 +481,7 @@ précéder la création si l'horloge a reculé. Pas de date d'accès.
 | 22 | `BadSecret` | le secret n'ouvre aucun emplacement de clé |
 | 23 | `NoEntropy` | pas d'aléa : rien de ce qui en demandait ne s'écrit, l'image est celle d'avant (activation comprise), le service reste inscriptible |
 | 24 | `Integrity` | contenu chiffré modifié ou déplacé : refusé, rien n'en est rendu |
+| 25 | `Unsettled` | changement de phrase ou rotation d'issue incertaine (0.22.0) : le périphérique n'a pas confirmé, l'ancien secret ou le nouveau ouvrira au démarrage suivant ; garder les deux, refaire l'opération |
 
 ## 5. Le client
 

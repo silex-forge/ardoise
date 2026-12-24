@@ -167,25 +167,33 @@ fn power_cuts_during_a_phrase_change_then_a_rotation() {
             phrase: PHRASE,
         },
     );
+    // Chaque opération de clés fait deux générations (0.22.0, constat A6) :
+    // la sienne, puis, les blocs libérés mis à zéro, celle qui remplace le
+    // superbloc d'avant. Une coupure entre les deux — pendant l'effacement
+    // — laisse la première, sous les secrets neufs déjà.
     w.change_passphrase(PHRASE, OTHER).unwrap();
     let g1 = w.committed().superblock().generation;
-    expected.insert(
-        g1,
-        Expected {
-            recovery: first,
-            phrase: OTHER,
-        },
-    );
-    let second = w.rotate(OTHER, PHRASE).unwrap();
+    for g in [g1 - 1, g1] {
+        expected.insert(
+            g,
+            Expected {
+                recovery: first,
+                phrase: OTHER,
+            },
+        );
+    }
+    let (second, _) = w.rotate(OTHER, PHRASE).unwrap();
     let g2 = w.committed().superblock().generation;
-    expected.insert(
-        g2,
-        Expected {
-            recovery: second,
-            phrase: PHRASE,
-        },
-    );
-    assert!(g0 < g1 && g1 < g2);
+    for g in [g2 - 1, g2] {
+        expected.insert(
+            g,
+            Expected {
+                recovery: second,
+                phrase: PHRASE,
+            },
+        );
+    }
+    assert_eq!((g1, g2), (g0 + 2, g0 + 4));
     let states = explore(w.committed().device(), &expected);
     assert!(states > 10, "{states} états");
 }

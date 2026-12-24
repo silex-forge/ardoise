@@ -12,7 +12,7 @@ use ardoise_format::{
     MAX_EXTENT_BLOCKS, MAX_FILE_BLOCKS, MAX_INLINE, MAX_NODE_EXTENTS, MAX_VOLUME_BLOCKS,
     MIN_VOLUME_BLOCKS, NodeContent, OBJ_DOMAINS, OBJ_ROOT, OBJECT_ID_LIMIT, ObjectKind, ObjectNode,
     Pointer, RADIX_FANOUT, Superblock, bitmap_set, bitmap_set_range, blocks_for,
-    dir_leaf_entry_size, encode_radix, radix_capacity, radix_height_for, seal_bitmap,
+    dir_leaf_entry_size, encode_radix, is_erasing, radix_capacity, radix_height_for, seal_bitmap,
     validate_name,
 };
 
@@ -465,6 +465,20 @@ pub fn build_with<D: BlockDeviceMut>(
     w.dev.flush().map_err(|_| BuildError::Io)?;
     w.write(Superblock { mirror: true, ..sb }.location(), &mirror)?;
     w.dev.flush().map_err(|_| BuildError::Io)?;
+    // Le bloc 0 n'est écrit par aucune de ces étapes (la génération de
+    // construction est au bloc 1) : s'il porte la marque d'un effacement
+    // en cours, il est remis à zéro, en dernier — coupé avant, la marque
+    // dit encore de reformater ; laissée là, elle ferait reformater à
+    // chaque démarrage le volume tout juste construit (0.22.0, relecture,
+    // M4).
+    let mut first = [0u8; BLOCK_SIZE];
+    w.dev
+        .read_block(0, &mut first)
+        .map_err(|_| BuildError::Io)?;
+    if is_erasing(&first) {
+        w.write(0, &[0; BLOCK_SIZE])?;
+        w.dev.flush().map_err(|_| BuildError::Io)?;
+    }
     Ok(BuildReport {
         objects: table.len() as u64,
         used_blocks,

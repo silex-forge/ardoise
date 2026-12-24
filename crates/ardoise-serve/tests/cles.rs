@@ -16,14 +16,16 @@
 
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ardoise_core::{
-    BuildOptions, EntropySource, FsWriter, MemDevice, RandomError, WriteOptions, build,
+    BlockDevice, BlockDeviceMut, BuildOptions, EntropySource, FsWriter, IoError, MemDevice,
+    RandomError, WriteOptions, build,
 };
-use ardoise_proto::{KeyState, RECOVERY_LEN, Status};
-use ardoise_serve::{ArdoiseVolume, DERIVED, Server, TableError, parse_table};
+use ardoise_proto::{Error, KeyState, Old, RECOVERY_LEN, Status};
+use ardoise_serve::{ArdoiseVolume, DERIVED, KeyNotice, Server, TableError, parse_table};
 use common::*;
 
 const TABLE: &[u8] = b"9:bureau:partage+cles:1M/64;14:reseau:prive:64K/16";
@@ -302,10 +304,13 @@ fn phrase_change_and_rotation_go_through_the_key_client() {
     write(&mut client(&server, RESEAU), b".reseau", b"maison:essai");
     let mut bureau = client(&server, BUREAU);
     refused(bureau.change_passphrase(OTHER, PHRASE), Status::BadSecret);
-    bureau.change_passphrase(PHRASE, OTHER).unwrap();
-    let second = bureau.rotate(OTHER, PHRASE).unwrap();
+    assert_eq!(bureau.change_passphrase(PHRASE, OTHER), Ok(Old::Erased));
+    let (second, left) = bureau.rotate(OTHER, PHRASE).unwrap();
+    assert_eq!(left, Old::Erased);
     assert_ne!(first, second);
     drop(bureau);
+    // Rien n'a contrarié ces opérations : rien à dire au journal.
+    assert_eq!(server.borrow_mut().take_key_notice(), None);
     let server = serve(device(server), 5);
     let mut bureau = client(&server, BUREAU);
     refused(bureau.unlock(true, &first), Status::BadSecret);
@@ -1212,4 +1217,215 @@ fn detaching_the_entries_of_refused_accounts_lets_the_service_start_anew() {
     unreadable(&server, RESEAU, b"secret");
     write(&mut client(&server, RESEAU), b"secret", b"neuf");
     assert_eq!(content(&mut client(&server, RESEAU), b"secret"), b"neuf");
+}
+
+/// Disque qui refuse les écritures et vidages de rang `from..from + len`
+/// (comptés ensemble).
+struct Refusing {
+    inner: MemDevice,
+    ops: Rc<Cell<u32>>,
+    from: Rc<Cell<u32>>,
+    len: u32,
+}
+
+impl Refusing {
+    fn op(&self) -> Result<(), IoError> {
+        let n = self.ops.get();
+        self.ops.set(n + 1);
+        let from = self.from.get();
+        if n >= from && n - from < self.len {
+            Err(IoError)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl BlockDevice for Refusing {
+    fn block_count(&self) -> u64 {
+        self.inner.block_count()
+    }
+    fn read_block(&self, index: u64, buf: &mut [u8; 4096]) -> Result<(), IoError> {
+        self.inner.read_block(index, buf)
+    }
+}
+
+impl BlockDeviceMut for Refusing {
+    fn write_block(&mut self, index: u64, buf: &[u8; 4096]) -> Result<(), IoError> {
+        self.op()?;
+        self.inner.write_block(index, buf)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.op()?;
+        self.inner.flush()
+    }
+}
+
+/// Le service sur `base`, dont le disque refusera, à partir de la demande
+/// de clés qui vient, les opérations `k..k + len` ; fait la demande, rend
+/// sa réponse (la clé de secours tue), ce que le service a à dire au
+/// journal, et le nombre d'opérations que la demande a coûté au disque.
+fn thwarted(
+    base: &MemDevice,
+    rotation: bool,
+    k: u32,
+    len: u32,
+) -> (Result<Old, Error<()>>, Option<KeyNotice>, u32) {
+    let ops = Rc::new(Cell::new(0));
+    let from = Rc::new(Cell::new(u32::MAX));
+    let dev = Refusing {
+        inner: base.clone(),
+        ops: Rc::clone(&ops),
+        from: Rc::clone(&from),
+        len,
+    };
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    w.set_entropy(Box::new(Fixed(6))).unwrap();
+    let server = Rc::new(RefCell::new(Server::new(ArdoiseVolume::new(w))));
+    {
+        let table = parse_table(TABLE).unwrap();
+        let mut s = server.borrow_mut();
+        for admission in &table {
+            s.admit(admission, 5).unwrap();
+        }
+        s.commit().unwrap();
+    }
+    let start = ops.get();
+    from.set(start.saturating_add(k));
+    let mut bureau = client(&server, BUREAU);
+    let r = if rotation {
+        bureau.rotate(PHRASE, OTHER).map(|(key, left)| {
+            assert_ne!(key, [0; RECOVERY_LEN]);
+            left
+        })
+    } else {
+        bureau.change_passphrase(PHRASE, OTHER)
+    };
+    let notice = server.borrow_mut().take_key_notice();
+    assert_eq!(server.borrow_mut().take_key_notice(), None, "dit une fois");
+    (r, notice, ops.get() - start)
+}
+
+/// Relecture de la 0.22.0, M1 : ce qu'une opération de clés contrariée
+/// par le disque répond au client, le service le dit aussi à son journal
+/// — et il ne dit rien quand rien ne l'a contrariée. Chaque écriture et
+/// chaque vidage de l'opération est refusé à son tour, une fois puis pour
+/// de bon.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_key_change_the_disk_thwarts_is_told_to_the_client_and_to_the_journal() {
+    let (server, _) = activated();
+    client(&server, BUREAU).sync().unwrap();
+    let base = device(server);
+    for rotation in [false, true] {
+        let (r, notice, total) = thwarted(&base, rotation, u32::MAX, 0);
+        assert_eq!((r, notice), (Ok(Old::Erased), None));
+        let mut seen = BTreeMap::new();
+        // La rotation : seulement le refus définitif (le changement de
+        // phrase a fait les deux).
+        for len in if rotation {
+            vec![u32::MAX]
+        } else {
+            vec![1, u32::MAX]
+        } {
+            for k in 0..total {
+                let (r, notice, _) = thwarted(&base, rotation, k, len);
+                let expected = match r {
+                    Ok(Old::Erased) => None,
+                    Ok(Old::Left) => Some(KeyNotice::OldSecretLeft),
+                    Err(Error::Refused(Status::Unsettled)) => Some(KeyNotice::Unsettled),
+                    Err(Error::Refused(Status::Io)) => Some(KeyNotice::NotDone),
+                    other => {
+                        panic!("rotation {rotation}, refus {k} : réponse inattendue {other:?}")
+                    }
+                };
+                assert_eq!(notice, expected, "rotation {rotation}, refus {k} ({len})");
+                *seen.entry(format!("{notice:?}")).or_insert(0u32) += 1;
+            }
+        }
+        for notice in ["Some(OldSecretLeft)", "Some(Unsettled)", "Some(NotDone)"] {
+            assert!(seen.contains_key(notice), "rotation {rotation} : {seen:?}");
+        }
+    }
+    // Les lignes du journal : courtes (120 octets au plus pour le noyau),
+    // distinctes, sans rien d'une phrase.
+    let lines = [
+        KeyNotice::OldSecretLeft.line(),
+        KeyNotice::Unsettled.line(),
+        KeyNotice::NotDone.line(),
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        assert!(line.len() <= 100 && line.is_ascii());
+        assert!(lines.iter().skip(i + 1).all(|other| other != line));
+    }
+}
+
+/// Un refus ordinaire (mauvais secret) ne va pas au journal : un client
+/// qui se trompe de phrase ne le remplit pas.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_wrong_secret_is_not_written_to_the_journal() {
+    let (server, _) = activated();
+    refused(
+        client(&server, BUREAU).change_passphrase(OTHER, PHRASE),
+        Status::BadSecret,
+    );
+    refused(
+        client(&server, BUREAU).rotate(OTHER, PHRASE),
+        Status::BadSecret,
+    );
+    assert_eq!(server.borrow_mut().take_key_notice(), None);
+}
+
+/// Relecture de la 0.22.0, m3 : un arbre en cours de vidage dans un
+/// dossier chiffré, puis le volume reverrouillé. L'arbre reste retenu
+/// (verrouillé, rien ne s'y lit) et son vidage reprend au déverrouillage ;
+/// avant, le premier refus le faisait sortir de la file, et il attendait
+/// un listage de son dossier.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_lock_keeps_the_trees_being_emptied_until_the_unlock() {
+    let (server, _) = activated();
+    let mut bureau = client(&server, BUREAU);
+    bureau.sync().unwrap();
+    let before = bureau.space().unwrap();
+    // Quarante niveaux : plus d'une part de vidage (64 pas).
+    let mut path = String::from("t");
+    bureau.make_dir(path.as_bytes()).unwrap();
+    for _ in 0..40 {
+        path.push_str("/d");
+        bureau.make_dir(path.as_bytes()).unwrap();
+    }
+    bureau.sync().unwrap();
+    bureau.remove_tree(b"t").unwrap();
+    assert_eq!(server.borrow().pending_trees(), 1);
+    bureau.lock().unwrap();
+    for _ in 0..3 {
+        assert_eq!(bureau.key_state(), Ok(KeyState::Locked));
+        assert_eq!(
+            server.borrow().pending_trees(),
+            1,
+            "verrouillé, l'arbre attend"
+        );
+    }
+    bureau.unlock(false, PHRASE).unwrap();
+    admit(&server);
+    for _ in 0..8 {
+        bureau.sync().unwrap();
+    }
+    assert_eq!(server.borrow().pending_trees(), 0);
+    let after = bureau.space().unwrap();
+    assert!(
+        after.used == before.used && after.objects == before.objects,
+        "{before:?} → {after:?}"
+    );
 }

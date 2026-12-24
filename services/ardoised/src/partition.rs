@@ -14,10 +14,10 @@
 use core::cell::RefCell;
 
 use ardoise_blocs::{OpenError, WriteDisk};
-use ardoise_core::{Dir, Entry, FsWriter, WriteOptions};
+use ardoise_core::{Dir, Entry, FsWriter, Old, WriteOptions};
 use ardoise_disk::{ArdoisePartition, ClaimError, DiskError, Fresh, Origin, claim, granted};
 use ardoise_disque::{DiskLink, Memory};
-use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, fail};
+use ardoise_rt::{Buffer, EXIT_DEFINITIVE, EXIT_KERNEL, Line, fail, say};
 use quartz_wire::block::{self, Link};
 
 /// Poignée du point d'appel du relais (`endpoint:partition`, la première
@@ -159,6 +159,16 @@ pub fn volume(buffer: &RefCell<Buffer>, now: u64, options: WriteOptions) -> Volu
         })
         .decimal(writer.committed().superblock().generation)
         .say();
+    // Une opération de clés que le périphérique ou une coupure n'a pas
+    // laissé finir : l'ancienne table des clés était encore sur le disque
+    // (relecture de la 0.22.0, M1). Le montage l'efface ; c'est dit.
+    match writer.old_keys() {
+        None => {}
+        Some(Old::Erased) => say(b"ardoised: an old key table was left on the disk, erased now\n"),
+        Some(Old::Left) => {
+            say(b"ardoised: an old key table is left on the disk and could not be erased\n");
+        }
+    }
     if writer.read_only() {
         leave(b"volume mounted read-only", EXIT_DEFINITIVE);
     }

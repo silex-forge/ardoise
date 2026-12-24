@@ -24,7 +24,7 @@
 #![no_std]
 #![no_main]
 
-use ardoise_proto::{Client, Error, KeyState, OpenFlags, RECOVERY_LEN, Status};
+use ardoise_proto::{Client, Error, KeyState, Old, OpenFlags, RECOVERY_LEN, Status};
 use ardoise_rt::{Buffer, FsLink, Line, say};
 use basalte_sys::{Error as SysError, POWER_OFF, process_exit, system_power};
 
@@ -203,7 +203,12 @@ fn locked_boot(fs: &mut Fs<'_>) -> ! {
     need(fs.unlock(false, PHRASE), b"unlock");
     read_both(fs);
     say(b"witness: unlocked by the phrase, both files identical\n");
-    need(fs.change_passphrase(PHRASE, NEW_PHRASE), b"change phrase");
+    // Faite, et l'ancienne phrase effacée du disque (0.22.0) : sur un
+    // disque qui ne refuse rien, rien de moins.
+    if need(fs.change_passphrase(PHRASE, NEW_PHRASE), b"change phrase") != Old::Erased {
+        say(b"witness: FAILED the old phrase was not erased from the disk\n");
+        power_off();
+    }
     need(fs.lock(), b"lock");
     refused(fs.unlock(false, PHRASE), Status::BadSecret, b"old phrase");
     need(fs.unlock(false, NEW_PHRASE), b"unlock new");

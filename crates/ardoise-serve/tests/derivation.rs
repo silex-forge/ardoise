@@ -235,28 +235,63 @@ fn derivations_are_bounded_per_origin_and_in_all() {
     chain.release().unwrap();
     assert_eq!(revoked(&server).len(), DERIVED_PER_ORIGIN);
     derive(&mut one, b"", true);
-    // Au plus DERIVED_MAX en tout, quelles que soient les origines.
+    // Chaque appelant nommé a sa réserve entière, quoi qu'aient pris les
+    // autres (0.22.0, constat A9) ; en tout, jamais plus de DERIVED_MAX.
     let mut s = server.borrow_mut();
     let mut made = 2;
     for caller in 100u64.. {
-        s.grant(caller, b"", false).unwrap();
+        if s.grant(caller, b"", false).is_err() {
+            break;
+        }
         let mut out = [0; DATA_MAX];
-        let mut full = false;
-        for _ in 0..DERIVED_PER_ORIGIN {
+        let mut own = 0;
+        loop {
             let words = s.serve(caller, [13, 0, 0, 0], b"", 0, &mut out).0;
             if words == [17, 0, 0, 0] {
-                full = true;
                 break;
             }
             assert_eq!(words, [0, 1, 0, 0]);
             assert!(s.take_given().is_some());
-            made += 1;
+            own += 1;
         }
-        if full {
-            break;
+        assert_eq!(own, DERIVED_PER_ORIGIN, "appelant {caller}");
+        made += own;
+    }
+    assert!(made > 64 && made <= DERIVED_MAX, "{made}");
+}
+
+/// A9, l'autre côté (relecture de la 0.22.0 : aucun essai ne le voyait) :
+/// les appelants sans nom, servis par le droit commun, se partagent **une**
+/// réserve, si nombreux soient-ils. À eux tous ils ne font vivre que
+/// `DERIVED_PER_ORIGIN` poignées dérivées, descendance comprise, et chaque
+/// appelant nommé garde sa réserve entière. Comptée par appelant, la
+/// réserve commune laisserait des inconnus prendre les 272 poignées.
+#[test]
+fn callers_without_a_name_share_one_reserve() {
+    let server = derivable();
+    server.borrow_mut().grant_others(b"home", true).unwrap();
+    let mut tags = Vec::new();
+    for caller in 200..240u64 {
+        match client(&server, caller).derive(b"", false) {
+            Ok(tag) => tags.push(tag),
+            Err(e) => refused(Err::<(), _>(e), Status::Limit),
         }
     }
-    assert_eq!(made, DERIVED_MAX);
+    assert_eq!(tags.len(), DERIVED_PER_ORIGIN);
+    // Ce qui descend d'eux compte dans la même réserve.
+    refused(client(&server, tags[0]).derive(b"", false), Status::Limit);
+    // Les appelants nommés ont chacun la leur, entière.
+    for caller in [1, 2] {
+        let mut c = client(&server, caller);
+        for _ in 0..DERIVED_PER_ORIGIN {
+            derive(&mut c, b"", false);
+        }
+        refused(c.derive(b"", false), Status::Limit);
+    }
+    // Un inconnu qui renonce rend sa place à un autre inconnu.
+    client(&server, tags[1]).release().unwrap();
+    derive(&mut client(&server, 239), b"", false);
+    refused(client(&server, 238).derive(b"", false), Status::Limit);
 }
 
 #[test]

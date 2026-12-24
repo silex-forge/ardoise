@@ -358,3 +358,95 @@ fn a_forged_clear_file_is_refused_locked_and_survives_no_rotation() {
     let mut buf = [0u8; 64];
     cipher_mismatch(w.read_at(x, 0, &mut buf, &mut budget()));
 }
+
+/// A5 : deux dossiers dont chacun a l'autre pour parent (nœuds réécrits
+/// hors ligne). Le format l'accepte. Une fois les deux modifiés (en
+/// attente, donc lus sans rien débiter du budget), le renommage d'un
+/// dossier vers l'un d'eux remontait de parent en parent sans fin.
+#[test]
+fn renaming_into_a_cycle_of_parents_ends() {
+    let mut dev = blank(512);
+    let (a, b) = {
+        let mut w = mount(dev, 3);
+        let bg = &mut budget();
+        let a = w.create(OBJ_ROOT, b"a", ObjectKind::Directory, bg).unwrap();
+        let b = w.create(OBJ_ROOT, b"b", ObjectKind::Directory, bg).unwrap();
+        w.create(OBJ_ROOT, b"c", ObjectKind::Directory, bg).unwrap();
+        w.sync().unwrap();
+        dev = w.into_device();
+        (a, b)
+    };
+    forge_node(&mut dev, a, |n| n.parent = b);
+    forge_node(&mut dev, b, |n| n.parent = a);
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut w = mount(dev, 4);
+        let bg = &mut budget();
+        w.create(a, b"f", ObjectKind::File, bg).unwrap();
+        w.create(b, b"g", ObjectKind::File, bg).unwrap();
+        let r = w.rename((OBJ_ROOT, b"c"), (a, b"c"), false, bg);
+        let _ = done.send(r);
+    });
+    let r = wait
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("le renommage ne finit pas : remontée des parents sans borne");
+    assert!(
+        matches!(
+            r,
+            Err(Error::Corrupted {
+                reason: FormatError::BadParent,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+}
+
+/// Relecture de la 0.22.0, m5 : la borne de A5 est le nombre d'objets que
+/// le superbloc annonce, et un superbloc falsifié en annonce autant que le
+/// volume a de blocs (seize millions de pas sur un grand volume, chacun
+/// une lecture). Le cycle est reconnu dès qu'il est parcouru : en quelques
+/// lectures, quelle que soit la borne.
+#[test]
+fn a_cycle_of_parents_is_found_in_a_few_steps() {
+    let blocks = if cfg!(miri) { 256 } else { 4096 };
+    let mut dev = blank(blocks);
+    let mut w = mount(dev, 3);
+    let bg = &mut budget();
+    // Une chaîne de dossiers, dont les deux derniers se tiennent l'un
+    // l'autre : la remontée entre dans le cycle après quelques pas.
+    let mut chain = vec![OBJ_ROOT];
+    for _ in 0..6 {
+        let top = *chain.last().unwrap();
+        chain.push(w.create(top, b"d", ObjectKind::Directory, bg).unwrap());
+    }
+    w.create(OBJ_ROOT, b"c", ObjectKind::Directory, bg).unwrap();
+    w.sync().unwrap();
+    dev = w.into_device();
+    let (a, b) = (chain[1], chain[2]);
+    forge_node(&mut dev, a, |n| n.parent = b);
+    // Autant d'objets annoncés que la table en peut porter.
+    forge_superblock(&mut dev, |sb| {
+        sb.next_object = ardoise_format::radix_capacity(sb.object_table.level + 1).min(1 << 30);
+    });
+    let mut w = mount(dev, 4);
+    let bound = w.objects_bound();
+    assert!(bound >= 100, "{bound}");
+    let bg = &mut budget();
+    let r = w.rename((OBJ_ROOT, b"c"), (chain[6], b"c"), false, bg);
+    assert!(
+        matches!(
+            r,
+            Err(Error::Corrupted {
+                reason: FormatError::BadParent,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(
+        bg.used() < bound / 2,
+        "{} blocs lus, borne {bound}",
+        bg.used()
+    );
+}

@@ -560,6 +560,15 @@ fn replies() -> Vec<(Expect, Reply<'static>)> {
         ),
         (Expect::Copied, Reply::Copied(0)),
         (Expect::Copied, Reply::Copied(ardoise_proto::COPY_MAX)),
+        (Expect::Rekeyed, Reply::Rekeyed(ardoise_proto::Old::Erased)),
+        (Expect::Rekeyed, Reply::Rekeyed(ardoise_proto::Old::Left)),
+        (
+            Expect::NewKey,
+            Reply::NewKey {
+                key: ardoise_proto::Hidden(&[7; 32]),
+                old: ardoise_proto::Old::Left,
+            },
+        ),
     ]
 }
 
@@ -580,7 +589,7 @@ fn every_reply_round_trips() {
         Expect::Synced,
         Expect::Derived,
     ] {
-        for code in 1..=24 {
+        for code in 1..=25 {
             let status = Status::from_code(code).unwrap();
             assert_eq!(status.code(), code);
             let mut data = [0; DATA_MAX];
@@ -591,7 +600,69 @@ fn every_reply_round_trips() {
         }
     }
     assert_eq!(Status::from_code(0), None);
-    assert_eq!(Status::from_code(25), None);
+    assert_eq!(Status::from_code(26), None);
+}
+
+/// Une opération de clés faite (0.22.0) : l'ancien secret effacé, la
+/// réponse est sur le fil celle d'avant (`Done`, `Data`) ; non effacé, le
+/// mot 2 le dit, et rien d'autre n'y est admis. La clé ne se montre pas.
+#[test]
+fn a_key_reply_says_what_is_left_of_the_old_secret() {
+    use ardoise_proto::{Hidden, Old};
+    let key = [0x5A_u8; 32];
+    let (mut a, mut b) = ([0xEE; DATA_MAX], [0xEE; DATA_MAX]);
+    assert_eq!(
+        Reply::Rekeyed(Old::Erased).encode(&mut a),
+        Reply::Done.encode(&mut b)
+    );
+    let erased = Reply::NewKey {
+        key: Hidden(&key),
+        old: Old::Erased,
+    };
+    assert_eq!(erased.encode(&mut a), Reply::Data(&key).encode(&mut b));
+    assert_eq!(a, b);
+    assert_eq!(
+        Reply::Rekeyed(Old::Left).encode(&mut a),
+        Some(([0, 0, 1, 0], 0))
+    );
+    let left = Reply::NewKey {
+        key: Hidden(&key),
+        old: Old::Left,
+    };
+    assert_eq!(left.encode(&mut a), Some(([0, 32, 1, 0], 32)));
+    assert_eq!(
+        Reply::decode(Expect::NewKey, [0, 32, 1, 0], &a[..32]),
+        Some(left)
+    );
+    assert_eq!(
+        Reply::decode(Expect::Rekeyed, [0, 0, 1, 0], &[]),
+        Some(Reply::Rekeyed(Old::Left))
+    );
+    assert_eq!(format!("{left:?}"), "NewKey { key: Hidden(…), old: Left }");
+    for (expect, words, len) in [
+        (Expect::Rekeyed, [0, 0, 2, 0], 0),
+        (Expect::Rekeyed, [0, 1, 0, 0], 0),
+        (Expect::Rekeyed, [0, 0, 0, 1], 0),
+        (Expect::Rekeyed, [0, 0, 0, 0], 1),
+        (Expect::NewKey, [0, 32, 2, 0], 32),
+        (Expect::NewKey, [0, 32, 0, 1], 32),
+        (Expect::NewKey, [0, 31, 0, 0], 32),
+        // Un client d'avant la 0.22.0 ne lit pas « non effacé » pour une
+        // réussite sans réserve : il refuse la réponse.
+        (Expect::Done, [0, 0, 1, 0], 0),
+        (Expect::Data, [0, 32, 1, 0], 32),
+    ] {
+        assert_eq!(
+            Reply::decode(expect, words, &a[..len]),
+            None,
+            "{expect:?} {words:?}"
+        );
+    }
+    for (old, code) in [(Old::Erased, 0), (Old::Left, 1)] {
+        assert_eq!(old.code(), code);
+        assert_eq!(Old::from_code(code), Some(old));
+    }
+    assert_eq!(Old::from_code(2), None);
 }
 
 /// La réponse secrète (0.21.1) s'encode comme `Data` : le client la lit
@@ -650,7 +721,7 @@ fn every_field_of_a_reply_is_checked() {
         let mut data = [0; DATA_MAX];
         let (words, len): (Words, usize) = reply.encode(&mut data).unwrap();
         // État inconnu.
-        malformed(expect, &reply, 0, 25);
+        malformed(expect, &reply, 0, 26);
         malformed(expect, &reply, 0, u64::MAX);
         // Un refus ne porte rien d'autre.
         let mut refusal = words;
@@ -918,7 +989,7 @@ fn key_requests_are_operations_sixteen_to_twenty_one() {
             },
             [19, 2, 0, 0],
             &b"abcde"[..],
-            Expect::Done,
+            Expect::Rekeyed,
         ),
         (
             Request::Rotate {
@@ -927,7 +998,7 @@ fn key_requests_are_operations_sixteen_to_twenty_one() {
             },
             [20, 2, 0, 0],
             &b"abcde"[..],
-            Expect::Data,
+            Expect::NewKey,
         ),
         (Request::Lock, [21, 0, 0, 0], &b""[..], Expect::Done),
     ];
@@ -1012,11 +1083,12 @@ fn key_statuses_and_states_have_their_codes() {
         (Status::BadSecret, 22),
         (Status::NoEntropy, 23),
         (Status::Integrity, 24),
+        (Status::Unsettled, 25),
     ] {
         assert_eq!(status.code(), code);
         assert_eq!(Status::from_code(code), Some(status));
     }
-    assert_eq!(Status::from_code(25), None);
+    assert_eq!(Status::from_code(26), None);
     for (state, code) in [
         (KeyState::Clear, 0),
         (KeyState::Locked, 1),

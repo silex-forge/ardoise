@@ -15,12 +15,12 @@
     missing_docs
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ardoise_core::{
-    BlockDevice, BlockDeviceMut, Budget, BuildError, Dir, Entry, Error, FsWriter, IoError,
-    WriteOptions,
+    BlockDevice, BlockDeviceMut, Budget, BuildError, Dir, EntropySource, Entry, Error, FsWriter,
+    IoError, RandomError, WriteOptions,
 };
 use ardoise_disk::{
     ArdoisePartition, ClaimError, Content, DiskError, FOREIGN, Fresh, Origin, Sectors, SectorsMut,
@@ -238,7 +238,7 @@ fn content(relay: &Relay) -> Result<Content, ClaimError> {
     examine(&granted(relay.clone()).unwrap())
 }
 
-fn read(writer: &Writer, path: &[u8]) -> Vec<u8> {
+fn read<D: BlockDeviceMut>(writer: &FsWriter<D>, path: &[u8]) -> Vec<u8> {
     let (id, kind) = writer.resolve(path, &mut budget()).unwrap();
     assert_eq!(kind, ObjectKind::File);
     let mut buf = vec![0u8; 1 << 16];
@@ -594,9 +594,13 @@ fn a_block_that_cannot_be_read_is_never_taken_for_blank() {
             relay.untouched(&before);
         }
     }
-    // Un bloc qu'elle ne regarde pas ne la gêne pas.
-    let relay = Relay::new(zeros()).set(|s| s.unreadable = Some(40));
-    assert_eq!(content(&relay), Ok(Content::Blank));
+    // Avant de dire vierge, elle regarde **chaque** bloc (constat A8) : un
+    // bloc illisible au milieu empêche aussi de formater.
+    let before = zeros();
+    let relay = Relay::new(before.clone()).set(|s| s.unreadable = Some(40));
+    assert_eq!(content(&relay), Err(ClaimError::Io));
+    assert_eq!(refusal(&relay), ClaimError::Io);
+    relay.untouched(&before);
 }
 
 #[test]
@@ -672,4 +676,388 @@ fn the_simulator_fails_the_test_on_a_write_past_the_partition() {
 fn the_simulator_fails_the_test_on_a_read_past_the_partition() {
     let relay = Relay::new(zeros());
     let _ = relay.read((BLOCKS * 8) as u64, &mut [0u8; 512]);
+}
+
+/// Constat A8 de l'audit du 2026-12-24 : la partition a été agrandie après
+/// le formatage (le volume reste valide), puis ses deux premiers blocs ont
+/// été perdus. Ses miroirs, à la fin du **volume**, sont intacts ; aux
+/// quatre places de la **partition** il n'y a plus aucune marque. Elle
+/// n'est pas vierge pour autant : rien n'est écrit par-dessus.
+#[test]
+fn a_volume_smaller_than_its_partition_that_lost_its_first_blocks_is_not_blank() {
+    // Sous Miri, un seul reste et une rallonge courte : chaque bloc de la
+    // partition est lu, ce qui s'y paie cher.
+    let (tails, grown) = if cfg!(miri) {
+        (vec![residue()], 8)
+    } else {
+        (vec![zeros(), residue()], 200)
+    };
+    for tail in tails {
+        let mut bytes = formatted();
+        bytes.extend(tail.iter().cycle().take(grown * BLOCK));
+        // Agrandi et entier, il se monte.
+        assert_eq!(content(&Relay::new(bytes.clone())), Ok(Content::Ardoise));
+        bytes[..2 * BLOCK].fill(0);
+        let relay = Relay::new(bytes.clone());
+        assert!(
+            matches!(content(&relay), Ok(Content::Broken(_))),
+            "{:?}",
+            content(&relay)
+        );
+        assert!(matches!(refusal(&relay), ClaimError::Broken(_)));
+        relay.untouched(&bytes);
+    }
+}
+
+/// La marque d'Ardoise n'importe où dans la partition, au début d'un bloc,
+/// suffit à ne pas la dire vierge : c'est peut-être le miroir d'un volume
+/// plus petit qu'elle.
+#[test]
+fn the_mark_at_the_start_of_any_block_keeps_a_partition_from_being_blank() {
+    for at in [2, 17, BLOCKS / 2, BLOCKS - 3] {
+        let mut bytes = zeros();
+        bytes[at * BLOCK..at * BLOCK + 8].copy_from_slice(b"ARDOISE\0");
+        let relay = Relay::new(bytes.clone());
+        assert!(
+            matches!(content(&relay), Ok(Content::Broken(_))),
+            "bloc {at}"
+        );
+        relay.untouched(&bytes);
+        // Ailleurs qu'en tête de secteur, ce ne sont que des octets.
+        let mut bytes = zeros();
+        bytes[at * BLOCK + 8..at * BLOCK + 16].copy_from_slice(b"ARDOISE\0");
+        assert_eq!(content(&Relay::new(bytes)), Ok(Content::Blank), "bloc {at}");
+    }
+}
+
+/// Relecture de la 0.22.0, m2 : un volume décalé d'un nombre de secteurs
+/// qui n'est pas un multiple du bloc (une partition refaite un peu plus
+/// tôt ou plus tard) n'a plus aucune marque en tête de bloc. Il n'est pas
+/// vierge pour autant : la marque est cherchée en tête de chaque secteur.
+#[test]
+fn a_volume_shifted_by_whole_sectors_is_not_blank() {
+    let volume = formatted();
+    let shifts: &[usize] = if cfg!(miri) {
+        &[1, 7]
+    } else {
+        &[1, 2, 3, 4, 5, 6, 7]
+    };
+    for &sectors in shifts {
+        let mut bytes = vec![0u8; sectors * 512];
+        bytes.extend(&volume);
+        bytes.resize((BLOCKS + 1) * BLOCK, 0);
+        let relay = Relay::new(bytes.clone());
+        assert!(
+            matches!(content(&relay), Ok(Content::Broken(_))),
+            "décalé de {sectors} secteurs : {:?}",
+            content(&relay)
+        );
+        assert!(matches!(refusal(&relay), ClaimError::Broken(_)));
+        relay.untouched(&bytes);
+    }
+    // La marque en tête d'un secteur d'un bloc quelconque, des quatre
+    // places aussi (hors de leur premier secteur, où elle a son sens).
+    for (block, sector) in [(0, 1), (1, 7), (17, 3), (BLOCKS - 1, 4)] {
+        let mut bytes = zeros();
+        let at = block * BLOCK + sector * 512;
+        bytes[at..at + 8].copy_from_slice(b"ARDOISE\0");
+        assert!(
+            matches!(content(&Relay::new(bytes)), Ok(Content::Broken(_))),
+            "bloc {block}, secteur {sector}"
+        );
+    }
+}
+
+/// Périphérique en blocs sur des octets, qui compte ses lectures et peut
+/// en refuser une.
+struct Counting {
+    bytes: Vec<u8>,
+    reads: Cell<u64>,
+    unreadable: Option<u64>,
+}
+
+impl BlockDevice for Counting {
+    fn block_count(&self) -> u64 {
+        (self.bytes.len() / BLOCK) as u64
+    }
+    fn read_block(&self, index: u64, buf: &mut [u8; BLOCK]) -> Result<(), IoError> {
+        self.reads.set(self.reads.get() + 1);
+        if self.unreadable == Some(index) {
+            return Err(IoError);
+        }
+        buf.copy_from_slice(&self.bytes[index as usize * BLOCK..][..BLOCK]);
+        Ok(())
+    }
+}
+
+impl BlockDeviceMut for Counting {
+    fn write_block(&mut self, index: u64, data: &[u8; BLOCK]) -> Result<(), IoError> {
+        self.bytes[index as usize * BLOCK..][..BLOCK].copy_from_slice(data);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+fn counting(bytes: Vec<u8>) -> Counting {
+    Counting {
+        bytes,
+        reads: Cell::new(0),
+        unreadable: None,
+    }
+}
+
+/// Relecture de la 0.22.0, M3 et m1 : la partition d'un autre système est
+/// reconnue en quelques lectures, à chaque démarrage, quelle que soit sa
+/// taille — jamais lue en entier. Un bloc illisible en son milieu n'y
+/// change rien, ni la marque d'Ardoise dans l'un de ses fichiers (une
+/// image de volume rangée là) : elle reste « étrangère », pas « volume
+/// Ardoise abîmé ».
+#[test]
+fn a_foreign_partition_is_told_in_a_few_reads_whatever_it_holds() {
+    // Sous Miri, où chaque octet coûte : une petite partition, et une
+    // signature sur quatre.
+    let (blocks, step) = if cfg!(miri) { (64, 4) } else { (10_000, 1) };
+    for (name, at, mark) in foreign().into_iter().step_by(step) {
+        let mut bytes = vec![0u8; blocks * BLOCK];
+        bytes[at..at + mark.len()].copy_from_slice(mark);
+        let mut dev = counting(bytes.clone());
+        assert_eq!(examine(&dev), Ok(Content::Foreign(name)), "{name}");
+        assert!(
+            dev.reads.get() <= 16,
+            "{name} : {} lectures",
+            dev.reads.get()
+        );
+        dev.unreadable = Some(blocks as u64 / 2);
+        assert_eq!(examine(&dev), Ok(Content::Foreign(name)), "{name}");
+        let middle = (blocks / 2 + 1) * BLOCK;
+        bytes[middle..middle + 8].copy_from_slice(b"ARDOISE\0");
+        assert_eq!(
+            examine(&counting(bytes)),
+            Ok(Content::Foreign(name)),
+            "{name}"
+        );
+    }
+    // Une partition vierge, elle, est lue en entier avant d'être
+    // formatée : une fois, puisqu'elle est ensuite un volume qui se monte.
+    let dev = counting(vec![0u8; blocks * BLOCK]);
+    assert_eq!(examine(&dev), Ok(Content::Blank));
+    assert!(dev.reads.get() >= blocks as u64);
+    let root = welcome();
+    let fresh = Fresh {
+        root: &root,
+        uuid: UUID,
+        time: 7,
+    };
+    let (w, _) = claim(dev, &fresh, WriteOptions::default()).unwrap();
+    let dev = counting(w.into_device().bytes);
+    assert_eq!(examine(&dev), Ok(Content::Ardoise));
+    assert!(dev.reads.get() <= 16, "{} lectures", dev.reads.get());
+}
+
+/// Aléa fixé (SplitMix64) pour les essais d'activation.
+struct Fixed(u64);
+
+impl EntropySource for Fixed {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        for chunk in out.chunks_mut(8) {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+/// Les écritures d'un périphérique, dans l'ordre : bloc, contenu.
+type Written = Vec<(u64, [u8; BLOCK])>;
+
+/// Périphérique qui garde, dans l'ordre, chaque bloc qu'on lui écrit.
+struct Tape {
+    inner: Counting,
+    log: Rc<RefCell<Written>>,
+}
+
+impl BlockDevice for Tape {
+    fn block_count(&self) -> u64 {
+        self.inner.block_count()
+    }
+    fn read_block(&self, index: u64, buf: &mut [u8; BLOCK]) -> Result<(), IoError> {
+        self.inner.read_block(index, buf)
+    }
+}
+
+impl BlockDeviceMut for Tape {
+    fn write_block(&mut self, index: u64, data: &[u8; BLOCK]) -> Result<(), IoError> {
+        self.log.borrow_mut().push((index, *data));
+        self.inner.write_block(index, data)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+/// Active le chiffrement sur `before` (un volume en clair), puis rejoue
+/// l'activation coupée après chacune de ses écritures, et au milieu de
+/// chacune (à chaque limite de secteur). Quelle que soit la coupure, le
+/// démarrage suivant prend la partition : l'ancien volume tant que rien
+/// n'est écrit, le volume neuf une fois construit, et entre les deux une
+/// partition à reformater — jamais « abîmée », qui serait refusée pour
+/// toujours (relecture de la 0.22.0, M4). Une fois reformatée, elle se
+/// monte au démarrage d'après, sans être reformatée encore.
+fn cut_everywhere(before: &[u8]) {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let tape = Tape {
+        inner: counting(before.to_vec()),
+        log: Rc::clone(&log),
+    };
+    let mut w = FsWriter::mount(tape, WriteOptions::default()).unwrap();
+    let old = w.committed().superblock().uuid;
+    w.set_entropy(Box::new(Fixed(5))).unwrap();
+    w.reformat_encrypted(b"phrase d'essai, publique", 9)
+        .unwrap();
+    let after = w.into_device().inner.bytes;
+    let log = log.borrow();
+    assert!(log.len() > before.len() / BLOCK, "{} écritures", log.len());
+    let root = welcome();
+    let fresh = Fresh {
+        root: &root,
+        uuid: [0x31; 16],
+        time: 11,
+    };
+    let mut image = before.to_vec();
+    let mut reformatted = 0;
+    for (k, (index, data)) in log.iter().enumerate() {
+        // Coupée au milieu de l'écriture `k` (1 à 7 secteurs écrits), puis
+        // juste après (8).
+        for sectors in 1..=8 {
+            let at = *index as usize * BLOCK;
+            image[at..at + sectors * 512].copy_from_slice(&data[..sectors * 512]);
+            let what = format!("écriture {k} (bloc {index}), {sectors} secteurs");
+            let dev = counting(image.clone());
+            let seen = examine(&dev).unwrap_or_else(|e| panic!("{what} : {e:?}"));
+            match seen {
+                Content::Unfinished => reformatted += 1,
+                // Dès la première écriture, ce n'est plus l'ancien volume.
+                Content::Ardoise => {
+                    let uuid = FsWriter::mount(counting(image.clone()), WriteOptions::default())
+                        .unwrap()
+                        .committed()
+                        .superblock()
+                        .uuid;
+                    assert_ne!(uuid, old, "{what} : l'ancien volume se monte encore");
+                }
+                other => panic!("{what} : {other:?}"),
+            }
+            let (w, origin) = claim(dev, &fresh, WriteOptions::default())
+                .unwrap_or_else(|e| panic!("{what} : {e:?}"));
+            assert_eq!(
+                origin == Origin::Formatted,
+                seen == Content::Unfinished,
+                "{what}"
+            );
+            // Reformatée, c'est le volume neuf qui se monte, pas un reste
+            // de l'ancien à l'une des places que la construction n'écrit
+            // pas.
+            if origin == Origin::Formatted {
+                assert_eq!(w.committed().superblock().uuid, fresh.uuid, "{what}");
+                assert_eq!(read(&w, b"accueil.txt"), b"bonjour", "{what}");
+            }
+            let next = counting(w.into_device().bytes);
+            assert_eq!(
+                examine(&next),
+                Ok(Content::Ardoise),
+                "{what} : second démarrage"
+            );
+        }
+    }
+    assert_eq!(image, after);
+    assert!(reformatted > before.len() / BLOCK, "{reformatted}");
+}
+
+/// M4 : le volume tient toute sa partition.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn an_activation_cut_anywhere_leaves_a_partition_the_next_boot_takes() {
+    cut_everywhere(&formatted());
+}
+
+/// Un volume qui a vécu : ses deux dernières générations sont aux quatre
+/// places. Le reformatage n'en écrit que deux (la génération de
+/// construction) : coupée juste après la marque, l'activation laissait
+/// aux deux autres un superbloc plus récent que celui du volume refait,
+/// que le montage prenait — sur un arbre réécrit.
+fn lived() -> Vec<u8> {
+    let mut w = FsWriter::mount(counting(formatted()), WriteOptions::default()).unwrap();
+    let b = &mut budget();
+    // Assez de validations pour que les arbres des dernières générations
+    // soient loin du début, là où le reformatage n'écrit pas.
+    for round in 0..9u8 {
+        let name = [b'f', b'0' + round];
+        let id = w
+            .create(ardoise_format::OBJ_ROOT, &name, ObjectKind::File, b)
+            .unwrap();
+        w.write_at(id, 0, &[0x5A; 3 * BLOCK], b).unwrap();
+        w.sync().unwrap();
+    }
+    assert!(w.committed().superblock().generation >= 10);
+    w.into_device().bytes
+}
+
+/// M4 : le volume a plusieurs générations derrière lui.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn an_activation_cut_anywhere_on_a_volume_that_has_lived_is_taken_too() {
+    cut_everywhere(&lived());
+}
+
+/// M4 : le volume est plus petit que sa partition, agrandie après coup.
+/// Ses miroirs ne sont pas aux places de la partition : l'effacement des
+/// superblocs les laissait, et une coupure juste après donnait une
+/// partition « abîmée ».
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn an_activation_cut_anywhere_on_a_grown_partition_is_taken_too() {
+    let mut bytes = lived();
+    bytes.extend(residue().iter().take(40 * BLOCK));
+    cut_everywhere(&bytes);
+}
+
+/// M4 : un fichier en clair du volume porte une image d'Ardoise, alignée
+/// sur ses blocs. Tant que l'effacement ne l'a pas atteinte, sa marque
+/// est sur la partition : elle ne la fait pas dire abîmée.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn an_activation_cut_anywhere_over_a_file_holding_a_volume_image_is_taken_too() {
+    let mut w = FsWriter::mount(counting(formatted()), WriteOptions::default()).unwrap();
+    let image = formatted();
+    let b = &mut budget();
+    let id = w
+        .create(ardoise_format::OBJ_ROOT, b"image", ObjectKind::File, b)
+        .unwrap();
+    w.write_at(id, 0, &image[..8 * BLOCK], b).unwrap();
+    w.sync().unwrap();
+    let bytes = w.into_device().bytes;
+    // La marque d'un superbloc est bien sur la partition, hors des places.
+    let marks = (2..BLOCKS - 2)
+        .filter(|&at| bytes[at * BLOCK..].starts_with(b"ARDOISE\0"))
+        .count();
+    assert!(marks >= 1, "l'image rangée n'est pas alignée sur un bloc");
+    cut_everywhere(&bytes);
 }

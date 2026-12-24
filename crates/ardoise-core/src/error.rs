@@ -78,6 +78,12 @@ pub enum Error {
     },
     /// Aucun emplacement ne s'ouvre avec ce secret (0.19.0).
     BadSecret,
+    /// Une opération de clés dont le périphérique n'a pas confirmé l'issue
+    /// (0.22.0) : sa génération est écrite, le vidage qui la ferait tenir
+    /// est refusé, ou sa place ne se relit pas. Au démarrage suivant,
+    /// l'ancien secret ou le nouveau ouvrira : garder les deux. Aucune clé
+    /// de secours n'est rendue.
+    Unsettled,
     /// Le volume ne chiffre pas (pas de table des clés) : l'opération sur
     /// les clés n'a pas d'objet.
     NotEncrypted,

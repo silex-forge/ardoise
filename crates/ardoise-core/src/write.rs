@@ -763,6 +763,12 @@ pub struct FsWriter<D> {
     /// Générateur des nonces et des clés (0.19.0) ; sans lui, rien de
     /// chiffré ne s'écrit.
     pub(crate) rng: Option<crate::crypt::Rng>,
+    /// Demandé par une opération de clés : les plages libérées par la
+    /// dernière validation, à effacer (0.22.0).
+    pub(crate) freed: Option<Vec<(u64, u64)>>,
+    /// Ce que le montage a trouvé d'une table des clés d'avant, et ce
+    /// qu'il en a fait (0.22.0) ; `None` : rien trouvé.
+    pub(crate) old_keys: Option<crate::Old>,
     /// Fonctions incompatibles que la prochaine validation pose.
     pub(crate) incompat: u32,
 }
@@ -792,7 +798,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         // ses comptes sont justes et la prochaine validation le dit ; avec
         // d'autres, ils ne le sont pas, et il ne s'écrit pas.
         let uncounted = fs.sb.ro_compat & RO_COMPAT_OBJECT_COUNTS == 0 && domains.len() > 1;
-        Ok(Self {
+        let mut writer = Self {
             read_only: volatile || fs.sb.read_only_features() || uncounted,
             next_object: fs.sb.next_object,
             // Aucune heure tant que le service n'en donne pas : l'heure de
@@ -810,8 +816,23 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             mem: 0,
             undo: None,
             rng: None,
+            freed: None,
+            old_keys: None,
             incompat: 0,
-        })
+        };
+        // Une opération de clés que le périphérique ou une coupure a
+        // empêché de finir : l'ancienne table est effacée maintenant.
+        writer.old_keys = writer.finish_keys();
+        Ok(writer)
+    }
+
+    /// Une table des clés d'avant la dernière opération de clés était
+    /// encore sur le périphérique à ce montage : `Some(Old::Erased)` si
+    /// elle vient d'être effacée, `Some(Old::Left)` si elle n'a pas pu
+    /// l'être (périphérique qui refuse, volume en lecture seule) ; `None`
+    /// quand il n'y avait rien — l'état ordinaire.
+    pub const fn old_keys(&self) -> Option<crate::Old> {
+        self.old_keys
     }
 
     /// Dernière génération validée, telle que montée.
@@ -1364,13 +1385,31 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 return Err(Error::CrossDomain);
             }
             // Le dossier d'arrivée n'est ni le dossier déplacé ni l'un de
-            // ses descendants ; le budget borne la remontée.
-            let mut cur = to.0;
+            // ses descendants. Le budget ne borne la remontée que pour ce
+            // qui se lit du disque : un objet modifié ne lui coûte rien,
+            // et des parents en cycle tourneraient sans fin (constat A5).
+            // Le cycle est reconnu dès qu'il est parcouru (un repère
+            // reposé tous les 2ⁿ pas, que la remontée retrouve) : sans
+            // cela, la seule borne était le nombre d'objets annoncé par
+            // le superbloc, des millions de lectures sur un grand volume
+            // falsifié (relecture de la 0.22.0, m5).
+            let (mut cur, mut steps) = (to.0, self.objects_bound());
+            let (mut seen, mut lap, mut reach) = (cur, 0u64, 1u64);
             while cur != OBJ_ROOT {
                 if cur == id {
                     return Err(Error::InvalidMove);
                 }
+                steps = steps
+                    .checked_sub(1)
+                    .ok_or_else(|| corrupt(0, cur)(FormatError::BadParent))?;
                 cur = self.stat(cur, budget)?.parent;
+                if cur == seen {
+                    return Err(corrupt(0, cur)(FormatError::BadParent));
+                }
+                lap = lap.saturating_add(1);
+                if lap == reach {
+                    (seen, lap, reach) = (cur, 0, reach.saturating_mul(2));
+                }
             }
         }
         // Sous des noms scellés, rien n'entre qui ne soit scellé et du

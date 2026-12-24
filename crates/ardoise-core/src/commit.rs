@@ -199,6 +199,25 @@ impl Commit {
         Ok(())
     }
 
+    /// Les plages que cette validation a libérées, dans l'ordre : ce que
+    /// la génération d'avant tenait et que la nouvelle ne désigne plus.
+    fn freed_runs(&self) -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (f, leaf) in &self.leaves {
+            let Some(freed) = &leaf.freed else { continue };
+            for bit in (0..BITMAP_BITS).filter(|&bit| bitmap_get(freed, bit)) {
+                let block = f.saturating_mul(BITMAP_BITS).saturating_add(bit);
+                match runs.last_mut() {
+                    Some((start, n)) if start.saturating_add(*n) == block => {
+                        *n = n.saturating_add(1);
+                    }
+                    _ => runs.push((block, 1)),
+                }
+            }
+        }
+        runs
+    }
+
     fn put<D: BlockDeviceMut>(
         &mut self,
         fs: &mut Filesystem<D>,
@@ -832,6 +851,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         };
         let (primary, copy) = (new.encode()?, mirror.encode()?);
         c.flush(&mut self.fs)?;
+        // Avant les superblocs : si le périphérique refuse le miroir ou
+        // le dernier vidage, le primaire peut être posé, et une opération
+        // de clés doit encore savoir quoi effacer (relecture de la
+        // 0.22.0, M1).
+        if let Some(freed) = self.freed.as_mut() {
+            *freed = c.freed_runs();
+        }
         c.put(&mut self.fs, new.location(), &primary)?;
         c.put(&mut self.fs, mirror.location(), &copy)?;
         c.flush(&mut self.fs)?;

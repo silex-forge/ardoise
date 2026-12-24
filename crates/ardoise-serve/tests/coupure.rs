@@ -571,12 +571,15 @@ fn cut_then_write(
 )]
 fn no_client_byte_is_ever_written_in_clear_whatever_the_cut() {
     let images = activation_flushes();
-    // Onze vidages de l'activation, un de la réadmission (validation de
-    // l'admission). La 0.21.3 en avait deux de plus : `home` fait et
-    // validé en clair par l'activation, avant la réadmission (constat 2).
+    // Douze vidages de l'activation (onze jusqu'à la 0.21.8 ; la 0.22.0
+    // pose sa marque d'effacement au bloc 0 à la place du premier
+    // superbloc effacé, et l'ôte, vidée, à la fin de la construction), un
+    // de la réadmission (validation de l'admission). La 0.21.3 en avait
+    // deux de plus : `home` fait et validé en clair par l'activation,
+    // avant la réadmission (constat 2).
     assert_eq!(
         images.len(),
-        12,
+        13,
         "vidages de l'activation et de la réadmission"
     );
     let mut encrypted = 0;

@@ -15,6 +15,7 @@ mod common;
 
 use ardoise_core::WriteOptions;
 use ardoise_proto::{Client, OpenFlags, Status, TREE_PREFIX};
+use ardoise_serve::{GRAVES_MAX, GRAVES_PER_ORIGIN};
 use common::*;
 
 fn put(c: &mut Client<Loop>, path: &[u8], data: &[u8]) {
@@ -77,24 +78,214 @@ fn a_tree_goes_at_once_and_its_space_comes_back() {
 
 #[test]
 fn a_tree_left_half_emptied_is_finished_at_the_next_listing() {
+    // Ce qu'une coupure en plein vidage laisse : un dossier au nom tu,
+    // encore plein. Il est sur le disque dès le montage : un client ne
+    // peut plus créer ce nom (relecture de la 0.22.0, M2).
+    let len = if cfg!(miri) { 300 } else { 9000 };
+    let rest = vec![3; len];
+    let grave = [TREE_PREFIX, b"00000000000000ff"].concat();
+    let grave = std::str::from_utf8(&grave).unwrap();
+    let clean = served(SPEC);
+    let before = client(&clean, 1).space().unwrap();
+    let mut spec = SPEC.to_vec();
+    let (file, sub) = (
+        format!("home/{grave}/reste.txt"),
+        format!("home/{grave}/sous/x"),
+    );
+    spec.push((&file, &rest));
+    spec.push((&sub, b"x"));
+    let server = served(&spec);
+    let mut c = client(&server, 1);
+    let full = c.space().unwrap();
+    assert!(full.used > before.used && full.free < before.free);
+    // Tu au listage, et vidé à sa suite.
+    assert!(!names(&mut c, b"").iter().any(|n| n.starts_with(".~sfs")));
+    refused(c.stat_path(grave.as_bytes()), Status::NotFound);
+    c.sync().unwrap();
+    assert_eq!(server.borrow().pending_trees(), 0);
+    let after = c.space().unwrap();
+    assert_eq!((after.used, after.free), (before.used, before.free));
+}
+
+/// Le volume d'essai de `world`, construit sur `spec`.
+fn served(spec: &[(&str, &[u8])]) -> Shared {
+    served_on(spec, 1024)
+}
+
+fn served_on(spec: &[(&str, &[u8])], blocks: u64) -> Shared {
+    let server = volume(spec, blocks, ardoise_core::WriteOptions::default());
+    {
+        let mut s = server.borrow_mut();
+        s.grant(1, b"home", true).unwrap();
+        s.grant(2, b"autre", true).unwrap();
+        s.grant(3, b"home", false).unwrap();
+    }
+    server
+}
+
+/// Relecture de la 0.22.0, M2 : les noms des arbres en cours de vidage
+/// sont au service seul. Un client ne peut ni en créer un (dossier,
+/// fichier, cible d'un renommage, à n'importe quel niveau du chemin), ni
+/// passer par l'un d'eux : ce qu'il y chercherait est tu.
+#[test]
+fn no_client_path_goes_through_a_reserved_tree_name() {
     let server = world();
     let mut c = client(&server, 1);
+    c.make_dir(b"p").unwrap();
+    let hidden = [TREE_PREFIX, b"0000000000000007"].concat();
+    let under = |tail: &[u8]| [&hidden[..], tail].concat();
+    let inside = [b"p/".as_slice(), &hidden].concat();
+    for made in [
+        hidden.clone(),
+        inside.clone(),
+        under(b"/sous"),
+        under(b"-01"),
+    ] {
+        refused(c.make_dir(&made), Status::InvalidName);
+        refused(c.open(&made, NEW), Status::InvalidName);
+        refused(c.rename(b"p", &made, false), Status::InvalidName);
+        refused(c.rename(b"docs/a.txt", &made, true), Status::InvalidName);
+    }
+    for sought in [hidden.clone(), inside, under(b"/sous")] {
+        refused(c.stat_path(&sought), Status::NotFound);
+        refused(c.open(&sought, OpenFlags::DIRECTORY), Status::NotFound);
+        refused(c.open(&sought, RW), Status::NotFound);
+        refused(c.remove(&sought), Status::NotFound);
+        refused(c.remove_tree(&sought), Status::NotFound);
+        refused(c.rename(&sought, b"x", false), Status::NotFound);
+    }
+    // Rien n'a été créé, et le nom d'à côté (sans le tiret) reste libre.
+    assert_eq!(names(&mut c, b""), ["docs", "lisezmoi.txt", "p"]);
+    assert_eq!(names(&mut c, b"p"), [""; 0]);
+    c.make_dir(b".~sfsx").unwrap();
+}
+
+/// Le piège de la relecture de la 0.22.0 (M2) : un client qui voudrait
+/// occuper d'avance les noms tus du pied d'un arbre profond n'y parvient
+/// pas, et l'arbre se vide.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "quarante niveaux à créer puis à vider : hors du plafond de Miri (joué en entier hors Miri)"
+)]
+fn a_client_cannot_take_the_hidden_names_of_a_deep_tree() {
+    let server = world();
+    let mut c = client(&server, 1);
+    c.make_dir(b"p").unwrap();
     c.sync().unwrap();
     let before = c.space().unwrap();
-    // Ce qu'une coupure en plein vidage laisse : un dossier au nom tu,
-    // encore plein.
-    let grave = [TREE_PREFIX, b"00000000000000ff"].concat();
-    c.make_dir(&grave).unwrap();
-    let len = if cfg!(miri) { 300 } else { 9000 };
-    put(&mut c, &[&grave[..], b"/reste.txt"].concat(), &vec![3; len]);
-    c.make_dir(&[&grave[..], b"/sous"].concat()).unwrap();
-    put(&mut c, &[&grave[..], b"/sous/x"].concat(), b"x");
+    let mut path = String::from("p/!");
+    c.make_dir(path.as_bytes()).unwrap();
+    for _ in 0..40 {
+        path.push_str("/d");
+        c.make_dir(path.as_bytes()).unwrap();
+    }
+    put(&mut c, format!("{path}/f").as_bytes(), &[1; 5000]);
+    for n in 1..80u64 {
+        refused(
+            c.make_dir(format!("p/.~sfs-{n:016x}").as_bytes()),
+            Status::InvalidName,
+        );
+    }
     c.sync().unwrap();
-    // Tu au listage, et vidé par lui.
-    assert!(!names(&mut c, b"").iter().any(|n| n.starts_with(".~sfs")));
-    refused(c.stat_path(&grave), Status::NotFound);
+    c.remove_tree(b"p/!").unwrap();
+    for _ in 0..8 {
+        c.sync().unwrap();
+    }
+    assert_eq!(server.borrow().pending_trees(), 0);
+    let after = c.space().unwrap();
+    // La table des objets a grandi de quelques blocs avec les numéros
+    // donnés : c'est la place comptée au compte qui revient toute.
+    assert!(
+        after.used == before.used && before.free - after.free <= 8 * 4096,
+        "{before:?} → {after:?}"
+    );
+}
+
+/// Relecture de la 0.22.0, m3 : la file des arbres à vider est partagée
+/// par origine. Un appelant qui supprime plus d'arbres que sa part n'en
+/// fait retenir que [`GRAVES_PER_ORIGIN`] : les autres attendent, tus, le
+/// prochain listage de leur dossier ; l'arbre d'un autre appelant trouve
+/// sa place ; et les arbres avancent chacun à leur tour.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "plus de mille fichiers : le chemin du vidage est couvert ailleurs"
+)]
+fn a_caller_keeps_only_its_share_of_the_pending_trees() {
+    let parts = 4;
+    let files = parts * ardoise_serve::TREE_STEPS;
+    let mine = GRAVES_PER_ORIGIN + 2;
+    let mut paths = Vec::new();
+    for tree in 0..mine {
+        for f in 0..files {
+            paths.push(format!("home/t{tree}/f{f}"));
+        }
+    }
+    for f in 0..files {
+        paths.push(format!("autre/u/f{f}"));
+    }
+    let mut spec = SPEC.to_vec();
+    spec.extend(paths.iter().map(|p| (p.as_str(), b"x".as_slice())));
+    let server = served_on(&spec, 4096);
+    let clean = served_on(SPEC, 4096);
+    let (mut c, mut other) = (client(&server, 1), client(&server, 2));
+    for tree in 0..mine {
+        c.remove_tree(format!("t{tree}").as_bytes()).unwrap();
+    }
+    // Chaque demande a fait une part ; aucun arbre n'est fini (quatre
+    // parts chacun, six demandes, un tour pour chacun).
+    assert_eq!(server.borrow().pending_trees(), GRAVES_PER_ORIGIN);
+    // L'arbre d'un autre appelant est retenu lui aussi.
+    other.remove_tree(b"u").unwrap();
+    assert_eq!(server.borrow().pending_trees(), GRAVES_PER_ORIGIN + 1);
+    // Tout finit par être vidé : les arbres retenus au fil des demandes,
+    // les deux autres dès qu'un listage de leur dossier les retrouve.
+    for _ in 0..4 * parts * (mine + 1) {
+        let _ = names(&mut c, b"");
+    }
+    assert_eq!(server.borrow().pending_trees(), 0);
     c.sync().unwrap();
-    assert_eq!(c.space().unwrap().free, before.free);
+    for (caller, client) in [(1, &mut c), (2, &mut other)] {
+        assert_eq!(
+            client.space().unwrap().used,
+            clean_used(&clean, caller),
+            "appelant {caller}"
+        );
+    }
+    const { assert!(GRAVES_PER_ORIGIN * (ardoise_serve::GRANTS_MAX + 1) == GRAVES_MAX) };
+}
+
+/// Relecture de la 0.22.0, m3 : les arbres avancent chacun à son tour. Un
+/// petit arbre supprimé après un gros n'attend pas la fin du gros.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "trois cents fichiers : le chemin du vidage est couvert ailleurs"
+)]
+fn a_small_tree_does_not_wait_for_a_big_one() {
+    let files = 5 * ardoise_serve::TREE_STEPS;
+    let mut paths: Vec<String> = (0..files).map(|f| format!("home/gros/f{f}")).collect();
+    paths.extend((0..10).map(|f| format!("home/petit/f{f}")));
+    let mut spec = SPEC.to_vec();
+    spec.extend(paths.iter().map(|p| (p.as_str(), b"x".as_slice())));
+    let server = served_on(&spec, 2048);
+    let mut c = client(&server, 1);
+    c.remove_tree(b"gros").unwrap();
+    c.remove_tree(b"petit").unwrap();
+    assert_eq!(server.borrow().pending_trees(), 2);
+    // La demande suivante fait la part du petit, qui y tient tout entier.
+    refused(c.stat_path(b"petit"), Status::NotFound);
+    assert_eq!(server.borrow().pending_trees(), 1);
+    // Le gros, lui, n'a eu que deux parts sur six.
+    c.sync().unwrap();
+    let partly = c.space().unwrap();
+    let clean = served_on(SPEC, 2048);
+    assert!(partly.used > clean_used(&clean, 1), "{partly:?}");
+}
+
+fn clean_used(clean: &Shared, caller: u64) -> u64 {
+    client(clean, caller).space().unwrap().used
 }
 
 #[test]
@@ -161,4 +352,107 @@ fn the_tree_and_the_numbers_also_work_on_a_tight_pending_bound() {
     assert_ne!(c.version(root).unwrap(), before);
     refused(c.stat_path(b"a"), Status::NotFound);
     c.sync().unwrap();
+}
+
+/// Constat A11 de l'audit du 2026-12-24 : un seul `RemoveTree` vidait tout
+/// un arbre, et tenait le service pendant tout ce temps. Une demande ne
+/// fait plus qu'une part bornée du vidage ([`ardoise_serve::TREE_STEPS`]
+/// pas) : le dossier disparaît tout de suite, entier, pour les clients ; sa
+/// place revient par parts, à chaque demande servie ensuite.
+/// Un arbre plus profond qu'une part : le vidage, qui repart du haut à
+/// chaque part, n'atteignait jamais une feuille et ne finissait pas. Un
+/// dossier trop profond est remonté au pied de l'arbre supprimé : chaque
+/// part avance.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "un arbre plus profond qu'une part, vidé part après part : hors de portée de Miri"
+)]
+fn a_tree_deeper_than_one_part_is_emptied_all_the_same() {
+    let server = world();
+    let mut c = client(&server, 1);
+    c.sync().unwrap();
+    let before = c.space().unwrap();
+    // Cent dix niveaux (la part est de 64 pas), un fichier au fond et un à
+    // mi-hauteur.
+    let depth = ardoise_serve::TREE_STEPS + 46;
+    let mut path = String::from("p");
+    c.make_dir(path.as_bytes()).unwrap();
+    for level in 1..depth {
+        path.push_str("/d");
+        c.make_dir(path.as_bytes()).unwrap();
+        if level == depth / 2 {
+            put(&mut c, format!("{path}/m").as_bytes(), b"milieu");
+        }
+    }
+    assert!(path.len() < 250, "{}", path.len());
+    put(&mut c, format!("{path}/f").as_bytes(), b"fond");
+    c.sync().unwrap();
+    assert!(c.space().unwrap().used > before.used);
+
+    c.remove_tree(b"p").unwrap();
+    let mut requests = 0;
+    loop {
+        c.sync().unwrap();
+        requests += 1;
+        let now = c.space().unwrap();
+        // La table des objets a grandi de quelques blocs avec les numéros
+        // donnés : c'est la place comptée au compte qui revient toute.
+        if now.used == before.used && before.free - now.free <= 8 * 4096 {
+            break;
+        }
+        assert!(
+            requests < 16,
+            "le vidage n'avance pas : {before:?} → {now:?}"
+        );
+    }
+    assert!(names(&mut c, b"").iter().all(|n| !n.starts_with(".~sfs")));
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "deux cents fichiers : le chemin du vidage est couvert ailleurs"
+)]
+fn one_request_empties_only_a_bounded_part_of_a_tree() {
+    let server = world();
+    let mut c = client(&server, 1);
+    c.sync().unwrap();
+    let before = c.space().unwrap();
+    c.make_dir(b"gros").unwrap();
+    let files = 3 * ardoise_serve::TREE_STEPS;
+    for i in 0..files {
+        put(&mut c, format!("gros/f{i}").as_bytes(), &[7; 5000]);
+    }
+    c.sync().unwrap();
+    let full = c.space().unwrap();
+    let taken = before.free - full.free;
+    assert!(taken > (files as u64) * 4096);
+
+    c.remove_tree(b"gros").unwrap();
+    // Disparu pour les clients dès la réponse.
+    refused(c.stat_path(b"gros"), Status::NotFound);
+    // Mais une part seulement est vidée : au plus deux parts après deux
+    // demandes, sur plus de trois.
+    c.sync().unwrap();
+    let partly = c.space().unwrap();
+    assert!(
+        before.free - partly.free > taken / 4,
+        "{before:?} → {partly:?} : tout est revenu en une demande"
+    );
+    // Le reste suit, une part par demande servie, sans rien lister.
+    let mut requests = 0;
+    loop {
+        c.sync().unwrap();
+        requests += 1;
+        let now = c.space().unwrap();
+        if before.free - now.free <= 8 * 4096 {
+            break;
+        }
+        assert!(requests < 64, "{now:?}");
+    }
+    assert!(names(&mut c, b"").iter().all(|n| !n.starts_with(".~sfs")));
+    // Un autre client n'attend pas la fin : ses demandes passent entre les
+    // parts (rien ici ne peut le mesurer en temps ; c'est la borne par
+    // demande qui le dit).
 }

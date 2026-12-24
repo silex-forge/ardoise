@@ -115,6 +115,12 @@ fn serve_with<V: Volume>(
             }
             Some(tag) => give(endpoint, tag, words, len, buffer, server),
         }
+        // Une opération de clés que le périphérique a contrariée : dite au
+        // journal comme au client (relecture de la 0.22.0, M1). Aucun
+        // secret dans ces lignes.
+        if let Some(notice) = server.take_key_notice() {
+            say(notice.line());
+        }
         // Après la réponse : qui renonce à sa poignée reçoit d'abord son
         // « fait ».
         revoke(endpoint, server);

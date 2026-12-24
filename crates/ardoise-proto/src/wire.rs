@@ -307,6 +307,47 @@ pub enum Expect {
     Version,
     /// [`Reply::Derived`].
     Derived,
+    /// [`Reply::Rekeyed`] (0.22.0).
+    Rekeyed,
+    /// [`Reply::NewKey`] (0.22.0).
+    NewKey,
+}
+
+/// Ce qu'une opération de clés **faite** (changement de phrase, rotation)
+/// laisse de l'ancien secret sur le périphérique (0.22.0). Dans les deux
+/// cas l'opération tient : c'est le nouveau secret qui ouvre au démarrage
+/// suivant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Old {
+    /// Effacé : l'ancienne table des clés et ce que l'opération a libéré
+    /// sont à zéro, vidage confirmé.
+    Erased,
+    /// Non confirmé effacé : le périphérique a refusé pendant
+    /// l'effacement. Le service le dit à son journal et le reprend à son
+    /// démarrage suivant ; d'ici là, qui lit le disque et connaît l'ancien
+    /// secret peut encore ouvrir le volume.
+    Left,
+}
+
+impl Old {
+    /// Valeur sur le fil.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Erased => 0,
+            Self::Left => 1,
+        }
+    }
+
+    /// L'inverse de [`Old::code`].
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Erased),
+            1 => Some(Self::Left),
+            _ => None,
+        }
+    }
 }
 
 /// Copie `parts` bout à bout dans `out` ; `None` si cela dépasse.
@@ -395,11 +436,11 @@ impl<'a> Request<'a> {
     pub const fn expect(&self) -> Expect {
         match self {
             Self::Open { .. } => Expect::Opened,
-            Self::Read { .. }
-            | Self::ReadLink { .. }
-            | Self::KeyState
-            | Self::Activate { .. }
-            | Self::Rotate { .. } => Expect::Data,
+            Self::Read { .. } | Self::ReadLink { .. } | Self::KeyState | Self::Activate { .. } => {
+                Expect::Data
+            }
+            Self::Rotate { .. } => Expect::NewKey,
+            Self::ChangePassphrase { .. } => Expect::Rekeyed,
             Self::Write { .. } => Expect::Written,
             Self::List { dated: false, .. } => Expect::Entry,
             Self::List { dated: true, .. } => Expect::DatedEntry,
@@ -414,7 +455,6 @@ impl<'a> Request<'a> {
             Self::Derive { .. } | Self::Private { .. } => Expect::Derived,
             Self::Release
             | Self::Unlock { .. }
-            | Self::ChangePassphrase { .. }
             | Self::Lock
             | Self::Close { .. }
             | Self::Truncate { .. }
@@ -809,6 +849,19 @@ pub enum Reply<'a> {
     Derived,
     /// Numéro de version d'un dossier (0.21.0).
     Version(u64),
+    /// Phrase changée (0.22.0) ; sur le fil comme [`Reply::Done`] quand
+    /// l'ancien secret est effacé, le mot 2 à 1 sinon.
+    Rekeyed(Old),
+    /// Clé maîtresse tournée (0.22.0) : la clé de secours neuve, qui
+    /// ouvre au démarrage suivant, et ce qu'il reste de l'ancien secret ;
+    /// sur le fil comme [`Reply::Data`] quand il est effacé, le mot 2 à 1
+    /// sinon.
+    NewKey {
+        /// La clé de secours neuve.
+        key: Hidden<'a>,
+        /// Ce qu'il reste de l'ancien secret.
+        old: Old,
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -861,6 +914,15 @@ impl<'a> Reply<'a> {
             Self::Synced { generation } => (Expect::Synced, [0, *generation, 0, 0], 0),
             Self::Derived => (Expect::Derived, [0, 1, 0, 0], 0),
             Self::Version(v) => (Expect::Version, [0, *v, 0, 0], 0),
+            Self::Rekeyed(old) => (Expect::Rekeyed, [0, 0, old.code(), 0], 0),
+            Self::NewKey {
+                key: Hidden(key),
+                old,
+            } => (
+                Expect::NewKey,
+                [0, u64::try_from(key.len()).ok()?, old.code(), 0],
+                fill(out, &[key])?,
+            ),
         })
     }
 
@@ -936,6 +998,17 @@ impl<'a> Reply<'a> {
             Expect::Synced => (b == 0 && c == 0 && bare).then_some(Self::Synced { generation: a }),
             Expect::Derived => (a == 1 && b == 0 && c == 0 && bare).then_some(Self::Derived),
             Expect::Version => (b == 0 && c == 0 && bare).then_some(Self::Version(a)),
+            Expect::Rekeyed => {
+                let old = Old::from_code(b)?;
+                (a == 0 && c == 0 && bare).then_some(Self::Rekeyed(old))
+            }
+            Expect::NewKey => {
+                let old = Old::from_code(b)?;
+                (c == 0 && u64::try_from(data.len()).ok() == Some(a)).then_some(Self::NewKey {
+                    key: Hidden(data),
+                    old,
+                })
+            }
         }
     }
 }

@@ -289,6 +289,33 @@ pub fn positions(total_blocks: u64) -> [u64; 4] {
     ]
 }
 
+/// Marque d'un effacement en cours (0.22.0), en tête du bloc 0 : le
+/// volume qui était là est en train d'être effacé pour être reformaté
+/// (activation du chiffrement). Tant qu'elle y est, la partition n'est
+/// plus un volume, quoi que portent ses autres blocs : coupée là, elle est
+/// reformatée au démarrage suivant. Ce n'est pas la marque d'un superbloc
+/// ([`MAGIC`]) : une version d'avant n'y voit rien d'Ardoise.
+pub const ERASING: [u8; 8] = *b"ARDOISE\x01";
+
+/// Le bloc 0 d'une partition en cours d'effacement : [`ERASING`], puis des
+/// zéros.
+#[must_use]
+pub fn erasing_block() -> Block {
+    let mut block = [0; crate::BLOCK_SIZE];
+    if let Some(head) = block.get_mut(..ERASING.len()) {
+        head.copy_from_slice(&ERASING);
+    }
+    block
+}
+
+/// `block`, lu au bloc 0, porte-t-il la marque d'un effacement en cours ?
+/// Seule sa tête compte : une écriture coupée entre deux secteurs laisse
+/// la marque sur la fin de l'ancien bloc.
+#[must_use]
+pub fn is_erasing(block: &Block) -> bool {
+    block.get(..ERASING.len()) == Some(ERASING.as_slice())
+}
+
 /// Ce qu'un bloc **dit** être, sans rien vérifier : s'il commence par la
 /// marque d'Ardoise, la génération qu'il annonce. Ni somme ni règle : un
 /// superbloc à demi écrit, ou abîmé, répond encore. Sert à reconnaître

@@ -48,7 +48,7 @@ mod versions;
 use alloc::vec::Vec;
 
 use ardoise_proto::{
-    DATA_MAX, HANDLES_MAX, Handle, Hidden, KeyState, Kind, Metadata, NAME_MAX, OpenFlags,
+    DATA_MAX, HANDLES_MAX, Handle, Hidden, KeyState, Kind, Metadata, NAME_MAX, Old, OpenFlags,
     RECOVERY_LEN, REPLACE_SUFFIX, Reply, Request, Status, TREE_PREFIX, Words, components,
     split_last, valid_name,
 };
@@ -74,17 +74,43 @@ pub const SWEEP_MAX: usize = 64;
 /// 2026-12-24) : personne n'occupe la session d'un autre. Le service tient
 /// donc au plus [`GRANTS_MAX`] + [`DERIVED_MAX`] + `CLIENTS_MAX` sessions.
 pub const CLIENTS_MAX: usize = 8;
+/// Pas de vidage d'arbre faits dans une seule demande, au plus (0.22.0,
+/// constat A11 de l'audit du 2026-12-24) : un pas retire un fichier ou un
+/// dossier vide, ou descend d'un niveau. Le reste d'un arbre attend la
+/// demande suivante.
+pub const TREE_STEPS: usize = 64;
+
+/// Niveaux qu'une part de vidage descend au plus sous l'arbre supprimé,
+/// la moitié d'une part : plus bas, un sous-dossier est remonté au pied de
+/// l'arbre plutôt que descendu, et le reste de la part avance toujours.
+const TREE_DEPTH: usize = TREE_STEPS / 2;
+/// Arbres en cours de vidage qu'une même origine (un appelant nommé par
+/// `init` et tout ce qui descend de lui, ou tous les appelants du droit
+/// commun ensemble) fait retenir au service, au plus. Les autres restent
+/// sous leur nom tu, et le prochain listage de leur dossier les reprend.
+pub const GRAVES_PER_ORIGIN: usize = 4;
+/// Arbres en cours de vidage dont le service se souvient, au plus : une
+/// part par origine, comme pour les poignées dérivées, pour qu'un client
+/// qui supprime beaucoup d'arbres ne prenne pas la place de ceux des
+/// autres (relecture de la 0.22.0, m3). Avant, 16 en tout.
+pub const GRAVES_MAX: usize = (GRANTS_MAX + 1) * GRAVES_PER_ORIGIN;
+/// Noms tus essayés pour un dossier à cacher ou à remonter, quand le
+/// premier est pris (relecture de la 0.22.0, M2).
+const HIDDEN_NAMES: u8 = 16;
 /// Droits donnés à des appelants nommés, au plus.
 pub const GRANTS_MAX: usize = 16;
 /// Bit des étiquettes des poignées dérivées : le service les choisit,
 /// `init` n'en donne jamais qui le portent.
 pub const DERIVED: u64 = 1 << 63;
-/// Poignées dérivées vivantes, au plus.
-pub const DERIVED_MAX: usize = 64;
 /// Poignées dérivées vivantes d'une même origine (un appelant nommé par
-/// `init` et tout ce qui descend de lui), au plus : un client ne prive
-/// pas les autres de dérivations.
+/// `init` et tout ce qui descend de lui), au plus.
 pub const DERIVED_PER_ORIGIN: usize = 16;
+/// Poignées dérivées vivantes, au plus : **une réserve par appelant
+/// nommé**, et une pour tous les appelants servis par le droit commun
+/// (0.22.0, constat A9 de l'audit du 2026-12-24). Avant, 64 en tout : quatre
+/// applications prenaient tout, et plus personne n'obtenait son dossier
+/// privé.
+pub const DERIVED_MAX: usize = (GRANTS_MAX + 1) * DERIVED_PER_ORIGIN;
 
 /// Un système de fichiers que le service sait servir. Les objets y sont
 /// désignés par un identifiant ; les noms sont ceux du protocole.
@@ -323,20 +349,25 @@ pub trait Volume {
         Err(Status::Unsupported)
     }
 
-    /// Change la phrase.
+    /// Change la phrase ; rend ce qu'il reste de l'ancienne sur le
+    /// périphérique (0.22.0).
     ///
     /// # Errors
-    /// [`Status::Unsupported`], [`Status::BadSecret`]…
-    fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Status> {
+    /// [`Status::Unsupported`], [`Status::BadSecret`], [`Status::Io`]
+    /// (rien n'a changé), [`Status::Unsettled`]…
+    fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<Old, Status> {
         let _ = (current, new);
         Err(Status::Unsupported)
     }
 
-    /// Tourne la clé maîtresse ; rend la clé de secours neuve.
+    /// Tourne la clé maîtresse ; rend la clé de secours neuve — qui ouvre
+    /// au démarrage suivant — et ce qu'il reste de l'ancien secret sur le
+    /// périphérique (0.22.0).
     ///
     /// # Errors
-    /// [`Status::Unsupported`], [`Status::BadSecret`]…
-    fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<[u8; RECOVERY_LEN], Status> {
+    /// [`Status::Unsupported`], [`Status::BadSecret`], [`Status::Io`]
+    /// (rien n'a changé), [`Status::Unsettled`]…
+    fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<([u8; RECOVERY_LEN], Old), Status> {
         let _ = (current, new);
         Err(Status::Unsupported)
     }
@@ -423,6 +454,37 @@ pub enum ReadmitError {
     Fatal(Status),
 }
 
+/// Ce que le service écrit à son journal après une opération de clés
+/// (changement de phrase, rotation) qui ne s'est pas faite en entier
+/// (0.22.0). Le client reçoit la même chose dans sa réponse ; aucun secret
+/// n'est dans ces lignes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyNotice {
+    /// Faite, et elle tient ; l'ancien secret n'est pas confirmé effacé.
+    OldSecretLeft,
+    /// Le périphérique n'a pas confirmé : l'ancien secret ou le nouveau
+    /// ouvrira au démarrage suivant.
+    Unsettled,
+    /// Non faite : le périphérique a refusé avant que rien ne change.
+    NotDone,
+}
+
+impl KeyNotice {
+    /// La ligne du journal, sans le nom du service ni fin de ligne.
+    #[must_use]
+    pub const fn line(self) -> &'static [u8] {
+        match self {
+            Self::OldSecretLeft => {
+                b"key change done, old secret not erased from the disk, retried at next start"
+            }
+            Self::Unsettled => {
+                b"key change unsettled, the disk did not confirm: old or new secret at next start"
+            }
+            Self::NotDone => b"key change not done, the disk refused: the old secret still opens",
+        }
+    }
+}
+
 /// Pourquoi l'admission est à refaire ([`Server::take_readmission`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Readmission {
@@ -452,6 +514,36 @@ pub fn derive_epoch(revoked: bool, clock: Option<u64>, random: Option<u64>) -> O
     clock.filter(known).or_else(|| random.filter(known))
 }
 
+/// Un arbre supprimé, renommé sous son nom tu, pas encore vidé.
+#[derive(Clone)]
+struct Grave {
+    dir: u64,
+    /// Son nom tu dans `dir`, tel que trouvé (un reste d'avant une coupure
+    /// garde le sien).
+    name: Vec<u8>,
+    id: u64,
+    /// Pas faits : au-delà de quatre par objet possible du volume, ce
+    /// n'est pas un arbre (constat A3), il est laissé sous son nom tu.
+    spent: u64,
+    /// L'origine qui l'a fait retenir : l'appelant nommé dont descend la
+    /// demande, ou `None` pour le droit commun.
+    owner: Option<u64>,
+}
+
+/// Le nom n'est pas montré : sur un volume étranger, ou pour un reste
+/// d'avant, c'est un nom qu'un client a pu choisir (relecture de la
+/// 0.22.0, m4).
+impl core::fmt::Debug for Grave {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Grave")
+            .field("dir", &self.dir)
+            .field("id", &self.id)
+            .field("spent", &self.spent)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Une poignée dérivée vivante.
 #[derive(Clone, Copy, Debug)]
 struct Derived {
@@ -463,6 +555,8 @@ struct Derived {
     /// L'appelant nommé au bout de la chaîne.
     origin: u64,
     grant: Grant,
+    /// Donnée par `Private` : redemandée, elle est remplacée.
+    private: bool,
 }
 
 /// Un objet ouvert par un client.
@@ -505,8 +599,13 @@ pub struct Server<V> {
     last_derived: u64,
     /// Étiquette à faire donner avec la réponse qui vient d'être rendue.
     given: Option<u64>,
+    /// Ce que la dernière opération de clés laisse à dire au journal.
+    notice: Option<KeyNotice>,
     /// Étiquettes à révoquer partout.
     revoked: Vec<u64>,
+    /// Arbres supprimés qui restent à vider (constat A11) : le dossier qui
+    /// tient le nom tu, l'objet, et les pas déjà faits.
+    graves: Vec<Grave>,
     /// Le client des clés (`+cles`), s'il y en a un.
     keys: Option<u64>,
     /// Le volume vient d'être reformaté : l'admission est à refaire.
@@ -542,7 +641,9 @@ impl<V: Volume> Server<V> {
             derived: Vec::new(),
             last_derived: 0,
             given: None,
+            notice: None,
             revoked: Vec::new(),
+            graves: Vec::new(),
             keys: None,
             reformatted: false,
             unlocked: false,
@@ -662,6 +763,7 @@ impl<V: Volume> Server<V> {
         self.sessions.clear();
         let tags: Vec<u64> = self.derived.iter().map(|d| d.tag).collect();
         self.derived.clear();
+        self.graves.clear();
         self.revoked.extend(tags);
         self.reformatted = true;
     }
@@ -690,7 +792,7 @@ impl<V: Volume> Server<V> {
                 out.copy_from_slice(key);
             }
             ardoise_proto::wipe(key);
-            Ok(Reply::Secret(Hidden(out?)))
+            Ok(Hidden(&*out?))
         };
         match *request {
             Request::KeyState => {
@@ -716,7 +818,7 @@ impl<V: Volume> Server<V> {
                 // réadmission, que la boucle fait avant de rendre cette
                 // réponse, le fait chiffré, comptes compris, en une seule
                 // validation.
-                recovery(scratch, key)
+                recovery(scratch, key).map(Reply::Secret)
             }
             Request::Unlock { recovery, secret } => {
                 self.volume.unlock(recovery, secret.0)?;
@@ -724,12 +826,16 @@ impl<V: Volume> Server<V> {
                 Ok(Reply::Done)
             }
             Request::ChangePassphrase { current, new } => {
-                self.volume.change_passphrase(current.0, new.0)?;
-                Ok(Reply::Done)
+                let done = self.volume.change_passphrase(current.0, new.0);
+                self.note(done);
+                Ok(Reply::Rekeyed(done?))
             }
             Request::Rotate { current, new } => {
-                let mut key = self.volume.rotate(current.0, new.0);
-                recovery(scratch, key.as_mut().map_err(|e| *e)?)
+                let mut done = self.volume.rotate(current.0, new.0);
+                self.note(done.as_ref().map(|(_, old)| *old).map_err(|e| *e));
+                let (key, old) = done.as_mut().map_err(|e| *e)?;
+                let old = *old;
+                recovery(scratch, key).map(|key| Reply::NewKey { key, old })
             }
             Request::Lock => {
                 self.volume.lock()?;
@@ -737,6 +843,26 @@ impl<V: Volume> Server<V> {
             }
             _ => Err(Status::BadRequest),
         }
+    }
+
+    /// Retient ce que le service doit écrire à son journal de l'issue
+    /// d'une opération de clés (relecture de la 0.22.0, M1) : rien pour
+    /// une réussite entière ni pour un refus ordinaire (mauvais secret,
+    /// place), que le client apprend seul.
+    fn note(&mut self, outcome: Result<Old, Status>) {
+        self.notice = match outcome {
+            Ok(Old::Left) => Some(KeyNotice::OldSecretLeft),
+            Err(Status::Unsettled) => Some(KeyNotice::Unsettled),
+            Err(Status::Io | Status::Corrupted) => Some(KeyNotice::NotDone),
+            Ok(Old::Erased) | Err(_) => return,
+        };
+    }
+
+    /// Ce que la dernière opération de clés laisse à écrire au journal du
+    /// service, une fois (0.22.0) ; `None` : rien. La boucle du service
+    /// le demande après chaque réponse.
+    pub const fn take_key_notice(&mut self) -> Option<KeyNotice> {
+        self.notice.take()
     }
 
     /// Le service sait faire donner par le noyau une poignée étiquetée et
@@ -829,18 +955,31 @@ impl<V: Volume> Server<V> {
             (root, Kind::Directory) => root,
             _ => return Err(Status::NotADirectory),
         };
-        self.mint(caller, Grant { root, write })
+        self.mint(caller, Grant { root, write }, false)
     }
 
     /// Une poignée dérivée neuve pour `caller`, qui atteint `grant` :
     /// enregistrée, son étiquette à faire donner avec la réponse.
-    fn mint(&mut self, caller: u64, grant: Grant) -> Result<(), Status> {
+    fn mint(&mut self, caller: u64, grant: Grant, private: bool) -> Result<(), Status> {
         let origin = self
             .derived
             .iter()
             .find(|derived| derived.tag == caller)
             .map_or(caller, |derived| derived.origin);
-        let lineage = self.derived.iter().filter(|d| d.origin == origin).count();
+        // Chaque appelant nommé a sa réserve ; ceux du droit commun, qui
+        // n'ont pas de nom, en partagent une (constat A9).
+        let own = self.grants.iter().any(|(c, _)| *c == origin);
+        let lineage = self
+            .derived
+            .iter()
+            .filter(|d| {
+                if own {
+                    d.origin == origin
+                } else {
+                    !self.grants.iter().any(|(c, _)| *c == d.origin)
+                }
+            })
+            .count();
         if self.derived.len() >= DERIVED_MAX || lineage >= DERIVED_PER_ORIGIN {
             return Err(Status::Limit);
         }
@@ -856,6 +995,7 @@ impl<V: Volume> Server<V> {
             parent: caller,
             origin,
             grant,
+            private,
         });
         self.given = Some(tag);
         Ok(())
@@ -881,7 +1021,20 @@ impl<V: Volume> Server<V> {
         }
         // Le dossier peut avoir été supprimé par son propriétaire.
         self.volume.stat(root)?;
-        self.mint(caller, Grant { root, write })
+        // Redemandée, la poignée privée **remplace** la précédente, qui
+        // est révoquée avec ce qui en descend (constat A9) : un client qui
+        // la redemande à chaque démarrage sans y renoncer n'épuise plus sa
+        // réserve.
+        let before: Vec<u64> = self
+            .derived
+            .iter()
+            .filter(|d| d.private && d.parent == caller)
+            .map(|d| d.tag)
+            .collect();
+        for tag in before {
+            self.forget(tag);
+        }
+        self.mint(caller, Grant { root, write }, true)
     }
 
     /// Admet le client `admission` de la table : son dossier privé,
@@ -1346,6 +1499,9 @@ impl<V: Volume> Server<V> {
         let reply = Request::decode(words, data)
             .and_then(|request| self.answer(caller, &request, now, scratch))
             .unwrap_or_else(Reply::Refused);
+        // Une part du vidage en attente, quelle que soit la demande et
+        // qui la fasse : bornée, elle ne fait attendre personne longtemps.
+        self.dig(now);
         // Un nom du volume que le protocole ne sait pas dire : abîmé.
         let encoded = reply
             .encode(out)
@@ -1373,6 +1529,15 @@ impl<V: Volume> Server<V> {
             return self.keys(caller, request, now, scratch);
         }
         let grant = self.grant_of(caller)?;
+        // Les noms des arbres en cours de vidage sont au service seul :
+        // aucun chemin d'un client ne passe par eux (relecture de la
+        // 0.22.0, M2).
+        if self.volume.sweeps_replacements()
+            && let Some(refusal) = reserved(request)
+        {
+            return Err(refusal);
+        }
+        let owner = self.origin(caller);
         let writer = |allowed: bool| if allowed { Ok(()) } else { Err(Status::Denied) };
         match *request {
             Request::Open { path, flags } => self.open(caller, grant, path, flags, now),
@@ -1461,11 +1626,12 @@ impl<V: Volume> Server<V> {
                     // (au mieux ; tu de toute façon), ou un dossier en
                     // cours de vidage, fini de vider.
                     if !self.held(id) {
-                        let _ = if meta.kind == Kind::Directory {
-                            self.empty_tree(open.id, found, id, now)
+                        if meta.kind == Kind::Directory {
+                            // Repris par parts, aux demandes suivantes.
+                            self.bury(open.id, found, id, owner);
                         } else {
-                            self.volume.remove(open.id, found, now)
-                        };
+                            let _ = self.volume.remove(open.id, found, now);
+                        }
                     }
                     last.get_mut(..len)
                         .ok_or(Status::Corrupted)?
@@ -1545,7 +1711,7 @@ impl<V: Volume> Server<V> {
             Request::RemoveTree { path } => {
                 writer(grant.write)?;
                 let (dir, name) = parent(&mut self.volume, grant.root, path)?;
-                self.remove_tree(dir, name, now)?;
+                self.remove_tree(dir, name, owner, now)?;
                 Ok(Reply::Done)
             }
             Request::Version { handle } => {
@@ -1746,39 +1912,155 @@ impl<V: Volume> Server<V> {
     /// tu (`TREE_PREFIX` et son identifiant), en une opération : les
     /// clients ne le voient plus, entier, dès cet instant, et une
     /// validation le garde entier ou disparu. Puis il est vidé, des
-    /// feuilles vers lui, par des suppressions ordinaires que le volume
-    /// valide en route quand sa mémoire en attente est pleine : une
-    /// coupure laisse un reste tu, que le prochain listage du dossier
-    /// finit de vider.
-    fn remove_tree(&mut self, dir: u64, name: &[u8], now: u64) -> Result<(), Status> {
+    /// feuilles vers lui, **par parts bornées** ([`TREE_STEPS`] pas par
+    /// demande servie, constat A11) : la demande est acquittée dès le
+    /// renommage, et la place de l'arbre revient au fil des demandes
+    /// suivantes, de qui que ce soit. Une coupure, ou plus de
+    /// [`GRAVES_PER_ORIGIN`] arbres en attente pour la même origine,
+    /// laisse un reste tu que le prochain listage de son dossier reprend.
+    fn remove_tree(
+        &mut self,
+        dir: u64,
+        name: &[u8],
+        owner: Option<u64>,
+        now: u64,
+    ) -> Result<(), Status> {
         let (id, kind) = self.volume.lookup(dir, name)?;
         if kind != Kind::Directory {
             self.volume.remove(dir, name, now)?;
             self.versions.touch(dir, now);
             return Ok(());
         }
-        let mut grave = TREE_PREFIX.to_vec();
-        let hex = |n: u8| b"0123456789abcdef".get(usize::from(n & 0xF)).copied();
-        for byte in id.to_be_bytes() {
-            grave.extend(hex(byte.wrapping_shr(4)).into_iter().chain(hex(byte)));
-        }
-        if name != grave.as_slice() {
-            self.volume.rename((dir, name), (dir, &grave), false, now)?;
-        }
+        // Déjà sous un nom tu (un volume où ces noms ne sont pas
+        // réservés) : il le garde.
+        let grave = if name.starts_with(TREE_PREFIX) {
+            name.to_vec()
+        } else {
+            self.hide((dir, name), dir, id, now)?
+        };
         self.versions.touch(dir, now);
-        self.empty_tree(dir, &grave, id, now)
+        self.bury(dir, &grave, id, owner);
+        Ok(())
     }
 
-    /// Vide puis retire le dossier `id`, nommé `name` dans `dir`.
-    fn empty_tree(&mut self, dir: u64, name: &[u8], id: u64, now: u64) -> Result<(), Status> {
+    /// Renomme le dossier `id` (`from`) sous un nom tu dans `into` ; rend
+    /// ce nom. Le premier nom tu est celui de l'identifiant ; s'il est
+    /// pris — par un reste que le disque portait déjà, puisqu'aucun client
+    /// ne peut plus créer ces noms —, les suivants sont essayés
+    /// ([`HIDDEN_NAMES`] en tout). Le vidage ne dépend donc pas d'un nom
+    /// déjà occupé (relecture de la 0.22.0, M2).
+    fn hide(
+        &mut self,
+        from: (u64, &[u8]),
+        into: u64,
+        id: u64,
+        now: u64,
+    ) -> Result<Vec<u8>, Status> {
+        for attempt in 0..HIDDEN_NAMES {
+            let hidden = grave_name(id, attempt);
+            match self.volume.rename(from, (into, &hidden), false, now) {
+                Ok(()) => return Ok(hidden),
+                Err(Status::Exists) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Status::Exists)
+    }
+
+    /// L'origine de `caller` pour les parts par appelant : l'appelant
+    /// nommé dont il descend, `None` pour le droit commun.
+    fn origin(&self, caller: u64) -> Option<u64> {
+        let origin = self
+            .derived
+            .iter()
+            .find(|derived| derived.tag == caller)
+            .map_or(caller, |derived| derived.origin);
+        self.grants
+            .iter()
+            .any(|(c, _)| *c == origin)
+            .then_some(origin)
+    }
+
+    /// Retient l'arbre `id`, sous son nom tu dans `dir`, pour le vider,
+    /// dans la part de `owner` ([`GRAVES_PER_ORIGIN`]).
+    fn bury(&mut self, dir: u64, name: &[u8], id: u64, owner: Option<u64>) {
+        let held = self.graves.iter().filter(|g| g.owner == owner).count();
+        if held < GRAVES_PER_ORIGIN
+            && self.graves.len() < GRAVES_MAX
+            && !self.graves.iter().any(|g| g.id == id)
+        {
+            self.graves.push(Grave {
+                dir,
+                name: name.to_vec(),
+                id,
+                spent: 0,
+                owner,
+            });
+        }
+    }
+
+    /// Arbres supprimés dont le service se souvient et qui restent à
+    /// vider (au plus [`GRAVES_MAX`]).
+    #[must_use]
+    pub fn pending_trees(&self) -> usize {
+        self.graves.len()
+    }
+
+    /// Une part du vidage du premier arbre en attente : au plus
+    /// [`TREE_STEPS`] pas. Fini, en échec ou trop long pour être un arbre,
+    /// il sort de la file (son reste, s'il en a, garde son nom tu) ; sinon
+    /// il passe derrière les autres : chaque arbre avance à son tour
+    /// (relecture de la 0.22.0, m3).
+    fn dig(&mut self, now: u64) {
+        if self.graves.is_empty() {
+            return;
+        }
+        let mut grave = self.graves.remove(0);
+        // Une part fait au plus `TREE_DEPTH` descentes de suite, donc au
+        // moins autant de pas qui avancent ; ce qui avance : un objet
+        // retiré, ou un dossier remonté (une fois chacun au plus). Au plus
+        // quatre pas par objet du volume, donc : au-delà, l'arbre n'en est
+        // pas un (constat A3 de l'audit du 2026-12-24).
+        let bound = self.volume.objects_bound().saturating_mul(4);
+        match self.empty_tree(grave.dir, &grave.name, grave.id, now) {
+            Ok(true) => {}
+            // Verrouillé : il attend le déverrouillage, sans rien dépenser.
+            Err(Status::Locked) => self.graves.push(grave),
+            Ok(false) => {
+                grave.spent = grave.spent.saturating_add(TREE_STEPS as u64);
+                if grave.spent <= bound {
+                    self.graves.push(grave);
+                }
+            }
+            // En échec : il sort de la file, son reste garde son nom tu.
+            Err(_) => {}
+        }
+    }
+
+    /// Vide le dossier `id`, nommé `name` dans `dir`, d'au plus
+    /// [`TREE_STEPS`] pas, puis le retire ; `false` s'il en reste. Repris
+    /// de zéro à chaque appel : ce qui est retiré l'est pour de bon, et
+    /// rien n'est retenu d'un appel à l'autre (entre deux, un client peut
+    /// avoir changé l'arbre).
+    ///
+    /// Repartir du haut coûte la profondeur : un arbre plus profond qu'une
+    /// part ne serait jamais entamé. Un sous-dossier rencontré à
+    /// [`TREE_DEPTH`] niveaux est donc **remonté** au pied de l'arbre, sous
+    /// un nom tu libre ([`Server::hide`]), au lieu d'être descendu : un
+    /// renommage, et la chaîne est coupée.
+    fn empty_tree(&mut self, dir: u64, name: &[u8], id: u64, now: u64) -> Result<bool, Status> {
+        // Parti entre-temps (ou jamais là) : rien à faire.
+        match self.volume.lookup(dir, name) {
+            Ok((found, Kind::Directory)) if found == id => {}
+            Ok(_) | Err(Status::NotFound) => return Ok(true),
+            Err(e) => return Err(e),
+        }
         let mut stack: Vec<(u64, u64, Vec<u8>)> = alloc::vec![(id, dir, name.to_vec())];
         let mut buf = [0u8; NAME_MAX];
-        // Un dossier est empilé puis retiré, un fichier retiré : au plus
-        // deux pas par objet du volume. Au-delà, l'arbre n'en est pas un
-        // (constat A3 de l'audit du 2026-12-24).
-        let mut steps = self.volume.objects_bound().saturating_mul(2);
-        while let Some((top, up, top_name)) = stack.last().cloned() {
-            steps = steps.checked_sub(1).ok_or(Status::Corrupted)?;
+        for _ in 0..TREE_STEPS {
+            let Some((top, up, top_name)) = stack.last().cloned() else {
+                return Ok(true);
+            };
             match self.volume.next(top, b"", &mut buf)? {
                 None => {
                     self.volume.remove(up, &top_name, now)?;
@@ -1787,14 +2069,18 @@ impl<V: Volume> Server<V> {
                 Some((len, child)) => {
                     let child_name = buf.get(..len).ok_or(Status::Corrupted)?.to_vec();
                     if self.volume.stat(child)?.kind == Kind::Directory {
-                        stack.push((child, top, child_name));
+                        if stack.len() < TREE_DEPTH {
+                            stack.push((child, top, child_name));
+                        } else {
+                            self.hide((top, &child_name), id, child, now)?;
+                        }
                     } else {
                         self.volume.remove(top, &child_name, now)?;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(stack.is_empty())
     }
 
     /// Un client tient-il une poignée sur l'objet `id` ?
@@ -1812,6 +2098,49 @@ impl<V: Volume> Server<V> {
             .copied()
             .flatten()
             .ok_or(Status::BadHandle)
+    }
+}
+
+/// Le nom tu sous lequel attend l'arbre supprimé `id` : le préfixe et
+/// l'identifiant ; pour un essai `attempt` après le premier, un tiret et
+/// son rang.
+fn grave_name(id: u64, attempt: u8) -> Vec<u8> {
+    let mut grave = TREE_PREFIX.to_vec();
+    let hex = |n: u8| b"0123456789abcdef".get(usize::from(n & 0xF)).copied();
+    for byte in id.to_be_bytes() {
+        grave.extend(hex(byte.wrapping_shr(4)).into_iter().chain(hex(byte)));
+    }
+    if attempt > 0 {
+        grave.push(b'-');
+        grave.extend(hex(attempt.wrapping_shr(4)).into_iter().chain(hex(attempt)));
+    }
+    grave
+}
+
+/// Le refus d'une demande dont un chemin passe par un nom réservé aux
+/// arbres en cours de vidage ([`TREE_PREFIX`]) : ce qui créerait un tel
+/// nom est invalide, ce qui le chercherait ne trouve rien (ces dossiers
+/// sont tus). `None` : aucun chemin de la demande n'y passe.
+fn reserved(request: &Request<'_>) -> Option<Status> {
+    let hidden = |path: &[u8]| components(path).any(|name| name.starts_with(TREE_PREFIX));
+    let (found, made) = match *request {
+        Request::Open { path, flags } if flags.contains(OpenFlags::CREATE) => (None, Some(path)),
+        Request::MakeDir { path } => (None, Some(path)),
+        Request::Rename { from, to, .. } => (Some(from), Some(to)),
+        Request::Open { path, .. }
+        | Request::StatPath { path, .. }
+        | Request::Remove { path }
+        | Request::RemoveTree { path }
+        | Request::ReadLink { path }
+        | Request::Derive { path, .. } => (Some(path), None),
+        _ => (None, None),
+    };
+    if found.is_some_and(hidden) {
+        Some(Status::NotFound)
+    } else if made.is_some_and(hidden) {
+        Some(Status::InvalidName)
+    } else {
+        None
     }
 }
 

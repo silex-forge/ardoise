@@ -18,8 +18,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use ardoise_core::{
-    BlockDevice, Budget, CheckLimits, Error, Filesystem, FsWriter, KeyState, Secret, WriteOptions,
-    check,
+    BlockDevice, Budget, CheckLimits, Error, Filesystem, FsWriter, KeyState, Old, Secret,
+    WriteOptions, check,
 };
 use ardoise_format::{BLOCK_SIZE, DomainKind, OBJ_ROOT, ObjectKind};
 use common::chiffre::*;
@@ -251,7 +251,7 @@ fn change_of_passphrase_keeps_the_recovery_key() {
     let id = put(&mut v.w, v.prive, b"f", b"contenu");
     v.w.sync().unwrap();
     assert_eq!(v.w.change_passphrase(OTHER, PHRASE), Err(Error::BadSecret));
-    v.w.change_passphrase(PHRASE, OTHER).unwrap();
+    assert_eq!(v.w.change_passphrase(PHRASE, OTHER), Ok(Old::Erased));
     let mut fs = reopen(v.w);
     assert_eq!(fs.unlock(Secret::Passphrase(PHRASE)), Err(Error::BadSecret));
     fs.unlock(Secret::Passphrase(OTHER)).unwrap();
@@ -281,9 +281,12 @@ fn rotation_reseals_everything_in_one_generation() {
             .iter()
             .map(|e| e.seal.unwrap().nonce)
             .collect();
-    let fresh = v.w.rotate(PHRASE, OTHER).unwrap();
+    let (fresh, left) = v.w.rotate(PHRASE, OTHER).unwrap();
+    assert_eq!(left, Old::Erased);
     assert_ne!(fresh, v.recovery);
-    assert_eq!(v.w.committed().superblock().generation, generation + 1);
+    // Une génération rescelle tout ; la suivante remplace le superbloc
+    // d'avant, que l'ancienne phrase ouvrait encore (0.22.0, constat A6).
+    assert_eq!(v.w.committed().superblock().generation, generation + 2);
     for e in v.w.committed().extents(big, &mut budget()).unwrap() {
         assert!(!old_nonces.contains(&e.seal.unwrap().nonce));
     }
@@ -533,17 +536,24 @@ fn each_reformat_step_leaves_the_state_it_announces() {
         match step {
             // Rien d'écrit : l'ancien volume, à l'octet.
             Activation::Drawn => assert!(bytes == before),
-            // Plus aucun superbloc : vierge pour `claim`.
+            // La marque d'effacement au bloc 0 (0.22.0) et plus aucun
+            // superbloc : à reformater pour `claim`.
             Activation::SuperblocksWiped => {
+                assert!(bytes[..BLOCK_SIZE] == ardoise_format::erasing_block());
                 assert!(Filesystem::mount(dev).is_err());
                 assert!(
                     contains(&bytes, b"lisible"),
                     "le reste n'est pas encore effacé"
                 );
             }
-            Activation::BlocksWiped => assert!(bytes.iter().all(|&b| b == 0)),
-            // Neuf, en clair, vide.
+            // Tout à zéro, la marque exceptée.
+            Activation::BlocksWiped => {
+                assert!(bytes[..BLOCK_SIZE] == ardoise_format::erasing_block());
+                assert!(bytes[BLOCK_SIZE..].iter().all(|&b| b == 0));
+            }
+            // Neuf, en clair, vide ; la marque est ôtée.
             Activation::Built => {
+                assert!(bytes[..BLOCK_SIZE].iter().all(|&b| b == 0));
                 let fs = Filesystem::mount(dev).unwrap();
                 assert_eq!(fs.key_state().unwrap(), KeyState::Clear);
                 assert!(

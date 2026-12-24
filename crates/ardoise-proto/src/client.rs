@@ -1,6 +1,6 @@
 //! Le client : ce qu'un programme appelle.
 
-use crate::wire::{Expect, Hidden, KeyState, Reply, Request};
+use crate::wire::{Expect, Hidden, KeyState, Old, Reply, Request};
 use crate::{
     COPY_MAX, DATA_MAX, Handle, Kind, Metadata, NAME_MAX, OpenFlags, PATH_MAX, RECOVERY_LEN, Space,
     Status, Words,
@@ -689,32 +689,56 @@ impl<L: Link> Client<L> {
         self.secret(|c| c.perform(&request))
     }
 
-    /// Change la phrase.
+    /// Change la phrase ; rend ce qu'il reste de l'ancienne sur le
+    /// périphérique ([`Old::Left`] : à dire à l'utilisateur).
     ///
     /// # Errors
-    /// [`Status::BadSecret`] (`current` n'ouvre rien), [`Status::Denied`]…
-    pub fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Error<L::Error>> {
+    /// [`Status::BadSecret`] (`current` n'ouvre rien), [`Status::Denied`],
+    /// [`Status::Io`] (rien n'a changé : l'ancienne phrase ouvre encore),
+    /// [`Status::Unsettled`] (l'une ou l'autre ouvrira : garder les deux)…
+    pub fn change_passphrase(
+        &mut self,
+        current: &[u8],
+        new: &[u8],
+    ) -> Result<Old, Error<L::Error>> {
         let request = Request::ChangePassphrase {
             current: Hidden(current),
             new: Hidden(new),
         };
-        self.secret(|c| c.perform(&request))
+        self.secret(|c| match c.exchange(&request)? {
+            Reply::Rekeyed(old) => Ok(old),
+            _ => Err(Error::Malformed),
+        })
     }
 
-    /// Tourne la clé maîtresse ; rend la clé de secours neuve.
+    /// Tourne la clé maîtresse ; rend la clé de secours neuve, qui ouvre
+    /// au démarrage suivant, et ce qu'il reste de l'ancien secret sur le
+    /// périphérique ([`Old::Left`] : à dire à l'utilisateur).
     ///
     /// # Errors
-    /// [`Status::BadSecret`], [`Status::Limit`], [`Status::NoSpace`]…
+    /// [`Status::BadSecret`], [`Status::Limit`], [`Status::NoSpace`],
+    /// [`Status::Io`] (rien n'a changé), [`Status::Unsettled`] (l'une ou
+    /// l'autre phrase ouvrira, aucune clé de secours n'est rendue)…
     pub fn rotate(
         &mut self,
         current: &[u8],
         new: &[u8],
-    ) -> Result<[u8; RECOVERY_LEN], Error<L::Error>> {
+    ) -> Result<([u8; RECOVERY_LEN], Old), Error<L::Error>> {
         let request = Request::Rotate {
             current: Hidden(current),
             new: Hidden(new),
         };
-        self.secret(|c| c.recovery(&request))
+        self.secret(|c| {
+            let Reply::NewKey {
+                key: Hidden(key),
+                old,
+            } = c.exchange(&request)?
+            else {
+                return Err(Error::Malformed);
+            };
+            let key = <[u8; RECOVERY_LEN]>::try_from(key).map_err(|_| Error::Malformed)?;
+            Ok((key, old))
+        })
     }
 
     /// Reverrouille le volume.
@@ -892,7 +916,7 @@ mod tests {
         );
         assert_eq!(
             Client::new(Fake(Answer::Refused)).change_passphrase(PHRASE, NEW),
-            refused
+            Err(Error::Refused(Status::BadSecret))
         );
         assert_eq!(
             Client::new(Fake(Answer::Dead)).unlock(false, PHRASE),
@@ -901,6 +925,11 @@ mod tests {
         assert_eq!(
             Client::new(Fake(Answer::Dead)).change_passphrase(PHRASE, NEW),
             Err(Error::Link(()))
+        );
+        // Fait, l'ancien secret effacé : la réponse d'avant la 0.22.0.
+        assert_eq!(
+            Client::new(Fake(Answer::Good)).rotate(PHRASE, NEW),
+            Ok((KEY, Old::Erased))
         );
     }
 

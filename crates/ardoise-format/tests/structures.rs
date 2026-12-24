@@ -335,3 +335,24 @@ fn domain_zero_is_the_system_and_only_it() {
     assert_eq!(check_domain(1, &app), Ok(()));
     assert_eq!(check_domain(1, &system), Err(FormatError::BadSystemDomain));
 }
+
+/// La marque d'un effacement en cours (0.22.0) n'est pas celle d'un
+/// superbloc : rien ne la prend pour un volume, et seule sa tête compte
+/// (une écriture coupée entre deux secteurs laisse la fin de l'ancien
+/// bloc).
+#[test]
+fn the_erasing_mark_is_no_superblock_and_is_read_from_its_head() {
+    let block = erasing_block();
+    assert_ne!(ERASING, MAGIC);
+    assert!(is_erasing(&block));
+    assert_eq!(claimed_generation(&block), None);
+    assert!(Superblock::decode(&block, 0, 64).is_err());
+    assert!(block[ERASING.len()..].iter().all(|&byte| byte == 0));
+    let mut torn = [0xEE; BLOCK_SIZE];
+    torn[..512].copy_from_slice(&block[..512]);
+    assert!(is_erasing(&torn));
+    assert!(!is_erasing(&[0; BLOCK_SIZE]));
+    let mut superblock = [0; BLOCK_SIZE];
+    superblock[..MAGIC.len()].copy_from_slice(&MAGIC);
+    assert!(!is_erasing(&superblock));
+}

@@ -5,11 +5,16 @@
 //! [`examine`] dit ce qu'elle porte, et [`claim`] décide :
 //!
 //! - un volume Ardoise qui se monte : on le monte, sans rien écrire ;
-//! - **vierge**, c'est-à-dire sans aucune signature reconnue (la marque
-//!   d'Ardoise à l'une des quatre places de ses superblocs, ou l'une des
-//!   signatures de [`FOREIGN`]) : on la formate ;
-//! - un formatage coupé pendant l'écriture de son premier superbloc : on
-//!   le reprend, il n'y avait encore rien à perdre ;
+//! - **vierge**, c'est-à-dire sans aucune signature reconnue (l'une des
+//!   signatures de [`FOREIGN`], cherchées d'abord, en quelques lectures ;
+//!   puis la marque d'Ardoise en tête de l'un de ses secteurs, où qu'il
+//!   soit — un volume plus petit que sa partition a ses miroirs ailleurs
+//!   qu'à la fin —, cherchée dans toute la partition, une fois, avant de
+//!   la formater) : on la formate ;
+//! - un formatage coupé pendant l'écriture de son premier superbloc, ou
+//!   un effacement coupé (l'activation du chiffrement pose sa marque au
+//!   bloc 0 avant d'effacer quoi que ce soit) : on reformate, il n'y a
+//!   plus rien à perdre ;
 //! - tout le reste : refus, sans une écriture. Une partition qui porte la
 //!   marque d'Ardoise mais ne se monte pas n'est **jamais** reformatée, et
 //!   un bloc qui ne se lit pas n'est jamais pris pour un bloc vide.
@@ -25,7 +30,8 @@ use ardoise_core::{
     Filesystem, FsWriter, WriteOptions, build,
 };
 use ardoise_format::{
-    BLOCK_SIZE, Block, FormatError, MIN_VOLUME_BLOCKS, Superblock, claimed_generation, positions,
+    BLOCK_SIZE, Block, FormatError, MAGIC, MIN_VOLUME_BLOCKS, Superblock, claimed_generation,
+    is_erasing, positions,
 };
 
 /// La signature d'un autre : son nom, l'octet où elle commence dans la
@@ -71,8 +77,9 @@ const BLOCK: u64 = BLOCK_SIZE as u64;
 pub enum Content {
     /// Aucune signature reconnue.
     Blank,
-    /// Un formatage coupé pendant l'écriture de son premier superbloc :
-    /// rien n'y a jamais été validé.
+    /// Un formatage coupé pendant l'écriture de son premier superbloc
+    /// (rien n'y a jamais été validé), ou un effacement coupé avant la fin
+    /// du reformatage qu'il préparait (0.22.0) : à reformater.
     Unfinished,
     /// Un volume Ardoise, qui se monte.
     Ardoise,
@@ -141,6 +148,42 @@ fn foreign(index: u64, block: &Block) -> Option<&'static str> {
     })
 }
 
+/// Taille d'un secteur : un volume posé par un outil de partitionnement
+/// commence à une limite de secteur, pas forcément de bloc.
+const SECTOR: usize = 512;
+
+/// Les secteurs de `block` qui commencent par la marque d'Ardoise.
+fn marked_sectors(block: &Block) -> impl Iterator<Item = usize> + '_ {
+    block
+        .chunks(SECTOR)
+        .enumerate()
+        .filter(|(_, sector)| sector.starts_with(&MAGIC))
+        .map(|(index, _)| index)
+}
+
+/// Avant de reformater une partition dont l'effacement a été coupé
+/// (marque au bloc 0) : efface les superblocs que l'ancien volume y a
+/// peut-être encore. La construction n'écrit que les deux places de sa
+/// génération ; aux deux autres, un superbloc de l'ancien volume, de
+/// génération plus haute, l'emporterait au montage, et c'est l'ancien
+/// volume — sur un arbre en partie réécrit — qui serait servi comme neuf
+/// (0.22.0). La marque reste au bloc 0 jusqu'à la fin de la construction :
+/// coupé ici, tout reprend. Une partition vierge n'a rien à ces places.
+fn forget<D: BlockDeviceMut>(dev: &mut D) -> Result<(), BuildError> {
+    let mut first = [0u8; BLOCK_SIZE];
+    dev.read_block(0, &mut first).map_err(|_| BuildError::Io)?;
+    if !is_erasing(&first) {
+        return Ok(());
+    }
+    for place in positions(dev.block_count()) {
+        if place != 0 {
+            dev.write_block(place, &[0; BLOCK_SIZE])
+                .map_err(|_| BuildError::Io)?;
+        }
+    }
+    dev.flush().map_err(|_| BuildError::Io)
+}
+
 /// Dit ce que porte la partition. Ne demande au périphérique que de lire.
 ///
 /// # Errors
@@ -150,6 +193,12 @@ pub fn examine<D: BlockDevice>(dev: &D) -> Result<Content, ClaimError> {
     let blocks = dev.block_count();
     if blocks < MIN_VOLUME_BLOCKS {
         return Err(ClaimError::TooSmall);
+    }
+    // Un effacement coupé (activation du chiffrement) : la partition
+    // n'est plus un volume, quoi que portent encore ses autres blocs
+    // (relecture de la 0.22.0, M4). Elle est reformatée.
+    if is_erasing(&read(dev, 0)?) {
+        return Ok(Content::Unfinished);
     }
     let why = match Filesystem::mount(dev) {
         Ok(_) => return Ok(Content::Ardoise),
@@ -174,9 +223,31 @@ pub fn examine<D: BlockDevice>(dev: &D) -> Result<Content, ClaimError> {
     if marks != [None; 4] && !unfinished {
         return Ok(Content::Broken(why));
     }
+    // Les signatures des autres **avant** tout balayage : la partition
+    // d'un autre système est refusée en quelques lectures, à chaque
+    // démarrage, sans être lue en entier, et un bloc illisible en son
+    // milieu n'y change rien (relecture de la 0.22.0, M3 et m1).
     for index in FOREIGN_BLOCKS {
         if let Some(name) = foreign(index, &read(dev, index)?) {
             return Ok(Content::Foreign(name));
+        }
+    }
+    // Reste une partition qui va être formatée. Un volume plus petit que
+    // sa partition (agrandie après le formatage) a ses miroirs à la fin
+    // du **volume**, pas aux places regardées ci-dessus : ses deux
+    // premiers blocs perdus, rien ne le signalait, et il était reformaté
+    // (constat A8 de l'audit du 2026-12-24). Avant de dire vierge, la
+    // marque est donc cherchée dans toute la partition, en tête de chaque
+    // secteur de 512 octets (un volume décalé d'un nombre de secteurs qui
+    // n'est pas un multiple du bloc s'y trouve aussi, m2) : une lecture
+    // entière, faite seulement ici, avant un formatage. Une partition
+    // dite abîmée la refait à chaque démarrage, jusqu'à la première
+    // marque.
+    for index in 0..blocks {
+        let block = read(dev, index)?;
+        let place = places.contains(&index);
+        if marked_sectors(&block).any(|sector| !(place && sector == 0)) {
+            return Ok(Content::Broken(why));
         }
     }
     Ok(if unfinished {
@@ -214,6 +285,7 @@ pub fn claim<D: BlockDeviceMut>(
                 time: fresh.time,
                 reserved_blocks: None,
             };
+            forget(&mut dev).map_err(ClaimError::Build)?;
             build(&mut dev, fresh.root, &options).map_err(ClaimError::Build)?;
             Origin::Formatted
         }

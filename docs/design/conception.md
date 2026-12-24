@@ -983,23 +983,36 @@ qu'aucun service ne puisse les oublier :
   superblocs, ni l'une des signatures d'une liste finie (`FOREIGN` :
   ext2/3/4, GPT, secteur d'amorçage, LUKS, LVM, XFS, Btrfs, F2FS, swap,
   NTFS, exFAT, ISO 9660, SquashFS, EROFS, bcachefs), lues dans les blocs
-  0, 1, 8 et 16. La marque d'Ardoise sans volume qui se monte est un
-  refus : un volume abîmé n'est jamais reformaté. Un bloc illisible est
-  un refus, pas un bloc vide. Une seule exception, pour qu'une coupure de
-  courant pendant le formatage ne condamne pas la partition : la marque
-  au seul bloc 1, à la génération de construction, somme fausse, sans
-  miroir — ce que laisse un premier superbloc à demi écrit, quand rien
-  n'a encore été validé — fait reprendre le formatage. La construction
-  écrit le superbloc primaire puis son miroir : coupée après le premier,
-  le volume se monte.
+  0, 1, 8 et 16, ni enfin (0.22.0, constat A8 de l'audit du 2026-12-24)
+  la marque d'Ardoise en tête d'un secteur de 512 octets où que ce soit
+  dans la partition. L'ordre compte : le montage, les quatre places, les
+  signatures des autres, et seulement alors le balayage — une partition
+  étrangère est refusée en quelques lectures à chaque démarrage, et la
+  partition n'est lue en entier qu'au moment d'être formatée. Le
+  balayage protège un volume plus petit que sa partition (agrandie après
+  coup) ou décalé, dont les premiers blocs sont perdus : ses miroirs ne
+  sont pas aux places regardées. La marque d'Ardoise sans volume qui se
+  monte est un refus : un volume abîmé n'est jamais reformaté. Un bloc
+  illisible est un refus, pas un bloc vide. Deux exceptions, pour qu'une
+  coupure de courant ne condamne pas la partition. La marque au seul
+  bloc 1, à la génération de construction, somme fausse, sans miroir —
+  ce que laisse un premier superbloc à demi écrit, quand rien n'a encore
+  été validé — fait reprendre le formatage. Et la **marque d'effacement
+  en cours** au bloc 0 (`ARDOISE\x01`, 0.22.0), que l'activation du
+  chiffrement pose avant d'effacer et que la construction ôte en
+  dernier, fait reformater quoi que porte le reste : l'effacement était
+  voulu, et commencé. La construction écrit le superbloc primaire puis
+  son miroir : coupée après le premier, le volume se monte.
   Enfin, un disque qui ne promet pas de garder ses écritures n'est pas
   formaté, sauf décision explicite (`allow_volatile`, Q10) ; un volume
   déjà là s'y monte en lecture seule. Ces quatre choix — vierge sans être
-  nulle, jamais de reformatage d'un volume abîmé, la seule exception du
-  premier superbloc coupé, pas de formatage sans durabilité — penchent
+  nulle, jamais de reformatage d'un volume abîmé, les seules exceptions du
+  premier superbloc coupé et de l'effacement commencé, pas de formatage
+  sans durabilité — penchent
   tous vers le refus : c'est le disque de l'utilisateur. Une partition
-  refusée à tort se rend vierge depuis un autre système, en effaçant ses
-  signatures.
+  refusée à tort se rend vierge depuis un autre système, en l'effaçant
+  **en entier** (ses signatures seules ne suffisent plus : une marque
+  d'Ardoise restée au milieu la fait refuser).
 
 Dans le doute, refus : deux partitions qui conviennent (`Ambiguous`,
 jamais « la première »), table abîmée, secteurs ni de 512 ni de 4 096

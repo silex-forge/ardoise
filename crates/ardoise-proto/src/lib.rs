@@ -38,7 +38,7 @@ pub use client::{
 pub use path::{components, split_last, valid_name, valid_path};
 pub use secours::{RECOVERY_TEXT_LEN, parse_recovery, recovery_text};
 pub use wipe::{WipeOnFree, wipe, wipe_raw};
-pub use wire::{Expect, Hidden, KeyState, Reply, Request, is_key_request};
+pub use wire::{Expect, Hidden, KeyState, Old, Reply, Request, is_key_request};
 
 /// Longueur d'une phrase, au plus (deux tiennent dans un message).
 pub const PHRASE_MAX: usize = DATA_MAX / 2;
@@ -304,6 +304,11 @@ pub enum Status {
     /// Un contenu chiffré ne s'authentifie pas : refusé, rien n'en est
     /// rendu.
     Integrity,
+    /// Une opération de clés dont le périphérique n'a pas confirmé l'issue
+    /// (0.22.0) : au démarrage suivant, l'ancien secret ou le nouveau
+    /// ouvrira. Garder les deux ; aucune clé de secours n'est rendue. Le
+    /// service ne sert plus qu'en lecture.
+    Unsettled,
 }
 
 impl Status {
@@ -335,6 +340,7 @@ impl Status {
             Self::BadSecret => 22,
             Self::NoEntropy => 23,
             Self::Integrity => 24,
+            Self::Unsettled => 25,
         }
     }
 
@@ -366,6 +372,7 @@ impl Status {
             22 => Self::BadSecret,
             23 => Self::NoEntropy,
             24 => Self::Integrity,
+            25 => Self::Unsettled,
             _ => return None,
         })
     }

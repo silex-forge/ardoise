@@ -24,8 +24,11 @@ use ardoise_core::{
     WriteOptions, build,
 };
 use ardoise_format::{Block, DirEntry, ObjectKind};
-use ardoise_proto::{Client, NAME_MAX, OpenFlags, Status};
-use ardoise_serve::{ArdoiseVolume, DERIVED, DERIVED_PER_ORIGIN, Quota, Server, Volume};
+use ardoise_proto::{Client, Kind, Metadata, NAME_MAX, OpenFlags, RECOVERY_LEN, Status};
+use ardoise_serve::{
+    ArdoiseVolume, DERIVED, DERIVED_PER_ORIGIN, GRAVES_MAX, GRAVES_PER_ORIGIN, Quota, Server,
+    Volume,
+};
 use common::*;
 use forge::forge_entries;
 
@@ -207,6 +210,365 @@ fn listing_beside_a_directory_that_contains_itself_ends() {
     let mut reader = client(&server, 3);
     assert_eq!(names_of(&mut reader, b""), Ok(vec!["lisezmoi.txt".into()]));
     assert!(reads.get() < READS, "{} lectures", reads.get());
+}
+
+/// Un volume qui ment : son dossier tu ne se vide jamais (chaque fichier
+/// retiré est encore là). Le service ne croit pas ses volumes sur parole —
+/// celui d'ext4 lit un disque étranger.
+struct Bottomless {
+    /// Retraits demandés.
+    removed: Rc<Cell<u64>>,
+    /// Dossiers tus à la racine, numérotés à partir de 2.
+    leftovers: u64,
+    /// Ce qu'il annonce d'objets.
+    objects: u64,
+}
+
+impl Bottomless {
+    fn new(removed: &Rc<Cell<u64>>) -> Self {
+        Self {
+            removed: Rc::clone(removed),
+            leftovers: 1,
+            objects: 100,
+        }
+    }
+
+    /// Le nom tu du dossier `id`.
+    fn name(id: u64) -> Vec<u8> {
+        format!(".~sfs-{id:016x}").into_bytes()
+    }
+
+    /// Les dossiers tus de la racine.
+    fn hidden(&self) -> std::ops::Range<u64> {
+        2..2 + self.leftovers
+    }
+
+    /// Le dossier tu que `name` nomme, sans rien chercher (sous Miri,
+    /// fabriquer chaque nom pour le comparer coûterait des minutes).
+    fn named(&self, name: &[u8]) -> Option<u64> {
+        let digits = std::str::from_utf8(name.strip_prefix(b".~sfs-")?).ok()?;
+        let id = u64::from_str_radix(digits, 16).ok()?;
+        (digits.len() == 16 && self.hidden().contains(&id)).then_some(id)
+    }
+}
+
+/// Le fichier que chaque dossier tu porte, et qui ne s'en va jamais.
+const ENDLESS: u64 = 1 << 40;
+
+impl Volume for Bottomless {
+    fn root(&self) -> u64 {
+        1
+    }
+    fn objects_bound(&self) -> u64 {
+        self.objects
+    }
+    fn sweeps_replacements(&self) -> bool {
+        true
+    }
+    fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<(u64, Kind), Status> {
+        if dir == 1 {
+            return self
+                .named(name)
+                .map(|id| (id, Kind::Directory))
+                .ok_or(Status::NotFound);
+        }
+        if self.hidden().contains(&dir) && name == b"f" {
+            return Ok((ENDLESS, Kind::File));
+        }
+        Err(Status::NotFound)
+    }
+    fn stat(&mut self, id: u64) -> Result<Metadata, Status> {
+        let kind = if id == ENDLESS {
+            Kind::File
+        } else {
+            Kind::Directory
+        };
+        Ok(Metadata {
+            kind,
+            size: 0,
+            modified: None,
+            created: None,
+        })
+    }
+    fn read(&mut self, _: u64, _: u64, _: &mut [u8]) -> Result<usize, Status> {
+        Err(Status::Unsupported)
+    }
+    fn next(
+        &mut self,
+        dir: u64,
+        after: &[u8],
+        name: &mut [u8; NAME_MAX],
+    ) -> Result<Option<(usize, u64)>, Status> {
+        let (entry, id) = if dir == 1 {
+            // Après un nom tu : le suivant ; sinon le premier qui suit.
+            let next = match self.named(after) {
+                Some(id) => Some(id + 1).filter(|id| self.hidden().contains(id)),
+                None => self.hidden().find(|&id| Self::name(id).as_slice() > after),
+            };
+            let Some(id) = next else {
+                return Ok(None);
+            };
+            (Self::name(id), id)
+        } else if self.hidden().contains(&dir) {
+            (b"f".to_vec(), ENDLESS)
+        } else {
+            return Ok(None);
+        };
+        name[..entry.len()].copy_from_slice(&entry);
+        Ok(Some((entry.len(), id)))
+    }
+    fn create(&mut self, _: u64, _: &[u8], _: Kind, _: u64) -> Result<u64, Status> {
+        // Comme un volume chiffré et verrouillé : aucun dossier n'est fait.
+        Err(Status::Locked)
+    }
+    fn activate(&mut self, _: &[u8], _: u64) -> Result<[u8; RECOVERY_LEN], Status> {
+        // « Reformaté » : et l'arbre d'avant y est toujours, sous les
+        // mêmes numéros.
+        Ok([7; RECOVERY_LEN])
+    }
+    fn write(&mut self, _: u64, _: u64, _: &[u8], _: u64) -> Result<(), Status> {
+        Err(Status::Unsupported)
+    }
+    fn truncate(&mut self, _: u64, _: u64, _: u64) -> Result<(), Status> {
+        Err(Status::Unsupported)
+    }
+    fn remove(&mut self, _: u64, _: &[u8], _: u64) -> Result<(), Status> {
+        self.removed.set(self.removed.get() + 1);
+        Ok(())
+    }
+    fn rename(&mut self, _: (u64, &[u8]), _: (u64, &[u8]), _: bool, _: u64) -> Result<(), Status> {
+        Err(Status::Unsupported)
+    }
+    fn sync(&mut self) -> Result<u64, Status> {
+        Ok(1)
+    }
+}
+
+/// Un appelant, sans noyau entre lui et le service.
+struct Direct(Rc<std::cell::RefCell<Server<Bottomless>>>, u64);
+
+impl ardoise_proto::Link for Direct {
+    type Error = ();
+
+    fn call(
+        &mut self,
+        words: ardoise_proto::Words,
+        data: &[u8],
+        reply: &mut [u8; ardoise_proto::DATA_MAX],
+    ) -> Result<(ardoise_proto::Words, usize), ()> {
+        Ok(self.0.borrow_mut().serve(self.1, words, data, 1_000, reply))
+    }
+}
+
+/// Un faux arbre, qui ne se vide jamais : chaque part du vidage y
+/// « avance » sans que rien ne parte. C'est la borne des pas (quatre par
+/// objet possible du volume) qui le fait sortir de la file : sans elle il
+/// y resterait toujours, et chaque demande de chaque client paierait une
+/// part pour lui (relecture de la 0.22.0 : aucun essai ne voyait cette
+/// borne).
+#[test]
+fn a_tree_that_never_empties_leaves_the_queue() {
+    let removed = Rc::new(Cell::new(0));
+    let volume = Bottomless::new(&removed);
+    let server = Rc::new(std::cell::RefCell::new(Server::new(volume)));
+    server.borrow_mut().grant(1, b"", true).unwrap();
+    let mut c = Client::new(Direct(Rc::clone(&server), 1));
+    let dir = c.open(b"", OpenFlags::DIRECTORY).unwrap().handle;
+    let mut name = [0; NAME_MAX];
+    // Le listage le tait et le retient ; la part de cette demande ne le
+    // finit pas.
+    assert_eq!(
+        c.next_entry(dir, b"", &mut name).map(|e| e.is_some()),
+        Ok(false)
+    );
+    assert_eq!(server.borrow().pending_trees(), 1);
+    let steps = ardoise_serve::TREE_STEPS as u64;
+    assert_eq!(removed.get(), steps);
+    // Quatre pas par objet possible : 400, soit sept parts de 64 pas.
+    let parts = 4 * 100 / steps + 1;
+    for _ in 1..parts {
+        assert_eq!(server.borrow().pending_trees(), 1);
+        refused(c.stat_path(b"absent"), Status::NotFound);
+    }
+    assert_eq!(server.borrow().pending_trees(), 0);
+    assert_eq!(removed.get(), parts * steps);
+    // Plus aucune demande ne paie pour lui.
+    refused(c.stat_path(b"absent"), Status::NotFound);
+    assert_eq!(removed.get(), parts * steps);
+}
+
+/// La file des arbres à vider est bornée en tout ([`GRAVES_MAX`]), pas
+/// seulement par appelant : les appelants passent (un verrouillage, un
+/// abandon leur ôtent leurs droits, d'autres viennent), leurs arbres
+/// restent. Sur ce volume qui ment, aucun ne finit jamais (relecture de
+/// la 0.22.0 : aucun essai ne voyait cette borne).
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "quatre-vingts appelants et une file de 68 arbres servie à chaque demande : hors du plafond de Miri (joué en entier hors Miri)"
+)]
+fn the_queue_of_trees_is_bounded_whoever_comes_and_goes() {
+    let removed = Rc::new(Cell::new(0));
+    let leftovers = (GRAVES_MAX + 3 * GRAVES_PER_ORIGIN) as u64;
+    let volume = Bottomless {
+        leftovers,
+        objects: u64::MAX / 8,
+        ..Bottomless::new(&removed)
+    };
+    let server = Rc::new(std::cell::RefCell::new(Server::new(volume)));
+    let mut name = [0; NAME_MAX];
+    let mut most = 0;
+    for round in 0..leftovers {
+        let caller = 100 + round;
+        server.borrow_mut().grant(caller, b"", true).unwrap();
+        let mut c = Client::new(Direct(Rc::clone(&server), caller));
+        let dir = c.open(b"", OpenFlags::DIRECTORY).unwrap().handle;
+        // Le listage tait ces dossiers et les retient ; qu'il aboutisse ou
+        // qu'il soit refusé d'en avoir trop à taire n'y change rien.
+        // Chacun reprend où le précédent s'est arrêté.
+        let after = Bottomless::name(1 + round * GRAVES_PER_ORIGIN as u64);
+        let _ = c.next_entry(dir, &after, &mut name);
+        let pending = server.borrow().pending_trees();
+        // Sa part au plus, et jamais plus que la file.
+        assert!(
+            (most..=(most + GRAVES_PER_ORIGIN).min(GRAVES_MAX)).contains(&pending),
+            "appelant {caller} : {most} puis {pending}"
+        );
+        most = pending;
+        // Il perd ses droits ; ses arbres restent à vider.
+        let _ = server.borrow_mut().give_up();
+        assert_eq!(server.borrow().pending_trees(), pending);
+    }
+    assert_eq!(most, GRAVES_MAX);
+}
+
+/// les arbres qu'il vidait : leurs numéros étaient ceux de l'ancien
+/// volume. Sur ce volume qui ment, l'arbre d'avant est encore là sous les
+/// mêmes numéros : sans l'oubli, le service continuerait d'y retirer des
+/// fichiers (relecture de la 0.22.0 : aucun essai ne voyait cet oubli).
+#[test]
+fn a_reformat_forgets_the_trees_being_emptied() {
+    let removed = Rc::new(Cell::new(0));
+    let volume = Bottomless::new(&removed);
+    let server = Rc::new(std::cell::RefCell::new(Server::new(volume)));
+    let table = ardoise_serve::parse_table(b"9:bureau:partage+cles:1M/64").unwrap();
+    {
+        let mut s = server.borrow_mut();
+        // Admis sans droit (le volume refuse de faire son dossier), mais
+        // client des clés.
+        s.admit(&table[0], 5).unwrap();
+        s.grant(1, b"", true).unwrap();
+    }
+    let mut c = Client::new(Direct(Rc::clone(&server), 1));
+    let dir = c.open(b"", OpenFlags::DIRECTORY).unwrap().handle;
+    let mut name = [0; NAME_MAX];
+    assert_eq!(
+        c.next_entry(dir, b"", &mut name).map(|e| e.is_some()),
+        Ok(false)
+    );
+    assert_eq!(server.borrow().pending_trees(), 1);
+    let mut keys = Client::new(Direct(Rc::clone(&server), 9));
+    assert_eq!(
+        keys.activate(b"phrase d'essai, publique"),
+        Ok([7; RECOVERY_LEN])
+    );
+    assert_eq!(server.borrow().pending_trees(), 0);
+    let before = removed.get();
+    for _ in 0..3 {
+        keys.key_state().unwrap();
+    }
+    assert_eq!(
+        removed.get(),
+        before,
+        "le service vide encore l'arbre d'avant"
+    );
+}
+
+/// Relecture de la 0.22.0, M2 : un arbre plus profond qu'une part, dont
+/// le pied porte déjà — sur le disque — les noms tus sous lesquels ses
+/// sous-dossiers profonds seraient remontés. Le vidage prend le nom tu
+/// suivant, et l'arbre rend toute sa place ; avant, le renommage échouait,
+/// l'arbre sortait de la file et gardait son quota pour toujours.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "quarante niveaux et cent vingt dossiers à vider : hors du plafond de Miri (joué en entier hors Miri)"
+)]
+fn a_deep_tree_is_emptied_even_when_its_hidden_names_are_taken() {
+    const DEPTH: usize = 40;
+    let deep = format!("home/p/!/{}", "d/".repeat(DEPTH));
+    let file = format!("{deep}f");
+    let device = image(&[
+        (file.as_str(), &[1; 5000]),
+        ("home/lisezmoi.txt", b"bonjour"),
+    ]);
+    let mut w = FsWriter::mount(device, WriteOptions::default()).unwrap();
+    let budget = &mut ardoise_core::Budget::new(1 << 20);
+    // Le pied de l'arbre : c'est là que les sous-dossiers profonds sont
+    // remontés. La chaîne passe par `!`, qui se range avant les noms tus :
+    // elle est descendue avant que le vidage ne retire les pièges.
+    let foot = w.resolve(b"home/p", budget).unwrap().0;
+    let home = w.resolve(b"home", budget).unwrap().0;
+    // Le nom tu de l'arbre lui-même, pris d'avance dans son parent.
+    w.create(
+        home,
+        format!(".~sfs-{foot:016x}").as_bytes(),
+        ObjectKind::Directory,
+        budget,
+    )
+    .unwrap();
+    // Le nom tu de chaque dossier de la chaîne, et les deux suivants, pris
+    // d'avance au pied de l'arbre.
+    let mut path = String::from("home/p/!");
+    let mut traps = 1;
+    for _ in 0..DEPTH {
+        path.push_str("/d");
+        let id = w.resolve(path.as_bytes(), budget).unwrap().0;
+        for name in [
+            format!(".~sfs-{id:016x}"),
+            format!(".~sfs-{id:016x}-01"),
+            format!(".~sfs-{id:016x}-02"),
+        ] {
+            w.create(foot, name.as_bytes(), ObjectKind::Directory, budget)
+                .unwrap();
+            traps += 1;
+        }
+    }
+    w.sync().unwrap();
+    let server = Rc::new(std::cell::RefCell::new(Server::new(ArdoiseVolume::new(w))));
+    server.borrow_mut().grant(1, b"home", true).unwrap();
+    let mut c = client(&server, 1);
+    let before = c.space().unwrap();
+    c.remove_tree(b"p").unwrap();
+    // Le pied, la chaîne, le fichier et les pièges : au plus quatre pas
+    // par objet, 64 pas par demande.
+    let objects = 3 + DEPTH as u64 + traps;
+    for _ in 0..=4 * objects / ardoise_serve::TREE_STEPS as u64 {
+        c.sync().unwrap();
+    }
+    assert_eq!(server.borrow().pending_trees(), 0);
+    // Le piège posé dans `home` est un reste comme un autre : le listage
+    // de `home` le retrouve, et il est vidé à son tour.
+    assert_eq!(names(&mut c, b""), ["lisezmoi.txt"]);
+    c.sync().unwrap();
+    assert_eq!(server.borrow().pending_trees(), 0);
+    let after = c.space().unwrap();
+    // Toute la place comptée est revenue : celle d'un volume qui n'a
+    // jamais porté l'arbre (la table des objets, elle, a grandi de
+    // quelques blocs avec les numéros donnés).
+    let clean = image(&[("home/lisezmoi.txt", b"bonjour")]);
+    let clean = FsWriter::mount(clean, WriteOptions::default()).unwrap();
+    let clean = Rc::new(std::cell::RefCell::new(Server::new(ArdoiseVolume::new(
+        clean,
+    ))));
+    clean.borrow_mut().grant(1, b"home", true).unwrap();
+    let clean = client(&clean, 1).space().unwrap();
+    assert!(before.free + 5000 < clean.free, "{before:?}");
+    assert!(
+        after.used == clean.used && clean.free - after.free <= 8 * 4096,
+        "{objects} objets à rendre : {before:?} → {after:?}, volume propre {clean:?}"
+    );
+    assert_eq!(names(&mut c, b""), ["lisezmoi.txt"]);
 }
 
 /// A3 : au démarrage, sans aucun client, le compte de `home` reprenait un

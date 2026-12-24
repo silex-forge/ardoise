@@ -655,3 +655,72 @@ fn a_link_never_leads_into_a_private_folder() {
         .serve(RESEAU, [7, 0, 0, 0], b".reseau", 0, &mut out);
     assert_eq!(words[..3], [0, 1, 21]);
 }
+
+/// Constat A9 de l'audit du 2026-12-24 : la réserve de poignées dérivées
+/// ne revenait jamais. Un client qui redemande son dossier privé à chaque
+/// démarrage, sans renoncer à l'ancienne poignée, n'y avait plus droit à la
+/// dix-septième fois. Une poignée privée redemandée **remplace** la
+/// précédente, qui est révoquée.
+#[test]
+fn a_private_folder_asked_again_replaces_the_handle_before() {
+    let server = admitted();
+    let mut bureau = client(&server, BUREAU);
+    let first = bureau.private(true).unwrap();
+    let mut last = first;
+    for _ in 0..40 {
+        last = bureau.private(true).unwrap();
+    }
+    assert_ne!(first, last);
+    // La première ne vaut plus rien, la dernière sert.
+    refused(
+        client(&server, first).open(b"", ardoise_proto::OpenFlags::DIRECTORY),
+        Status::Denied,
+    );
+    assert!(names(&mut client(&server, last), b"").is_empty());
+    // Les remplacées sont rendues au noyau pour être révoquées.
+    let mut revoked = Vec::new();
+    while let Some(tag) = server.borrow_mut().take_revoked() {
+        revoked.push(tag);
+    }
+    assert!(revoked.contains(&first));
+    assert_eq!(revoked.len(), 40);
+    // Ce qui descendait de la remplacée part avec elle.
+    let child = client(&server, last).derive(b"", false).unwrap();
+    let newer = bureau.private(true).unwrap();
+    refused(
+        client(&server, child).open(b"", ardoise_proto::OpenFlags::DIRECTORY),
+        Status::Denied,
+    );
+    assert!(names(&mut client(&server, newer), b"").is_empty());
+}
+
+/// A9, la réserve : des applications complices qui prennent chacune toutes
+/// les poignées auxquelles elles ont droit n'en privent aucune autre.
+/// Chaque appelant nommé a sa réserve.
+#[test]
+fn the_reserve_of_one_caller_is_not_taken_by_the_others() {
+    use ardoise_serve::DERIVED_PER_ORIGIN;
+    const MANY: &[u8] = b"1:a:partage:1M/64;2:b:partage:1M/64;3:c:partage:1M/64;\
+4:d:partage:1M/64;5:e:partage:1M/64;14:reseau:prive:64K/16";
+    let server = volume(BEFORE, 1024, WriteOptions::default());
+    {
+        let mut s = server.borrow_mut();
+        s.allow_derive(0);
+        let table = parse_table(MANY).unwrap();
+        for admission in &table {
+            s.admit(admission, 5).unwrap();
+        }
+        assert!(s.account(&table, 5).iter().all(|a| a.result.is_ok()));
+    }
+    for caller in 1..=5 {
+        let mut c = client(&server, caller);
+        for _ in 0..DERIVED_PER_ORIGIN {
+            c.derive(b"", false).unwrap();
+        }
+        // Sa réserve est pleine, pour lui seul.
+        refused(c.derive(b"", false), Status::Limit);
+    }
+    let tag = client(&server, RESEAU).private(false).unwrap();
+    assert!(names(&mut client(&server, tag), b"").is_empty());
+    client(&server, RESEAU).derive(b"", false).unwrap();
+}

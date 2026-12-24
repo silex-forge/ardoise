@@ -212,7 +212,7 @@ fn rotation_reseals_every_name_under_the_new_key() {
     v.w.sync().unwrap();
     let before = all(&v.w, sous, 16);
     let old = v.w.committed().device().clone();
-    let recovery = v.w.rotate(PHRASE, OTHER).unwrap();
+    let (recovery, _) = v.w.rotate(PHRASE, OTHER).unwrap();
     assert_eq!(all(&v.w, sous, 16), before);
     let mut fs = reopen(v.w);
     // L'ancienne phrase n'ouvre plus rien ; la nouvelle et la clé de

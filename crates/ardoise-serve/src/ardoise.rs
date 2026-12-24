@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use ardoise_core::{Activation, BlockDeviceMut, Budget, Dir, Error, FsWriter, Secret};
 use ardoise_format::{BLOCK_SIZE_U64, Domain, DomainKind, OBJ_ROOT, ObjectKind};
-use ardoise_proto::{KeyState, Kind, Metadata, NAME_MAX, RECOVERY_LEN, Status};
+use ardoise_proto::{KeyState, Kind, Metadata, NAME_MAX, Old, RECOVERY_LEN, Status};
 
 use crate::{Account, Quota, Volume};
 
@@ -204,6 +204,15 @@ const fn status(error: Error) -> Status {
         Error::NoEntropy => Status::NoEntropy,
         Error::Integrity { .. } => Status::Integrity,
         Error::NotEncrypted => Status::Unsupported,
+        Error::Unsettled => Status::Unsettled,
+    }
+}
+
+/// Ce qu'il reste de l'ancien secret, dans les mots du protocole.
+const fn old(left: ardoise_core::Old) -> Old {
+    match left {
+        ardoise_core::Old::Erased => Old::Erased,
+        ardoise_core::Old::Left => Old::Left,
     }
 }
 
@@ -531,14 +540,20 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
         self.fs.unlock(secret).map_err(status)
     }
 
-    fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Status> {
+    fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<Old, Status> {
         self.settle()?;
-        self.fs.change_passphrase(current, new).map_err(status)
+        self.fs
+            .change_passphrase(current, new)
+            .map(old)
+            .map_err(status)
     }
 
-    fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<[u8; RECOVERY_LEN], Status> {
+    fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<([u8; RECOVERY_LEN], Old), Status> {
         self.settle()?;
-        self.fs.rotate(current, new).map_err(status)
+        self.fs
+            .rotate(current, new)
+            .map(|(key, left)| (key, old(left)))
+            .map_err(status)
     }
 
     fn lock(&mut self) -> Result<(), Status> {

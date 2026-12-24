@@ -180,6 +180,9 @@ fn describe(e: Error) -> String {
             "contenu ou noms chiffrés, volume verrouillé (--phrase ou --secours)".into()
         }
         Error::NoEntropy => "aucun aléa : rien de chiffré ne s'écrit".into(),
+        Error::Unsettled => "opération de clés d'issue incertaine : le disque n'a pas confirmé ; \
+             garder l'ancienne phrase et la nouvelle"
+            .into(),
         Error::Integrity { object } => {
             format!("contenu chiffré refusé (objet {object}) : modifié ou déplacé")
         }
