@@ -112,6 +112,7 @@ fn main() -> ExitCode {
         Some("put") => put(rest),
         Some("rm") => rm(rest),
         Some("detache") => detach(rest),
+        Some("libere") => reclaim(rest),
         Some("scrub") => scrub(rest),
         Some("--version") => say(
             &mut io::stdout().lock(),
@@ -141,6 +142,8 @@ const USAGE: &str = "usage :
   ardoise detache <image> <chemin> [--phrase | --secours]
                (retire la seule entrée, sans toucher l'objet : pour une entrée
                 que rm refuse comme corrompue ; l'objet reste, check le dit)
+  ardoise libere <image> <numéro d'objet> [--phrase | --secours]
+               (libère un objet orphelin, que check a dit, et ce qu'il contient)
   ardoise scrub <image>     (sortie : 0 sain, 1 erreurs trouvées, 2 erreur)";
 
 fn describe(e: Error) -> String {
@@ -704,18 +707,7 @@ fn detach(args: &[String]) -> Result<ExitCode, String> {
         return Err(USAGE.into());
     };
     let mut w = writer(image)?;
-    if let Some(flag) = args.get(2) {
-        let line = secret_line()?;
-        match flag.as_str() {
-            "--phrase" => w.unlock(Secret::Passphrase(&line)),
-            "--secours" => {
-                let key = parse_recovery(&line).ok_or("clé de secours illisible")?;
-                w.unlock(Secret::Recovery(&key))
-            }
-            _ => return Err(format!("option inconnue : {flag}")),
-        }
-        .map_err(describe)?;
-    }
+    unlock_writer(&mut w, args.get(2))?;
     let (dir, name) = parent(&w, path)?;
     w.detach(dir, name, &mut Budget::new(COMMAND_BUDGET))
         .map_err(|e| format!("{path} : {}", describe(e)))?;
@@ -723,6 +715,45 @@ fn detach(args: &[String]) -> Result<ExitCode, String> {
         &mut w,
         format_args!("entrée retirée (l'objet désigné reste : `ardoise check` le dira)"),
     )
+}
+
+/// Déverrouille l'écrivain `w` si `flag` le demande.
+fn unlock_writer(w: &mut FsWriter<FileDevice>, flag: Option<&String>) -> Result<(), String> {
+    let Some(flag) = flag else {
+        return Ok(());
+    };
+    let line = secret_line()?;
+    match flag.as_str() {
+        "--phrase" => w.unlock(Secret::Passphrase(&line)),
+        "--secours" => {
+            let key = parse_recovery(&line).ok_or("clé de secours illisible")?;
+            w.unlock(Secret::Recovery(&key))
+        }
+        _ => return Err(format!("option inconnue : {flag}")),
+    }
+    .map_err(describe)
+}
+
+/// Libère l'objet orphelin de numéro donné (celui que `check` affiche) et
+/// ce qu'il contient : la suite de `detache`, qui laisse l'objet compté à
+/// son domaine (troisième relecture de la 0.21.8, m7).
+fn reclaim(args: &[String]) -> Result<ExitCode, String> {
+    let (Some(image), Some(id)) = (args.first(), args.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let id: u64 = id
+        .parse()
+        .map_err(|_| format!("numéro d'objet illisible : {id}"))?;
+    let mut w = writer(image)?;
+    unlock_writer(&mut w, args.get(2))?;
+    w.reclaim(id, &mut Budget::new(COMMAND_BUDGET))
+        .map_err(|e| match e {
+            ardoise_core::Error::Exists => {
+                format!("objet {id} : son dossier le nomme encore, ce n'est pas un orphelin (rm)")
+            }
+            e => format!("objet {id} : {}", describe(e)),
+        })?;
+    commit(&mut w, format_args!("objet {id} libéré"))
 }
 
 /// Nom sous lequel `put` écrit avant de renommer : le fichier n'apparaît

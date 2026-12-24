@@ -48,6 +48,19 @@ const ACCOUNT_OWNER: Label = Label::new(b"ardoise.account-owner.v1");
 /// compte de ce volume n'est « d'avant » (propriétaire zéro).
 pub const BOUND_KEY_VERSION: u32 = 1 << 31;
 
+/// La version qui suit `old` à une rotation : les 31 bits bas comptent, la
+/// marque reste ce qu'elle était. Un volume d'avant n'atteint donc jamais
+/// la marque en comptant (il serait pris pour lié, et tous ses comptes
+/// refusés), et un volume lié ne la perd pas (troisième relecture de la
+/// 0.21.8, m3).
+pub(crate) fn next_key_version(old: u32) -> Result<u32, Error> {
+    let count = old & !BOUND_KEY_VERSION;
+    if count >= !BOUND_KEY_VERSION {
+        return Err(Error::TooLarge);
+    }
+    Ok((old & BOUND_KEY_VERSION) | count.saturating_add(1))
+}
+
 /// Première version de la clé maîtresse d'un volume activé.
 pub(crate) const FIRST_KEY_VERSION: u32 = BOUND_KEY_VERSION | 1;
 const NAME_HASH: Label = Label::new(b"ardoise.name-hash.v1");
@@ -583,8 +596,47 @@ pub(crate) fn owner_id(uuid: &[u8; 16], name: &[u8]) -> Result<u64, Error> {
 }
 
 #[cfg(test)]
+const OWNER_RESEAU: u64 = 0x3b8b_9b11_ab35_8a61;
+#[cfg(test)]
+const OWNER_HOME: u64 = 0x3988_e76e_98d8_aa08;
+#[cfg(test)]
+const NONCE_RESEAU: [u8; OBJECT_NONCE_LEN] = [
+    55, 183, 147, 229, 19, 238, 128, 22, 115, 118, 181, 8, 5, 147, 248, 8,
+];
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Troisième relecture de la 0.21.8, m2 : ces deux valeurs s'écrivent
+    /// sur le disque et entrent dans des clés. Les changer (étiquette,
+    /// ordre des morceaux, boutisme, troncature) ferait refuser tous les
+    /// comptes de tous les volumes : vecteurs fixes.
+    #[test]
+    fn owner_and_bound_nonce_have_fixed_vectors() {
+        let uuid = *b"0123456789abcdef";
+        assert_eq!(owner_id(&uuid, b"reseau").unwrap(), OWNER_RESEAU);
+        assert_eq!(owner_id(&uuid, b"home").unwrap(), OWNER_HOME);
+        assert_eq!(bound_nonce(&uuid, 42, b"reseau").unwrap(), NONCE_RESEAU);
+        // Chaque entrée compte.
+        assert_ne!(owner_id(&[0; 16], b"reseau").unwrap(), OWNER_RESEAU);
+        assert_ne!(bound_nonce(&uuid, 43, b"reseau").unwrap(), NONCE_RESEAU);
+        assert_ne!(bound_nonce(&uuid, 42, b"reglages").unwrap(), NONCE_RESEAU);
+    }
+
+    /// m3 : la rotation compte sur 31 bits et garde la marque.
+    #[test]
+    fn the_next_key_version_keeps_the_mark_and_never_reaches_it() {
+        assert_eq!(next_key_version(1), Ok(2));
+        assert_eq!(next_key_version(0x7FFF_FFFE), Ok(0x7FFF_FFFF));
+        assert_eq!(next_key_version(0x7FFF_FFFF), Err(Error::TooLarge));
+        assert_eq!(
+            next_key_version(FIRST_KEY_VERSION),
+            Ok(BOUND_KEY_VERSION | 2)
+        );
+        assert_eq!(next_key_version(0xFFFF_FFFE), Ok(0xFFFF_FFFF));
+        assert_eq!(next_key_version(0xFFFF_FFFF), Err(Error::TooLarge));
+    }
     use alloc::format;
     use ardoise_format::{CIPHER_XCHACHA20_POLY1305, DomainKind};
 

@@ -10,6 +10,9 @@ use crate::{Account, Quota, Volume};
 
 /// Entrées lues d'un coup en parcourant un arbre à reprendre.
 const PAGE: usize = 64;
+/// Dossiers dont la reprise d'un arbre se souvient pour refuser celui
+/// qu'elle rencontre deux fois, au plus (8 octets chacun, plus l'arbre).
+const SEEN_MAX: usize = 16_384;
 
 /// Blocs lus par demande, au plus : au-delà, [`Status::Limit`].
 pub const REQUEST_BUDGET: u64 = 4096;
@@ -139,8 +142,15 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
                     fs.move_to_domain(entry.object, id, budget)
                 })?;
                 if entry.kind == ObjectKind::Directory {
-                    if !seen.insert(entry.object) {
+                    // Mémoire bornée (troisième relecture, m8) : au-delà
+                    // de SEEN_MAX dossiers, les suivants ne sont plus
+                    // retenus, et seule la borne des pas arrête un arbre
+                    // qui n'en est pas un.
+                    if seen.contains(&entry.object) {
                         return Err(Status::Corrupted);
+                    }
+                    if seen.len() < SEEN_MAX {
+                        seen.insert(entry.object);
                     }
                     stack.push((entry.object, Vec::new()));
                 }
@@ -456,6 +466,10 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             objects: held.objects,
             over: held.usage > blocks || held.objects > quota.objects,
         })
+    }
+
+    fn accounts_bound(&mut self) -> Result<bool, Status> {
+        self.fs.accounts_bound().map_err(status)
     }
 
     fn enters(&mut self, first: u64, dir: u64, taken: &[u32]) -> bool {

@@ -284,6 +284,7 @@ fn a_refused_entry_is_detached_by_the_tool() {
     let b = &mut Budget::new(1 << 16);
     let (a, _) = fs.resolve(b"a", b).unwrap();
     let (mot, _) = fs.resolve(b"mot", b).unwrap();
+    let (orphan, _) = fs.resolve(b"a/x", b).unwrap();
     forge::forge_entries(&mut dev, a, |entries| entries[0].object = mot);
     std::fs::write(&img, dev.to_bytes()).unwrap();
 
@@ -300,5 +301,18 @@ fn a_refused_entry_is_detached_by_the_tool() {
     let out = run(&["put", &img, host.to_str().unwrap(), "a/x"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(run(&["cat", &img, "a/x"]).stdout, b"bonjour");
+    // `libere` : l'ancien `a/x`, que `check` dit orphelin, est rendu.
+    assert_ne!(run(&["check", &img]).status.code(), Some(0));
+    let orphan = orphan.to_string();
+    let out = run(&["libere", &img, &mot.to_string()]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(errors(&out).contains("pas un orphelin"), "{out:?}");
+    let out = run(&["libere", &img, &orphan]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(text(&out).contains("libéré"), "{out:?}");
+    let out = run(&["check", &img]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(run(&["libere", &img, &orphan]).status.code(), Some(2));
+    assert_eq!(run(&["libere", &img, "pomme"]).status.code(), Some(2));
     std::fs::remove_dir_all(dir).unwrap();
 }

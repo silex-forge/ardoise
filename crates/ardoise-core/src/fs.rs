@@ -267,6 +267,24 @@ impl<D: BlockDevice> Filesystem<D> {
         self.load_domains_within(&mut Budget::new(8192))
     }
 
+    /// Le seul enregistrement du domaine `index`, lu de la table sous le
+    /// budget de l'appelant : ni la table entière, ni sa validation
+    /// d'ensemble (le lecteur seul verrouillé le demande à chaque lecture
+    /// d'un fichier sans nonce ; troisième relecture de la 0.21.8, m6).
+    /// Un domaine qui n'est pas dans la table est une corruption.
+    pub(crate) fn domain_record(&self, index: u32, budget: &mut Budget) -> Result<Domain, Error> {
+        let bad = corrupt(0, OBJ_DOMAINS);
+        let node = self.node_any(OBJ_DOMAINS, budget)?;
+        let at = u64::from(index).saturating_mul(DOMAIN_SIZE as u64);
+        let mut record = [0u8; DOMAIN_SIZE];
+        if at.saturating_add(DOMAIN_SIZE as u64) > node.size
+            || self.read_content(&node, at, &mut record, budget)? != DOMAIN_SIZE
+        {
+            return Err(corrupt(0, OBJ_DOMAINS)(FormatError::UnknownDomain));
+        }
+        Domain::decode(&record).map_err(bad)
+    }
+
     /// [`Self::load_domains`], lectures débitées de `budget`.
     pub(crate) fn load_domains_within(&self, budget: &mut Budget) -> Result<Vec<Domain>, Error> {
         let node = self.node_any(OBJ_DOMAINS, budget)?;
@@ -544,17 +562,9 @@ impl<D: BlockDevice> Filesystem<D> {
         {
             let encrypts = match &self.keys {
                 Some(k) => k.has_domain(node.domain),
-                // Table illisible ou budget épuisé : l'erreur, jamais le
-                // contenu.
-                None => usize::try_from(node.domain)
-                    .ok()
-                    .and_then(|i| {
-                        self.load_domains_within(budget)
-                            .map(|l| l.get(i).copied())
-                            .transpose()
-                    })
-                    .transpose()?
-                    .is_some_and(|d| d.encrypted()),
+                // Table illisible, budget épuisé ou domaine qui n'y est
+                // pas : l'erreur, jamais le contenu.
+                None => self.domain_record(node.domain, budget)?.encrypted(),
             };
             if encrypts {
                 return Err(corrupt(0, node.id)(FormatError::CipherMismatch));

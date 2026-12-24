@@ -102,9 +102,17 @@ sans changer le format ni rien garder hors du disque :
   hors ligne un propriétaire à zéro et vider le dossier n'en fait pas un
   « compte d'avant ». Retirer la marque donne un volume que la phrase
   n'ouvre plus. Verrouillé, la marque est lue telle quelle (non
-  authentifiée) : c'est sans conséquence, rien ne s'écrit ni ne se lit dans
-  un domaine chiffré avant le déverrouillage, qui échoue si elle a été
-  touchée.
+  authentifiée), et sur sa foi le compte fait au démarrage crée des
+  domaines, pose des liens et retire le dossier **vide** d'un compte
+  refusé (il est refait, neuf et lié, à l'admission suivante ; le service
+  le dit au journal). Aucun contenu d'un domaine chiffré ne s'écrit ni ne
+  se lit avant le déverrouillage, qui échoue si la marque a été touchée :
+  aucune conséquence trouvée. Déverrouillé, c'est la version de
+  l'emplacement ouvert qui fait foi. La rotation compte sur les 31 bits
+  bas et garde la marque : un volume d'avant ne l'atteint jamais.
+- **`home` et `prive` ne sont pas des noms de client** : `home` est le nom
+  sous lequel le compte commun est lié ; un client de ce nom aurait son
+  propriétaire et son lien (troisième relecture, m1).
 
 Les liens se vérifient sans clé, au démarrage, volume verrouillé. Limites,
 dites sans détour :
@@ -114,7 +122,16 @@ dites sans détour :
   et l'échange y reste possible. Un client ajouté depuis y reçoit un compte
   lié, mais on peut lui substituer hors ligne le dossier d'un compte
   d'avant, accepté : **sur un volume d'avant, personne n'est protégé de
-  l'échange**. Le remède est de reformater (une activation le fait). Une
+  l'échange**. Le remède est de reformater **avec une phrase nouvelle**
+  (rendre la partition vierge, puis activer). Nouvelle, parce qu'un
+  emplacement de clé n'est lié qu'à l'UUID, à son rang et à sa version :
+  qui a copié le disque avant peut remettre l'ancienne image, que
+  l'ancienne phrase ouvre — le volume d'avant revient, non lié, sans que
+  rien le signale sinon la ligne du journal du service (« encrypted volume
+  made before 0.21.8 ») ; c'est le retour à une image ancienne (§4.3),
+  qui annule ici le remède. Aucune garde n'est possible à l'activation :
+  elle n'a lieu que sur un volume en clair, l'ancienne table n'est plus
+  là pour y essayer la phrase. Une
   migration sur place est faisable et n'est pas faite : lier un compte,
   c'est changer la clé de son domaine et celle des noms de son dossier,
   donc tout resceller ; une rotation de la clé maîtresse qui écrirait en
@@ -150,16 +167,22 @@ authentifié. Qui écrit le disque éteint peut **retirer** un fichier ou un
 dossier, remettre une **version ancienne** (§4.3), ou rendre un dossier
 illisible (toute entrée refusée fait refuser le listage entier : le défaut
 se voit, il ne se contourne pas ; il se répare hors ligne, par `ardoise
-detache`, qui retire la seule entrée fautive sans toucher l'objet — le
-service, lui, n'offre cette réparation à personne). Un
+detache`, qui retire la seule entrée fautive sans toucher l'objet, puis
+`ardoise libere`, qui rend l'objet resté orphelin et ce qu'il contient —
+le service, lui, n'offre ces réparations à personne). Un
 dossier aux noms clairs d'un domaine chiffré (entré plein dans le domaine,
 ou d'un volume 0.19/0.20) n'exige rien de ce qu'il tient au-delà de la
 règle 2 ; le service n'y donne aucun droit. Le lecteur seul (`Filesystem`,
 l'outil de l'hôte) applique la règle 2 même **verrouillé** (0.21.8) : il
-relit la table des domaines et refuse le contenu en clair d'un fichier d'un
-domaine qui chiffre ; la table n'étant gardée que par une somme, qui la
-réécrit aussi passe (c'est la limite du drapeau, plus haut), et le service,
-lui, passe par l'écrivain. Lier le drapeau de l'enfant
+relit l'enregistrement du domaine du fichier (un seul, sous le budget de
+l'appelant) et refuse le contenu en clair d'un fichier d'un domaine qui
+chiffre, ou d'un domaine absent de la table ; table illisible ou budget
+épuisé : l'erreur, jamais le contenu. La règle n'arrête que la
+falsification qui laisse le domaine en place : un nœud réécrit « sans
+nonce, domaine 0 » sous un dossier aux noms clairs est servi, verrouillé ou
+non, et la table n'étant gardée que par une somme, qui la réécrit aussi
+passe (c'est la limite du drapeau, plus haut) ; le service, lui, passe par
+l'écrivain. Lier le drapeau de l'enfant
 dans les données associées du nom scellé fermerait aussi ces cas : c'est un
 changement de format, non fait ici. Une image où un dossier est nommé deux fois est refusée à la
 seconde rencontre du dossier par les reprises du démarrage (0.21.8) ; la

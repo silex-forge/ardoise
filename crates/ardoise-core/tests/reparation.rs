@@ -17,7 +17,7 @@
 
 mod common;
 
-use ardoise_core::{CheckLimits, Error, Filesystem, Secret, check};
+use ardoise_core::{CheckLimits, Error, Filesystem, MemDevice, Secret, check};
 use ardoise_format::{FormatError, NodeContent, OBJ_ROOT, ObjectKind};
 use common::chiffre::*;
 use common::forge::{forge_entries, forge_node};
@@ -64,17 +64,84 @@ fn a_refused_entry_is_detached_and_its_name_serves_again() {
     let (again, _) = fs.lookup(a, b"x", b).unwrap();
     assert_eq!(read(&fs, again).unwrap(), b"refait");
     // L'ancien fichier de `a`, que plus rien ne nomme, est dit par `check`.
-    let report = check(&fs, &CheckLimits::default());
+    let orphans = |fs: &Filesystem<MemDevice>| -> Vec<u64> {
+        check(fs, &CheckLimits::default())
+            .errors
+            .iter()
+            .filter_map(|e| match e {
+                Error::Corrupted {
+                    object,
+                    reason: FormatError::OrphanObject,
+                    ..
+                } => Some(*object),
+                _ => None,
+            })
+            .collect()
+    };
+    let found = orphans(&fs);
+    assert_eq!(found.len(), 1, "{found:?}");
+    // Troisième relecture, m7 : l'orphelin se libère, sa place revient ;
+    // un objet que son dossier nomme encore n'en est pas un.
+    let used = fs.superblock().used_blocks;
+    let mut w = mount(fs.into_device(), 5);
+    assert_eq!(w.reclaim(again, b), Err(Error::Exists));
+    assert_eq!(w.reclaim(other, b), Err(Error::Exists));
+    assert_eq!(w.reclaim(a, b), Err(Error::Exists));
+    w.reclaim(found[0], b).unwrap();
+    assert_eq!(w.reclaim(found[0], b), Err(Error::NotFound));
+    w.sync().unwrap();
+    let fs = reopen(w);
+    assert!(fs.superblock().used_blocks <= used);
+    assert!(orphans(&fs).is_empty());
+    assert_eq!(read(&fs, other).unwrap(), b"reste intact");
+    assert_eq!(read(&fs, again).unwrap(), b"refait");
+    assert!(check(&fs, &CheckLimits::default()).errors.is_empty());
+}
+
+/// m7 : un **dossier** orphelin et tout ce qu'il contient, sous-dossiers
+/// compris, sont libérés ; les comptes de son domaine reviennent à ce
+/// qu'ils étaient.
+#[test]
+fn an_orphan_directory_is_reclaimed_with_all_it_holds() {
+    let mut w = mount(blank(512), 3);
+    let b = &mut budget();
+    // Un premier arbre, retiré par les voies ordinaires : la table des
+    // objets a pris sa taille, la mesure qui suit est juste.
+    let top = w
+        .create(OBJ_ROOT, b"arbre", ObjectKind::Directory, b)
+        .unwrap();
+    let sub = w.create(top, b"sous", ObjectKind::Directory, b).unwrap();
+    w.create(sub, b"vide", ObjectKind::Directory, b).unwrap();
+    for name in [b"a".as_slice(), b"b", b"c"] {
+        put(&mut w, top, name, &[7; 9000]);
+        put(&mut w, sub, name, b"petit");
+    }
+    w.sync().unwrap();
+    let fs = reopen(w);
+    let full = fs.superblock().used_blocks;
+    let mut w = mount(fs.into_device(), 4);
+    w.detach(OBJ_ROOT, b"arbre", b).unwrap();
+    w.sync().unwrap();
+    let fs = reopen(w);
+    // Détaché : rien n'est rendu, `check` le dit.
+    assert!(fs.superblock().used_blocks + 2 >= full);
+    assert!(!check(&fs, &CheckLimits::default()).errors.is_empty());
+    let mut w = mount(fs.into_device(), 5);
+    // Un objet de l'arbre a encore son nom dans son dossier.
+    assert_eq!(w.reclaim(sub, b), Err(Error::Exists));
+    w.reclaim(top, b).unwrap();
+    w.sync().unwrap();
+    let fs = reopen(w);
     assert!(
-        report.errors.iter().any(|e| matches!(
-            e,
-            Error::Corrupted {
-                reason: FormatError::OrphanObject,
-                ..
-            }
-        )),
+        check(&fs, &CheckLimits::default()).errors.is_empty(),
         "{:?}",
-        report.errors
+        check(&fs, &CheckLimits::default()).errors
+    );
+    // Les trois fichiers de 9 000 octets (3 blocs chacun) sont rendus.
+    assert!(fs.superblock().used_blocks + 9 <= full);
+    assert_eq!(
+        fs.lookup(OBJ_ROOT, b"arbre", b).map(|_| ()),
+        Err(Error::NotFound)
     );
 }
 
@@ -182,4 +249,98 @@ fn an_empty_label_binds_nothing() {
         v.w.owner_id(b"reglages").unwrap(),
     );
     assert!(a != 0 && c != 0 && a != c);
+}
+
+/// Le volume de m5 : un fichier scellé `f` d'un domaine qui chiffre, tenu
+/// par un dossier aux noms clairs (`plein`, entré plein dans le domaine),
+/// et un fichier en clair du système. Rend l'image, `plein` et `f`.
+fn clear_names_over_a_sealed_file() -> (MemDevice, u64, u64) {
+    let mut v = activated();
+    let b = &mut budget();
+    let domain = v.w.stat(v.prive, b).unwrap().domain;
+    let full =
+        v.w.create(OBJ_ROOT, b"plein", ObjectKind::Directory, b)
+            .unwrap();
+    v.w.create(full, b"dedans", ObjectKind::Directory, b)
+        .unwrap();
+    v.w.move_to_domain(full, domain, b).unwrap();
+    let f = put(&mut v.w, full, b"f", b"scelle sous la cle du domaine");
+    put(&mut v.w, OBJ_ROOT, b"clair", b"lisible sans cle");
+    v.w.sync().unwrap();
+    (v.w.into_device(), full, f)
+}
+
+fn inject(dev: &mut MemDevice, f: u64) {
+    forge_node(dev, f, |n| {
+        n.object_nonce = None;
+        n.size = 6;
+        n.content = NodeContent::Inline(b"injecte".to_vec().split_off(1));
+    });
+}
+
+/// Troisième relecture, m6 : verrouillé, un fichier sans nonce dont le
+/// domaine **n'est pas dans la table** n'est pas « en clair » pour autant :
+/// refusé, jamais rendu.
+#[test]
+fn the_locked_reader_refuses_a_clear_file_of_an_unknown_domain() {
+    let (mut dev, _, f) = clear_names_over_a_sealed_file();
+    inject(&mut dev, f);
+    forge_node(&mut dev, f, |n| n.domain = 31_000);
+    let fs = Filesystem::mount(dev).unwrap();
+    let mut out = [0u8; 16];
+    let r = fs.read_at(f, 0, &mut out, &mut budget());
+    assert!(matches!(r, Err(Error::Corrupted { .. })), "{r:?}");
+    assert_eq!(out, [0u8; 16]);
+}
+
+/// m6 : la table des domaines rendue illisible hors ligne. Le lecteur
+/// verrouillé rend l'erreur, pas le contenu injecté ; rien n'est écrit dans
+/// le tampon de l'appelant.
+#[test]
+fn the_locked_reader_gives_the_error_of_an_unreadable_domain_table_not_the_content() {
+    let (mut dev, _, f) = clear_names_over_a_sealed_file();
+    inject(&mut dev, f);
+    forge_node(&mut dev, ardoise_format::OBJ_DOMAINS, |n| {
+        let NodeContent::Inline(data) = &mut n.content else {
+            panic!("table en ligne attendue");
+        };
+        // Un genre de domaine qui n'existe pas, partout.
+        for b in data.iter_mut() {
+            *b = 0xEE;
+        }
+    });
+    let fs = Filesystem::mount(dev).unwrap();
+    let mut out = [0u8; 16];
+    let r = fs.read_at(f, 0, &mut out, &mut budget());
+    assert!(matches!(r, Err(Error::Corrupted { .. })), "{r:?}");
+    assert_eq!(out, [0u8; 16]);
+}
+
+/// m6 : ce que le lecteur verrouillé relit de la table est débité du budget
+/// de l'appelant (correctif de `2af6cbe`), et **peu** : un enregistrement,
+/// pas la table, à chaque lecture. Un budget trop court d'une unité rend
+/// `WorkLimit`, jamais le contenu ; le coût ne dépend pas du morceau lu.
+#[test]
+fn the_locked_reader_charges_its_look_at_the_domain_table_and_little() {
+    let (dev, _, _) = clear_names_over_a_sealed_file();
+    let fs = Filesystem::mount(dev).unwrap();
+    let (clear, _) = fs.lookup(OBJ_ROOT, b"clair", &mut budget()).unwrap();
+    let cost = |offset: u64| {
+        let mut b = ardoise_core::Budget::new(1 << 16);
+        let mut out = [0u8; 4];
+        fs.read_at(clear, offset, &mut out, &mut b).unwrap();
+        (1 << 16) - b.remaining()
+    };
+    let whole = cost(0);
+    assert_eq!(cost(4), whole);
+    // Le nœud du fichier, celui de la table, et de quoi lire l'un et
+    // l'autre : une poignée d'unités, quelle que soit la taille de la table.
+    assert!(whole <= 8, "{whole} unités");
+    let mut out = [0u8; 4];
+    let mut short = ardoise_core::Budget::new(whole - 1);
+    assert_eq!(
+        fs.read_at(clear, 0, &mut out, &mut short),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(out, [0u8; 4]);
 }

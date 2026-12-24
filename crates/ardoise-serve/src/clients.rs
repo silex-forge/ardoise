@@ -87,7 +87,9 @@ pub enum TableError {
     Syntax,
     /// Rang illisible, ou qui porte le bit des poignées dérivées.
     Caller,
-    /// Nom ou fichier qui n'est pas un nom du protocole.
+    /// Nom ou fichier qui n'est pas un nom du protocole, ou client nommé
+    /// `home` ou `prive` (les noms du compte commun et du dossier des
+    /// dossiers privés, 0.21.8).
     Name,
     /// Espace inconnu.
     Space,
@@ -141,7 +143,11 @@ fn parse_entry(entry: &[u8]) -> Result<Admission<'_>, TableError> {
         return Err(TableError::Syntax);
     }
     let caller = parse_caller(caller)?;
-    if !valid_name(name) {
+    // `home` est le nom sous lequel le compte commun est lié (son
+    // propriétaire, le lien de son dossier) : un client de ce nom les
+    // aurait aussi. `prive` tient les dossiers privés (troisième relecture
+    // de la 0.21.8, m1).
+    if !valid_name(name) || name == crate::SHARED_DIR || name == crate::PRIVATE_DIR {
         return Err(TableError::Name);
     }
     let (space, keys) = match space.strip_suffix(b"+cles") {

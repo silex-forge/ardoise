@@ -84,6 +84,26 @@ impl<D: BlockDevice> FsWriter<D> {
         Ok(list)
     }
 
+    /// [`Self::list`] sans confronter les entrées aux objets qu'elles
+    /// désignent : pour chercher qui nomme un objet ([`FsWriter::reclaim`]).
+    pub(crate) fn list_unvouched(
+        &self,
+        dir: u64,
+        after: Option<&[u8]>,
+        max: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<DirEntry>, Error> {
+        match self.dir_names(dir, budget)? {
+            Some(names) => crate::noms::list(&names, after, max, |a, m| {
+                self.list_from(dir, a, false, m, budget)
+            }),
+            None => crate::noms::clear(
+                dir,
+                self.list_from(dir, after.unwrap_or(&[]), false, max, budget)?,
+            ),
+        }
+    }
+
     /// La place de l'objet `id`, modifications en attente comprises.
     pub(crate) fn seat(&self, id: u64, budget: &mut Budget) -> Result<Seat, Error> {
         public_id(id)?;

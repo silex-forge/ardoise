@@ -285,6 +285,16 @@ pub trait Volume {
         Ok(KeyState::Clear)
     }
 
+    /// Les comptes de ce volume sont-ils liés à leur client (0.21.8) ?
+    /// Faux pour un volume chiffré activé avant : le service le dit au
+    /// journal.
+    ///
+    /// # Errors
+    /// Le refus du volume.
+    fn accounts_bound(&mut self) -> Result<bool, Status> {
+        Ok(true)
+    }
+
     /// Peut-on y faire un dossier sans qu'il soit en clair sur un volume
     /// chiffré (0.21.4) ? Un volume qui ne chiffre pas : toujours.
     ///
@@ -377,6 +387,10 @@ pub struct Accounted<'a> {
     pub guarded: bool,
     /// Le compte, ou le refus du volume.
     pub result: Result<Account, Status>,
+    /// Refusé, et un dossier **vide** de ce compte a été retiré du
+    /// volume (il sera refait, neuf, à la prochaine admission). C'est ce
+    /// que laisse voir un compte vidé hors ligne : à dire au journal.
+    pub withdrawn: bool,
 }
 
 /// Ce qu'un client peut atteindre.
@@ -1068,6 +1082,7 @@ impl<V: Volume> Server<V> {
             // raison (clé, aléa) plutôt que « absent ».
             let missing = self.volume.can_seal().err().unwrap_or(Status::NotFound);
             let mut strangers = Vec::new();
+            let mut withdrawn = false;
             let result = self
                 .root_grant(SHARED_DIR, true)
                 .map_err(|e| match e {
@@ -1097,7 +1112,7 @@ impl<V: Volume> Server<V> {
                     taken.push(account.id);
                     for a in &shared {
                         if strangers.contains(&a.caller) {
-                            self.withdraw(a, now);
+                            withdrawn |= self.withdraw(a, now);
                         } else if private(self, a.caller).is_some() {
                             self.unverified.retain(|c| *c != a.caller);
                         }
@@ -1105,10 +1120,10 @@ impl<V: Volume> Server<V> {
                 }
                 Err(_) => {
                     for a in &shared {
-                        self.withdraw(a, now);
+                        withdrawn |= self.withdraw(a, now);
                     }
                     let root = self.volume.root();
-                    self.unseal_withdraw(root, SHARED_DIR, now);
+                    withdrawn |= self.unseal_withdraw(root, SHARED_DIR, now);
                 }
             }
             done.push(Accounted {
@@ -1116,6 +1131,7 @@ impl<V: Volume> Server<V> {
                 quota,
                 guarded: false,
                 result,
+                withdrawn,
             });
         }
         for admission in table.iter().filter(|a| a.space == Space::Private) {
@@ -1132,18 +1148,20 @@ impl<V: Volume> Server<V> {
                         now,
                     )
                 });
+            let mut withdrawn = false;
             match result {
                 Ok(account) => {
                     taken.push(account.id);
                     self.unverified.retain(|c| *c != admission.caller);
                 }
-                Err(_) => self.withdraw(admission, now),
+                Err(_) => withdrawn = self.withdraw(admission, now),
             }
             done.push(Accounted {
                 name: admission.name,
                 quota: admission.quota,
                 guarded: true,
                 result,
+                withdrawn,
             });
         }
         done
@@ -1152,15 +1170,18 @@ impl<V: Volume> Server<V> {
     /// Le compte d'`admission` a échoué : sur un volume chiffré, son
     /// dossier privé, s'il est vide, est retiré plutôt que validé hors de
     /// son domaine chiffré (0.21.4) ; il sera refait à la réadmission.
-    fn withdraw(&mut self, admission: &Admission<'_>, now: u64) {
+    fn withdraw(&mut self, admission: &Admission<'_>, now: u64) -> bool {
+        let mut removed = false;
         let root = self.volume.root();
         if let Ok((prive, Kind::Directory)) = self.volume.lookup(root, PRIVATE_DIR)
             && self.unseal_withdraw(prive, admission.name, now)
         {
             self.private.retain(|(c, _)| *c != admission.caller);
             self.grants.retain(|(c, _)| *c != admission.caller);
+            removed = true;
         }
         self.disown(admission.caller);
+        removed
     }
 
     /// `caller` perd tout droit sur des données (compte en échec) :
@@ -1211,6 +1232,15 @@ impl<V: Volume> Server<V> {
     /// Le refus du volume.
     pub fn key_state(&mut self) -> Result<KeyState, Status> {
         self.volume.key_state()
+    }
+
+    /// Le volume servi est-il un volume chiffré **d'avant la 0.21.8**,
+    /// dont les comptes ne sont liés à personne ? À dire au journal à
+    /// chaque admission : sur un tel volume, échanger hors ligne deux
+    /// dossiers privés reste possible jusqu'au reformatage.
+    pub fn serves_unbound_accounts(&mut self) -> bool {
+        self.volume.key_state().is_ok_and(|k| k != KeyState::Clear)
+            && self.volume.accounts_bound() == Ok(false)
     }
 
     /// Rend le volume.

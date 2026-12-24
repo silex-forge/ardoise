@@ -244,7 +244,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// # Errors
     /// Table des clés illisible.
     pub fn accounts_bound(&self) -> Result<bool, Error> {
-        let version = self.fs.key_table()?.and_then(|t| t.version());
+        // Déverrouillé : la version que l'emplacement ouvert authentifie,
+        // pas celle relue du disque (troisième relecture, m4).
+        let version = match &self.fs.keys {
+            Some(ring) => Some(ring.version()),
+            None => self.fs.key_table()?.and_then(|t| t.version()),
+        };
         Ok(version.is_some_and(|v| v & crypt::BOUND_KEY_VERSION != 0))
     }
 
@@ -577,7 +582,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let (old, vmk) = unwrap(&uuid, &table, Secret::Passphrase(current))?;
         let mut ring = Keyring::new(uuid, old, vmk);
         self.derive(&mut ring)?;
-        let version = old.checked_add(1).ok_or(Error::TooLarge)?;
+        let version = crypt::next_key_version(old)?;
         let rng = self.rng.as_mut().ok_or(Error::NoEntropy)?;
         let vmk = new_vmk(rng)?;
         // Sur le tas, effacée à sa chute par Onyx (relecture de Silex

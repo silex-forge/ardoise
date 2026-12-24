@@ -1,3 +1,20 @@
+// Générateur de `volume-0.21.6.img` — gardé pour mémoire, non compilé ici.
+//
+// L'image a été écrite par le code du commit `bfa5ae3` (Ardoise 0.21.6), pas
+// par le code courant. Pour la refaire :
+//
+//   git worktree add --detach /chemin/base bfa5ae3
+//   cp volume-0.21.6.rs.txt /chemin/base/crates/ardoise-serve/tests/gen0216.rs
+//   cd /chemin/base
+//   IMAGE_OUT=/chemin/volume-0.21.6.img cargo test -p ardoise-serve --test gen0216
+//
+// Déterministe : aléa SplitMix64 à graine fixe (`Fixed(1)`), horloge fixe,
+// phrase d'essai publique. Aucun secret réel.
+// Forme du fichier : nombre de blocs (u32, petit-boutiste), puis, pour chaque
+// bloc non nul, son numéro (u32) et ses 4 096 octets.
+// SHA-256 attendue de l'image (254 204 octets, 62 blocs non nuls sur 1 024) :
+//   19ee71f0e7908517361c635cbf8bf6488105668e27bf7dd70dcc4389be3a8df9
+//
 //! Les clés au service (0.19.0) : seul le client des clés de la table
 //! (`+cles`) active, déverrouille, change la phrase et tourne la clé
 //! maîtresse ; activer reformate et l'admission se refait ; un volume

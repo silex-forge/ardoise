@@ -204,6 +204,13 @@ fn admit<V: Volume>(server: &mut Server<V>, now: u64) -> Result<(), Refusal> {
                 .say();
         }
     }
+    // Un volume chiffré activé avant la 0.21.8 : ses comptes ne sont liés
+    // à personne, et rien d'autre ne le dirait à l'utilisateur.
+    if server.serves_unbound_accounts() {
+        Line::new()
+            .text(b"ardoised: encrypted volume made before 0.21.8, private folders NOT bound to their application: swapping them offline is not detected; reformat with a NEW passphrase to bind them")
+            .say();
+    }
     // Seul `Locked` attend (le déverrouillage refait l'admission) ; tout
     // autre échec refuse les données à ses clients (0.21.4).
     let mut refused = None;
@@ -258,6 +265,17 @@ fn say_account(accounted: &Accounted<'_>) {
                 .decimal(status.code())
                 .text(b", its clients get no access to data")
                 .say();
+            // Le dossier vide d'un compte refusé est retiré, et refait
+            // neuf à l'admission suivante : sans cette ligne, rien ne
+            // dirait qu'un dossier a disparu (troisième relecture de la
+            // 0.21.8, m5). Un dossier vidé hors ligne se voit ainsi.
+            if accounted.withdrawn {
+                Line::new()
+                    .text(b"ardoised: empty folder of refused account ")
+                    .text(accounted.name)
+                    .text(b" REMOVED, made anew at the next admission; if it held files, they were removed offline")
+                    .say();
+            }
             return;
         }
     };

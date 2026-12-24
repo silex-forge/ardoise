@@ -696,6 +696,29 @@ fn a_bound_account_is_not_downgraded_to_an_account_from_before() {
     });
     forge::forge_empty(&mut dev, reseau);
     forge::forge_empty(&mut dev, reglages);
+    // Le retrait du dossier vide d'un compte refusé est dit, pour le
+    // journal du service (troisième relecture, m5).
+    {
+        let server = four(dev.clone(), 5);
+        let table = parse_table(FOUR).unwrap();
+        let mut s = server.borrow_mut();
+        for admission in &table {
+            s.admit(admission, 5).unwrap();
+        }
+        let said: Vec<(Vec<u8>, bool)> = s
+            .account(&table, 5)
+            .iter()
+            .map(|a| (a.name.to_vec(), a.withdrawn))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (b"home".to_vec(), false),
+                (b"reseau".to_vec(), true),
+                (b"reglages".to_vec(), true)
+            ]
+        );
+    }
     let (server, locked, results) = restarted_twice(dev, FOUR);
     assert_eq!(result_of(&locked, "reseau"), Err(Status::Corrupted));
     assert_eq!(result_of(&locked, "reglages"), Err(Status::Corrupted));
@@ -745,7 +768,10 @@ fn the_mark_of_bound_accounts_cannot_be_removed_offline() {
     forge::forge_empty(&mut dev, reseau);
     let server = four(dev, 5);
     admit_four(&server);
-    assert!(client(&server, BUREAU).unlock(false, PHRASE).is_err());
+    refused(
+        client(&server, BUREAU).unlock(false, PHRASE),
+        Status::BadSecret,
+    );
     assert!(client(&server, RESEAU).open(b"secret", NEW).is_err());
 }
 
@@ -903,14 +929,7 @@ fn a_client_moved_to_the_private_space_leaves_no_domain_behind() {
 /// l'on y écrit encore. Il reste non lié (c'est dit : reformater).
 #[test]
 fn a_volume_made_by_0_21_6_is_served_without_migration() {
-    let image = include_bytes!("fixtures/volume-0.21.6.img");
-    let blocks = u32::from_le_bytes(image[..4].try_into().unwrap()) as usize;
-    let mut bytes = vec![0u8; blocks * 4096];
-    for record in image[4..].chunks_exact(4 + 4096) {
-        let at = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize * 4096;
-        bytes[at..at + 4096].copy_from_slice(&record[4..]);
-    }
-    let dev = MemDevice::from_bytes(&bytes);
+    let dev = made_by_0_21_6();
     let w = FsWriter::mount(dev.clone(), WriteOptions::default()).unwrap();
     assert!(!w.accounts_bound().unwrap());
     drop(w);
@@ -954,4 +973,167 @@ fn a_volume_made_by_0_21_6_is_served_without_migration() {
     );
     let w = FsWriter::mount(device(server), WriteOptions::default()).unwrap();
     assert!(!w.accounts_bound().unwrap());
+}
+
+/// Le volume de `fixtures/volume-0.21.6.img`, écrit par `bfa5ae3`.
+fn made_by_0_21_6() -> MemDevice {
+    let image = include_bytes!("fixtures/volume-0.21.6.img");
+    let blocks = u32::from_le_bytes(image[..4].try_into().unwrap()) as usize;
+    let mut bytes = vec![0u8; blocks * 4096];
+    for record in image[4..].chunks_exact(4 + 4096) {
+        let at = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize * 4096;
+        bytes[at..at + 4096].copy_from_slice(&record[4..]);
+    }
+    MemDevice::from_bytes(&bytes)
+}
+
+/// Troisième relecture, m1 : `home` est le nom sous lequel le compte commun
+/// est lié ; un client `prive` de ce nom aurait son propriétaire et son
+/// lien. `prive` est le dossier qui tient les dossiers privés. Aucun des
+/// deux n'est un nom de client.
+#[test]
+fn no_client_is_named_like_the_shared_or_the_private_folder() {
+    for table in [
+        b"3:home:prive:64K/16".as_slice(),
+        b"3:home:partage:64K/16",
+        b"3:prive:prive:64K/16",
+        b"9:bureau:partage:1M/64;3:home:prive:64K/16",
+    ] {
+        assert_eq!(
+            parse_table(table).map(|_| ()),
+            Err(TableError::Name),
+            "{}",
+            String::from_utf8_lossy(table)
+        );
+    }
+}
+
+/// Troisième relecture, M1 — la limite, fixée : l'image d'un volume
+/// d'avant, remise sur le disque après un reformatage, s'ouvre sous **sa**
+/// phrase et redonne un volume non lié. Qui a reformaté avec la même phrase
+/// n'est donc pas protégé d'un attaquant qui avait copié le disque avant ;
+/// avec une phrase nouvelle, l'ancienne image ne s'ouvre pas. Aucune garde
+/// n'est possible à l'activation : elle n'a lieu que sur un volume en
+/// clair (un volume déjà chiffré la refuse), l'ancienne table n'est plus
+/// là pour y essayer la phrase.
+#[test]
+fn an_image_from_before_put_back_opens_only_under_its_own_phrase() {
+    // La phrase neuve du volume reformaté n'ouvre pas l'ancienne image.
+    let server = four(made_by_0_21_6(), 5);
+    admit_four(&server);
+    refused(
+        client(&server, BUREAU).unlock(false, OTHER),
+        Status::BadSecret,
+    );
+    // La même phrase, si : le volume d'avant revient, non lié.
+    client(&server, BUREAU).unlock(false, PHRASE).unwrap();
+    refused(client(&server, BUREAU).activate(OTHER), Status::Exists);
+    let w = FsWriter::mount(device(server), WriteOptions::default()).unwrap();
+    assert!(!w.accounts_bound().unwrap());
+}
+
+/// La marque **ajoutée** hors ligne à un volume d'avant (pour faire refuser
+/// tous ses comptes) : le déverrouillage échoue, comme pour la marque
+/// retirée. Elle est liée à chaque emplacement de la table des clés.
+#[test]
+fn the_mark_of_bound_accounts_cannot_be_added_offline() {
+    let mut dev = made_by_0_21_6();
+    forge::forge_keys(&mut dev, |table| {
+        for slot in table.slots.iter_mut().flatten() {
+            slot.version |= ardoise_core::BOUND_KEY_VERSION;
+        }
+    });
+    forge::forge_domains(&mut dev, |list| {
+        for d in list.iter_mut().filter(|d| d.encrypted()) {
+            d.key_version |= ardoise_core::BOUND_KEY_VERSION;
+        }
+    });
+    let server = four(dev, 5);
+    admit_four(&server);
+    refused(
+        client(&server, BUREAU).unlock(false, PHRASE),
+        Status::BadSecret,
+    );
+}
+
+/// Un volume d'avant change de phrase et tourne sa clé maîtresse : il reste
+/// lisible, et reste **non lié** (la rotation ne pose pas la marque).
+#[test]
+fn a_volume_from_before_changes_phrase_and_rotates_and_stays_unbound() {
+    let (server, _) = restarted(made_by_0_21_6());
+    client(&server, BUREAU)
+        .change_passphrase(PHRASE, OTHER)
+        .unwrap();
+    client(&server, BUREAU).rotate(OTHER, PHRASE).unwrap();
+    client(&server, BUREAU).sync().unwrap();
+    let dev = device(server);
+    let w = FsWriter::mount(dev.clone(), WriteOptions::default()).unwrap();
+    assert!(!w.accounts_bound().unwrap());
+    drop(w);
+    let (server, results) = restarted(dev);
+    for (name, result) in &results {
+        assert_eq!(*result, Ok(()), "{name}");
+    }
+    assert_eq!(
+        content(&mut client(&server, RESEAU), b"secret"),
+        b"de reseau"
+    );
+    assert_eq!(
+        shared_secret(&server, BUREAU).unwrap(),
+        b"du client partage"
+    );
+}
+
+/// Un client **ajouté** sur un volume d'avant reçoit un compte lié (son
+/// domaine a un propriétaire, son dossier est lié à son nom). La limite
+/// dite, fixée ici : sur ce volume, on peut lui substituer hors ligne le
+/// dossier d'un compte d'avant, accepté — personne n'y est protégé de
+/// l'échange avant le reformatage.
+#[test]
+fn a_client_added_on_a_volume_from_before_is_bound_but_not_protected() {
+    const MORE: &[u8] = b"9:bureau:partage+cles:1M/64;10:explorateur:partage:1M/64;\
+14:reseau:prive:64K/16;15:reglages:prive:64K/16;16:horloge:prive:64K/16";
+    let (server, _, results) = restarted_twice(made_by_0_21_6(), MORE);
+    assert_eq!(result_of(&results, "horloge"), Ok(()));
+    write(&mut client(&server, 16), b"secret", b"de horloge");
+    let mut dev = device(server);
+    let (horloge, domain) = private_dir(&dev, b"horloge");
+    assert_ne!(forge::domains(&dev)[domain as usize].application, 0);
+    let w = FsWriter::mount(dev.clone(), WriteOptions::default()).unwrap();
+    assert!(
+        w.names_bound(horloge, b"horloge", &mut ardoise_core::Budget::new(64))
+            .unwrap()
+    );
+    drop(w);
+    // La limite : le dossier d'avant de `reseau` sous le nom d'`horloge`.
+    swap_private(&mut dev, b"horloge", b"reseau");
+    let (server, _, results) = restarted_twice(dev, MORE);
+    assert_eq!(result_of(&results, "horloge"), Ok(()));
+    assert_eq!(content(&mut client(&server, 16), b"secret"), b"de reseau");
+    // L'inverse est refusé : le dossier lié d'`horloge` n'est pas à `reseau`.
+    assert_eq!(result_of(&results, "reseau"), Err(Status::Corrupted));
+}
+
+/// `detache`, pour ce à quoi il sert : deux comptes refusés pour de bon
+/// (dossiers pleins échangés) ; hors ligne et **sans clé**, les deux
+/// entrées du dossier clair `prive` sont retirées ; au redémarrage chaque
+/// client retrouve un dossier neuf, vide et lié.
+#[test]
+fn detaching_the_entries_of_refused_accounts_lets_the_service_start_anew() {
+    let mut dev = four_private_folders();
+    swap_private(&mut dev, b"reseau", b"reglages");
+    let (server, results) = restarted(dev);
+    assert_eq!(result_of(&results, "reseau"), Err(Status::Corrupted));
+    let mut w = FsWriter::mount(device(server), WriteOptions::default()).unwrap();
+    let b = &mut ardoise_core::Budget::new(1 << 16);
+    let (prive, _) = w.lookup(ardoise_format::OBJ_ROOT, b"prive", b).unwrap();
+    w.detach(prive, b"reseau", b).unwrap();
+    w.detach(prive, b"reglages", b).unwrap();
+    w.sync().unwrap();
+    let (server, _, results) = restarted_twice(w.into_device(), FOUR);
+    assert_eq!(result_of(&results, "reseau"), Ok(()));
+    assert_eq!(result_of(&results, "reglages"), Ok(()));
+    unreadable(&server, RESEAU, b"secret");
+    write(&mut client(&server, RESEAU), b"secret", b"neuf");
+    assert_eq!(content(&mut client(&server, RESEAU), b"secret"), b"neuf");
 }
