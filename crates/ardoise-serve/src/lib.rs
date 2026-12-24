@@ -67,7 +67,12 @@ pub use ext4::Ext4Volume;
 /// plus.
 pub const SWEEP_MAX: usize = 64;
 
-/// Clients qui tiennent des poignées en même temps, au plus.
+/// Appelants **sans droit à leur nom** (servis par le droit commun,
+/// [`Server::grant_others`]) qui tiennent des poignées en même temps, au
+/// plus. Un appelant admis par son nom et une poignée dérivée vivante ont
+/// chacun leur session, hors de ce compte (0.21.7, constat A4 de l'audit du
+/// 2026-12-24) : personne n'occupe la session d'un autre. Le service tient
+/// donc au plus [`GRANTS_MAX`] + [`DERIVED_MAX`] + `CLIENTS_MAX` sessions.
 pub const CLIENTS_MAX: usize = 8;
 /// Droits donnés à des appelants nommés, au plus.
 pub const GRANTS_MAX: usize = 16;
@@ -155,6 +160,13 @@ pub trait Volume {
         replace: bool,
         now: u64,
     ) -> Result<(), Status>;
+
+    /// Une borne du nombre d'objets du volume, qu'aucun parcours d'un
+    /// arbre sain ne dépasse (0.21.7) : un parcours qui la passe suit une
+    /// image falsifiée, et s'arrête. Sans borne connue, `u64::MAX`.
+    fn objects_bound(&self) -> u64 {
+        u64::MAX
+    }
 
     /// Les noms finissant par [`REPLACE_SUFFIX`] sont-ils ici ceux des
     /// remplacements en cours, que le service tait dans les listes et
@@ -399,7 +411,8 @@ pub enum Readmission {
 /// Une poignée dérivée vivante.
 #[derive(Clone, Copy, Debug)]
 struct Derived {
-    /// Son étiquette ([`DERIVED`] et un numéro jamais redonné).
+    /// Son étiquette ([`DERIVED`] et un numéro jamais redonné, ni par ce
+    /// processus du service ni par un suivant : [`Server::allow_derive`]).
     tag: u64,
     /// L'étiquette d'où elle a été dérivée.
     parent: u64,
@@ -443,7 +456,8 @@ pub struct Server<V> {
     /// Le service sait-il faire donner une poignée par le noyau ?
     deriving: bool,
     derived: Vec<Derived>,
-    /// Dernier numéro de poignée dérivée donné.
+    /// Dernier numéro de poignée dérivée donné ; part de l'époque du
+    /// processus ([`Server::allow_derive`]).
     last_derived: u64,
     /// Étiquette à faire donner avec la réponse qui vient d'être rendue.
     given: Option<u64>,
@@ -684,8 +698,20 @@ impl<V: Volume> Server<V> {
     /// Le service sait faire donner par le noyau une poignée étiquetée et
     /// en révoquer par étiquette : les clients peuvent dériver. Sans
     /// cela, une dérivation est refusée ([`Status::Unsupported`]).
-    pub const fn allow_derive(&mut self) {
+    ///
+    /// `epoch` est l'époque de ce processus du service : les numéros des
+    /// étiquettes dérivées la suivent (ses 62 bits bas). Elle doit être
+    /// plus grande que tout numéro donné par un processus d'avant sur le
+    /// même point de réception — l'horloge monotone du démarrage, en
+    /// nanosecondes, le garantit (une dérivation prend plus d'une
+    /// nanoseconde) — car le noyau garde les poignées des clients quand le
+    /// service est relancé : une étiquette redonnée ouvrirait à l'ancien
+    /// détenteur le dossier du nouveau (constat A2 de l'audit du
+    /// 2026-12-24). Le processus du service coupe en plus, avant de
+    /// servir, toutes les poignées dérivées d'avant (`ardoise_boucle`).
+    pub const fn allow_derive(&mut self, epoch: u64) {
         self.deriving = true;
+        self.last_derived = epoch & ((DERIVED - 1) >> 1);
     }
 
     /// L'étiquette de la poignée à joindre à la réponse que [`Server::serve`]
@@ -700,6 +726,20 @@ impl<V: Volume> Server<V> {
     /// à laquelle on a renoncé, ou qui en descend), jusqu'à `None`.
     pub fn take_revoked(&mut self) -> Option<u64> {
         self.revoked.pop()
+    }
+
+    /// Le noyau a refusé de révoquer `tag` : l'étiquette sera rendue de
+    /// nouveau par [`Server::take_revoked`] (0.21.7). Au plus
+    /// [`DERIVED_MAX`] étiquettes attendent ainsi ; au-delà, la plus
+    /// ancienne est abandonnée (le service ne la connaît plus : elle ne
+    /// donne aucun droit).
+    pub fn revoke_again(&mut self, tag: u64) {
+        if !self.revoked.contains(&tag) {
+            if self.revoked.len() >= DERIVED_MAX {
+                self.revoked.remove(0);
+            }
+            self.revoked.push(tag);
+        }
     }
 
     /// Oublie la poignée dérivée `tag` (le noyau n'a pas pu la donner) et
@@ -1567,8 +1607,27 @@ impl<V: Volume> Server<V> {
                 .and_then(|s| s.open.iter().position(Option::is_none))
                 .map(|slot| (Some(index), slot))
                 .ok_or(Status::TooManyHandles),
-            None if self.sessions.len() < CLIENTS_MAX => Ok((None, 0)),
-            None => Err(Status::TooManyHandles),
+            // Sa session à lui, hors du compte commun.
+            None if self.named(caller) => Ok((None, 0)),
+            None => {
+                let common = self.sessions.iter().filter(|s| !self.named(s.caller));
+                if common.count() < CLIENTS_MAX {
+                    Ok((None, 0))
+                } else {
+                    Err(Status::TooManyHandles)
+                }
+            }
+        }
+    }
+
+    /// `caller` a-t-il un droit à son nom : un appelant admis, ou une
+    /// poignée dérivée vivante ? Ceux-là sont en nombre borné
+    /// ([`GRANTS_MAX`], [`DERIVED_MAX`]) et ont chacun leur session.
+    fn named(&self, caller: u64) -> bool {
+        if caller & DERIVED != 0 {
+            self.derived.iter().any(|derived| derived.tag == caller)
+        } else {
+            self.grants.iter().any(|(c, _)| *c == caller)
         }
     }
 
@@ -1631,7 +1690,12 @@ impl<V: Volume> Server<V> {
     fn empty_tree(&mut self, dir: u64, name: &[u8], id: u64, now: u64) -> Result<(), Status> {
         let mut stack: Vec<(u64, u64, Vec<u8>)> = alloc::vec![(id, dir, name.to_vec())];
         let mut buf = [0u8; NAME_MAX];
+        // Un dossier est empilé puis retiré, un fichier retiré : au plus
+        // deux pas par objet du volume. Au-delà, l'arbre n'en est pas un
+        // (constat A3 de l'audit du 2026-12-24).
+        let mut steps = self.volume.objects_bound().saturating_mul(2);
         while let Some((top, up, top_name)) = stack.last().cloned() {
+            steps = steps.checked_sub(1).ok_or(Status::Corrupted)?;
             match self.volume.next(top, b"", &mut buf)? {
                 None => {
                     self.volume.remove(up, &top_name, now)?;

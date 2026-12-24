@@ -193,6 +193,13 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         if self.stat(id, budget)?.domain == domain {
             return Ok(());
         }
+        // Ce que tient un dossier aux noms scellés reste dans son domaine
+        // (constat A1 de l'audit du 2026-12-24) : la lecture exige d'un
+        // tel enfant le domaine de son dossier.
+        let parent = self.stat(id, budget)?.parent;
+        if self.seat(parent, budget)?.sealed {
+            return Err(Error::CrossDomain);
+        }
         self.atomically(|w| {
             let o = w.obj_mut(id, budget)?;
             if !filled && o.node.kind == ObjectKind::Directory && o.node.size != 0 {

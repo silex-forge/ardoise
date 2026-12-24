@@ -117,6 +117,10 @@ struct Rec {
     id: u64,
     parent: u64,
     kind: ObjectKind,
+    /// Domaine du nœud, et s'il est scellé (nonce d'objet posé) : ce qu'un
+    /// dossier aux noms scellés exige de ce qu'il tient (0.21.7).
+    domain: u32,
+    sealed: bool,
     /// Désigné par une entrée de dossier.
     referenced: bool,
     /// Parcours des parents : 0 inconnu, 1 en cours, 2 atteint depuis la
@@ -408,6 +412,8 @@ fn stack_object<D: BlockDevice>(c: &mut Ctx<'_, D>, id: u64, ptr: &Pointer) -> R
         id,
         parent: node.parent,
         kind: node.kind,
+        domain: node.domain,
+        sealed: node.object_nonce.is_some(),
         referenced: false,
         state: 0,
     })?;
@@ -697,7 +703,8 @@ fn directory<D: BlockDevice>(c: &mut Ctx<'_, D>, d: &DirRec) -> Result<(), Error
     let mut blocks = 1u64;
     let mut count = 0u64;
     if let Some(root) = root {
-        let r = dir_tree(c, (&root, sealed), id, node.size, &mut count, &mut blocks);
+        let at = (id, sealed.then_some(node.domain));
+        let r = dir_tree(c, (&root, sealed), at, node.size, &mut count, &mut blocks);
         c.soft(r)?;
     }
     if count != node.size {
@@ -717,11 +724,12 @@ type DirTask = (Pointer, Vec<u8>, Option<Vec<u8>>, bool);
 fn dir_tree<D: BlockDevice>(
     c: &mut Ctx<'_, D>,
     (root, sealed): (&Pointer, bool),
-    id: u64,
+    at: (u64, Option<u32>),
     size: u64,
     count: &mut u64,
     blocks: &mut u64,
 ) -> Result<(), Error> {
+    let id = at.0;
     let mut stack: Vec<DirTask> = alloc::vec![(*root, Vec::new(), None, false)];
     while let Some((ptr, lower, upper, exact)) = stack.pop() {
         let Some(b) = c.meta(&ptr, BlockKind::DirTree, ptr.level, id)? else {
@@ -757,7 +765,7 @@ fn dir_tree<D: BlockDevice>(
                         // là (l'erreur de compte suit).
                         return Ok(());
                     }
-                    edge(c, id, e.object, e.kind);
+                    edge(c, at, e.object, e.kind);
                 }
             }
         }
@@ -766,8 +774,15 @@ fn dir_tree<D: BlockDevice>(
 }
 
 /// Entrée `dir → object` : l'objet existe, a le genre annoncé, `dir` pour
-/// parent, et n'est désigné qu'une fois.
-fn edge<D: BlockDevice>(c: &mut Ctx<'_, D>, dir: u64, object: u64, kind: ObjectKind) {
+/// parent, et n'est désigné qu'une fois. Sous un dossier aux noms scellés
+/// (`sealed` : son domaine), il est du même domaine et scellé lui aussi
+/// (0.21.7, la règle de l'exécution : `fs::vouch`).
+fn edge<D: BlockDevice>(
+    c: &mut Ctx<'_, D>,
+    (dir, sealed): (u64, Option<u32>),
+    object: u64,
+    kind: ObjectKind,
+) {
     let Some(i) = find(&c.objects, object) else {
         return c.error(corrupt(0, object)(FormatError::MissingObject));
     };
@@ -780,6 +795,9 @@ fn edge<D: BlockDevice>(c: &mut Ctx<'_, D>, dir: u64, object: u64, kind: ObjectK
         Some(FormatError::BadObjectKind)
     } else if r.parent != dir {
         Some(FormatError::BadParent)
+    } else if sealed.is_some_and(|domain| r.domain != domain || !r.sealed) {
+        r.referenced = true;
+        Some(FormatError::CipherMismatch)
     } else {
         r.referenced = true;
         None

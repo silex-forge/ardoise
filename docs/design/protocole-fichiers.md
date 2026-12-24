@@ -73,11 +73,22 @@ au-dessus, ni `..`, ni chemin absolu, ni lien, ni renommage.
   d'`init` n'a rien à quoi renoncer (`Denied`).
 - **Bornes** : 64 poignées dérivées vivantes au plus, 16 par origine (un
   appelant d'`init` et tout ce qui descend de lui) : un client ne prive
-  pas les autres ; au-delà, `Limit`. Une étiquette n'est jamais redonnée.
-- **Durée** : celle du service. Relancé, il ne connaît plus aucune poignée
-  dérivée (leur point de réception est mort avec lui) ; un client en
-  redérive par la poignée que lui donne `init`. Le service n'apprend pas
-  la mort d'un enfant : son lanceur renonce pour lui.
+  pas les autres ; au-delà, `Limit`. Une étiquette n'est jamais redonnée,
+  ni par un processus du service ni par le suivant (0.21.7) : les numéros
+  partent de l'**époque** du processus, l'horloge monotone du noyau lue à
+  son démarrage (à défaut, un mot d'aléa du processeur ; sans l'un ni
+  l'autre, personne ne dérive).
+- **Durée** : celle du processus du service. Le noyau, lui, **garde** les
+  poignées des clients quand `init` relance le service (même point de
+  réception, nouveau processus) : avant la 0.21.7, le service relancé
+  repartait de l'étiquette 1, et une poignée dérivée avant la relance
+  ouvrait le dossier qu'un autre venait de dériver (audit du 2026-12-24,
+  constat A2). Désormais le service, avant de servir, fait couper par le
+  noyau toutes les poignées dérivées d'avant (`endpoint_revoke` sur tout
+  l'espace d'étiquettes du serveur) ; si le noyau le refuse, il ne donne
+  aucune poignée dérivée et le dit au journal. Un client en redérive par
+  la poignée que lui donne `init`. Le service n'apprend pas la mort d'un
+  enfant : son lanceur renonce pour lui.
 - Un service qui ne sait pas donner de poignée (`ext4d`) refuse la
   dérivation (`Unsupported`).
 
@@ -223,8 +234,11 @@ million) ; ni l'un ni l'autre nul. Exemple :
 
 Une **poignée** désigne un objet ouvert : un nombre de 32 bits non nul,
 choisi par le service, valable pour le seul client qui l'a reçue. Au plus
-16 par client ; au plus 8 clients en tiennent à la fois (un client qui a
-tout fermé ne compte plus). Une poignée fermée ne revaut jamais. Elle suit
+16 par client. Chaque appelant admis par son nom et chaque poignée dérivée
+vivante a sa session à lui (0.21.7 : auparavant huit sessions pour tous,
+qu'une seule application pouvait occuper par ses poignées dérivées) ; les
+appelants servis par le droit commun d'un volume en clair, sans droit à
+leur nom, en partagent 8 (un client qui a tout fermé ne compte plus). Une poignée fermée ne revaut jamais. Elle suit
 son objet s'il est renommé ; s'il est supprimé, elle rend `NotFound`. Un
 service relancé ne connaît aucune poignée d'avant (`BadHandle`) : le client
 rouvre.
@@ -408,7 +422,7 @@ précéder la création si l'horloge a reculé. Pas de date d'accès.
 | 10 | `QuotaExceeded` | quota du domaine dépassé : octets ou fichiers (0.18.0 : celui du client, § 2.2.1) |
 | 11 | `ReadOnly` | volume en lecture seule |
 | 12 | `TooLarge` | au-delà des limites du format ou de 64 bits |
-| 13 | `TooManyHandles` | 16 poignées déjà tenues, ou 8 clients en tiennent |
+| 13 | `TooManyHandles` | 16 poignées déjà tenues, ou (appelant sans droit à son nom) 8 clients en tiennent |
 | 14 | `Denied` | pas de droit, droit en lecture seule, poignée ouverte en lecture |
 | 15 | `Corrupted` | volume abîmé à cet endroit |
 | 16 | `Io` | le périphérique a échoué |

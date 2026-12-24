@@ -101,6 +101,12 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
     fn adopt_tree(&mut self, top: u64, id: u32, now: u64) -> Result<(), Status> {
         self.mutate(now, |fs, budget| fs.move_to_domain(top, id, budget))?;
         let mut stack: Vec<(u64, Vec<u8>)> = alloc::vec![(top, Vec::new())];
+        // Un objet n'a qu'un parent (le cœur le vérifie à chaque entrée
+        // lue) et, sur un volume sain, qu'un nom : la reprise ne passe pas
+        // par plus d'entrées qu'il n'y a d'objets. Sur une image où un
+        // sous-dossier porte deux noms à chaque niveau, le travail
+        // doublerait à chaque niveau (constat A3 de l'audit du 2026-12-24).
+        let mut steps = self.fs.objects_bound();
         while let Some((dir, after)) = stack.pop() {
             let after = (!after.is_empty()).then_some(after);
             let page = self
@@ -112,6 +118,7 @@ impl<D: BlockDeviceMut> ArdoiseVolume<D> {
             };
             stack.push((dir, last.name.clone()));
             for entry in page {
+                steps = steps.checked_sub(1).ok_or(Status::Corrupted)?;
                 self.mutate(now, |fs, budget| {
                     fs.move_to_domain(entry.object, id, budget)
                 })?;
@@ -184,6 +191,10 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
 
     fn sweeps_replacements(&self) -> bool {
         true
+    }
+
+    fn objects_bound(&self) -> u64 {
+        self.fs.objects_bound()
     }
 
     fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<(u64, Kind), Status> {

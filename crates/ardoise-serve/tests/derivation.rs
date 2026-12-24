@@ -24,7 +24,7 @@ use gres_essai::Rng;
 /// fabriquées (le service sait les donner).
 fn derivable() -> Shared {
     let server = world();
-    server.borrow_mut().allow_derive();
+    server.borrow_mut().allow_derive(0);
     server
 }
 
@@ -193,26 +193,27 @@ fn releasing_revokes_the_handle_and_what_descends_from_it() {
     assert!(![a, b, c, other].contains(&again));
 }
 
+/// Chaque poignée dérivée vivante a sa session (0.21.7, constat A4 de
+/// l'audit du 2026-12-24) : plus de détenteurs que `CLIENTS_MAX` ouvrent
+/// tous, et y renoncer ferme ce que la poignée tenait.
 #[test]
-fn releasing_frees_the_places_its_open_handles_took() {
+fn every_live_derived_handle_has_its_own_session() {
     let server = derivable();
     let mut one = client(&server, 1);
-    // Autant de clients qui tiennent une poignée que le service en admet.
     let mut holders = Vec::new();
-    for _ in 0..CLIENTS_MAX {
+    for _ in 0..=CLIENTS_MAX {
         let tag = derive(&mut one, b"", false);
         let mut c = client(&server, tag);
-        c.open(b"lisezmoi.txt", OpenFlags::READ).unwrap();
-        holders.push(c);
+        let h = c.open(b"lisezmoi.txt", OpenFlags::READ).unwrap().handle;
+        holders.push((c, h));
     }
-    let tag = derive(&mut one, b"", false);
-    let mut late = client(&server, tag);
-    refused(
-        late.open(b"lisezmoi.txt", OpenFlags::READ),
-        Status::TooManyHandles,
-    );
-    holders[0].release().unwrap();
-    late.open(b"lisezmoi.txt", OpenFlags::READ).unwrap();
+    let (first, h) = &mut holders[0];
+    first.release().unwrap();
+    refused(first.stat(*h), Status::Denied);
+    refused(first.open(b"lisezmoi.txt", OpenFlags::READ), Status::Denied);
+    // Les autres tiennent toujours les leurs.
+    let (last, h) = &mut holders[CLIENTS_MAX];
+    assert!(last.stat(*h).is_ok());
 }
 
 #[test]

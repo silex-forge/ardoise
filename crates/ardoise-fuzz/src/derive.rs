@@ -81,7 +81,7 @@ fn world() -> Served {
     let mut server = Server::new(ArdoiseVolume::new(writer));
     server.grant(1, b"home", true).expect("home");
     server.grant(2, b"autre", true).expect("autre");
-    server.allow_derive();
+    server.allow_derive(0);
     server
 }
 

@@ -810,6 +810,15 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         &self.fs
     }
 
+    /// Une borne du nombre d'objets du volume, créations en attente
+    /// comprises (0.21.7) : tout identifiant est sous le prochain à donner,
+    /// et chaque objet tient au moins un bloc. Un parcours d'arbre qui
+    /// passe par plus d'entrées suit une image falsifiée (un objet à
+    /// plusieurs noms) : à lui de s'arrêter.
+    pub fn objects_bound(&self) -> u64 {
+        self.next_object.min(self.fs.sb.total_blocks)
+    }
+
     /// Rend le périphérique ; les modifications en attente sont perdues.
     pub fn into_device(self) -> D {
         self.fs.into_device()
@@ -1102,6 +1111,12 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     ) -> Result<T, Error> {
         let clock = self.clock;
         let limit = (self.opts.max_pending / BLOCK_SIZE_U64).max(64);
+        // Rien ne s'écrit dans un objet dont le chiffrement contredit son
+        // domaine (constat A1) : le contenu d'un fichier, les noms d'un
+        // dossier partiraient en clair.
+        let node = &self.obj_mut(id, budget)?.node;
+        let agrees = (node.domain, node.object_nonce.is_some(), node.kind);
+        self.cipher_agrees_with(id, agrees)?;
         let before = measure(self.obj_mut(id, budget)?);
         let mut o = self.dirty.remove(&id).ok_or(Error::NotFound)?;
         let r = (|| {
@@ -1347,6 +1362,16 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                     return Err(Error::InvalidMove);
                 }
                 cur = self.stat(cur, budget)?.parent;
+            }
+        }
+        // Sous des noms scellés, rien n'entre qui ne soit scellé et du
+        // même domaine (constat A1) : un dossier aux noms clairs, ou rangé
+        // dans un autre domaine, y serait refusé à la lecture.
+        let under = self.seat(to.0, budget)?;
+        if under.sealed {
+            let moved = self.seat(id, budget)?;
+            if !moved.sealed || moved.domain != under.domain {
+                return Err(Error::CrossDomain);
             }
         }
         let target_entry = self.find_stored(to.0, to.1, budget)?;

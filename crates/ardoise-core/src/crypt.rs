@@ -161,6 +161,12 @@ impl Keyring {
         Ok(())
     }
 
+    /// Le trousseau tient-il la clé du domaine `index` (un domaine qui
+    /// chiffre) ?
+    pub(crate) fn has_domain(&self, index: u32) -> bool {
+        self.domains.contains_key(&index)
+    }
+
     /// Clé du fichier de nonce `nonce` dans le domaine `index` ;
     /// [`Error::Locked`] si le domaine n'a pas de clé.
     fn file_key(&self, index: u32, nonce: &[u8; OBJECT_NONCE_LEN]) -> Result<Key32, Error> {

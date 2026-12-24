@@ -39,7 +39,7 @@ const SPEC: &[(&str, &[u8])] = &[
 /// Admet la table, range les comptes, valide.
 fn open(server: &Shared, table: &[u8]) -> Vec<Result<Account, Status>> {
     let mut s = server.borrow_mut();
-    s.allow_derive();
+    s.allow_derive(0);
     let table = parse_table(table).unwrap();
     for admission in &table {
         s.admit(admission, 5).unwrap();

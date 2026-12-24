@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod chiffre;
+pub mod forge;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

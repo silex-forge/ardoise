@@ -113,6 +113,67 @@ pub(crate) fn public_id(id: u64) -> Result<(), Error> {
     }
 }
 
+/// Ce qu'une entrée de dossier doit retrouver dans le nœud de l'objet
+/// qu'elle désigne (0.21.7, audit du 2026-12-24) : son genre, son parent,
+/// son domaine, et s'il est scellé (nonce d'objet posé).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seat {
+    pub(crate) kind: ObjectKind,
+    pub(crate) parent: u64,
+    pub(crate) domain: u32,
+    pub(crate) sealed: bool,
+}
+
+impl Seat {
+    pub(crate) const fn of(node: &ObjectNode) -> Self {
+        Self {
+            kind: node.kind,
+            parent: node.parent,
+            domain: node.domain,
+            sealed: node.object_nonce.is_some(),
+        }
+    }
+}
+
+/// L'entrée `entry` du dossier `dir` (de place `at`) désigne-t-elle bien
+/// l'objet de place `child` ?
+///
+/// - Le genre est celui de l'entrée, et le parent est ce dossier : un objet
+///   n'a qu'un parent, donc ce qu'on atteint depuis la racine est un arbre
+///   — ni cycle ni objet à deux noms ne se parcourt (constat A3).
+/// - Sous un dossier aux noms scellés, l'objet est du même domaine et
+///   scellé lui aussi (constat A1). Les noms scellés ne se forgent pas sans
+///   la clé, mais le nœud de l'enfant n'est gardé que par des sommes :
+///   sans cette règle, qui écrit le disque éteint retire le nonce d'un
+///   fichier (contenu de son choix, lu sans refus, puis réécrit en clair),
+///   le range au domaine système, ou rend clairs les noms d'un
+///   sous-dossier. L'interface ne fabrique jamais cet état : un fichier ne
+///   change pas de domaine chiffré, un dossier créé sous des noms scellés
+///   naît scellé, et ni [`crate::FsWriter::move_to_domain`] ni
+///   [`crate::FsWriter::rename`] n'y font entrer autre chose.
+pub(crate) fn vouch(dir: u64, at: Seat, entry: &DirEntry, child: Seat) -> Result<(), Error> {
+    let bad = corrupt(0, entry.object);
+    if child.kind != entry.kind {
+        return Err(bad(FormatError::BadObjectKind));
+    }
+    if child.parent != dir {
+        return Err(bad(FormatError::BadParent));
+    }
+    if at.sealed && (child.domain != at.domain || !child.sealed) {
+        return Err(bad(FormatError::CipherMismatch));
+    }
+    Ok(())
+}
+
+/// Une entrée qui désigne un objet absent de la table : corruption, pas
+/// « introuvable » (le nom, lui, existe).
+pub(crate) fn missing(object: u64) -> impl Fn(Error) -> Error {
+    move |e| match e {
+        Error::NotFound => corrupt(0, object)(FormatError::MissingObject),
+        other => other,
+    }
+}
+
 impl<D: BlockDevice> Filesystem<D> {
     /// Monte le volume : lit les primaires (blocs 0 et 1), puis les miroirs
     /// aux deux derniers blocs du volume que chaque primaire valide annonce
@@ -467,6 +528,20 @@ impl<D: BlockDevice> Filesystem<D> {
             return Ok(0);
         };
         let end = offset.saturating_add(len as u64);
+        // Un fichier en clair dans un domaine dont le trousseau tient la
+        // clé : falsifié hors ligne (constat A1), rien n'en est rendu.
+        // Verrouillé, le lecteur seul ne connaît pas les domaines : la
+        // règle complète est celle de l'écrivain, qui tient leur table.
+        if node.kind == ObjectKind::File
+            && node.id >= FIRST_USER_OBJECT
+            && node.object_nonce.is_none()
+            && self
+                .keys
+                .as_ref()
+                .is_some_and(|k| k.has_domain(node.domain))
+        {
+            return Err(corrupt(0, node.id)(FormatError::CipherMismatch));
+        }
         // Scellé et sans clé : refusé avant toute lecture, quel que soit
         // le rangement (liste ou arbre).
         if node.object_nonce.is_some() && len > 0 {
@@ -788,7 +863,25 @@ impl<D: BlockDevice> Filesystem<D> {
             })?,
             None => self.lookup_raw(&node, name, budget)?,
         };
-        found.map(|e| (e.object, e.kind)).ok_or(Error::NotFound)
+        let found = found.ok_or(Error::NotFound)?;
+        self.vouch(&node, core::slice::from_ref(&found), budget)?;
+        Ok((found.object, found.kind))
+    }
+
+    /// Vérifie chaque entrée de `entries`, lues du dossier `dir`, contre
+    /// le nœud de l'objet qu'elle désigne : voir [`vouch`].
+    pub(crate) fn vouch(
+        &self,
+        dir: &ObjectNode,
+        entries: &[DirEntry],
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        let at = Seat::of(dir);
+        for e in entries {
+            let child = self.node(e.object, budget).map_err(missing(e.object))?;
+            vouch(dir.id, at, e, Seat::of(&child))?;
+        }
+        Ok(())
     }
 
     /// Entrées du dossier `dir` dont le nom suit `after` (toutes si `None`),
@@ -807,12 +900,14 @@ impl<D: BlockDevice> Filesystem<D> {
             validate_name(a).map_err(|_| Error::InvalidName)?;
         }
         let node = self.node(dir, budget)?;
-        match self.names_of(&node)? {
+        let list = match self.names_of(&node)? {
             Some(names) => crate::noms::list(&names, after, max, |a, m| {
                 self.list_raw(&node, Some(a), m, budget)
             }),
             None => crate::noms::clear(dir, self.list_raw(&node, after, max, budget)?),
-        }
+        }?;
+        self.vouch(&node, &list, budget)?;
+        Ok(list)
     }
 
     /// La clé des noms du dossier `node` s'ils sont chiffrés ;

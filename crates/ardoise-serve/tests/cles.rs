@@ -61,7 +61,7 @@ fn serve(device: MemDevice, seed: u64) -> Shared {
 fn admit(server: &Shared) {
     let table = parse_table(TABLE).unwrap();
     let mut s = server.borrow_mut();
-    s.allow_derive();
+    s.allow_derive(0);
     for admission in &table {
         s.admit(admission, 5).unwrap();
     }

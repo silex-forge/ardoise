@@ -48,7 +48,7 @@ fn admitted_on(spec: &[(&str, &[u8])]) -> Shared {
     let server = volume(spec, 1024, WriteOptions::default());
     {
         let mut s = server.borrow_mut();
-        s.allow_derive();
+        s.allow_derive(0);
         let table = parse_table(TABLE).unwrap();
         for admission in &table {
             s.admit(admission, 5).unwrap();
@@ -395,7 +395,7 @@ fn without_kernel_handles_or_a_table_there_is_no_private_folder() {
     refused(client(&server, BUREAU).private(true), Status::Unsupported);
     // L'ancienne façon (`home` à tout appelant) : aucun dossier privé.
     let server = volume(BEFORE, 1024, WriteOptions::default());
-    server.borrow_mut().allow_derive();
+    server.borrow_mut().allow_derive(0);
     server.borrow_mut().grant_others(b"home", true).unwrap();
     refused(client(&server, BUREAU).private(true), Status::Denied);
 }
@@ -623,7 +623,7 @@ fn a_link_never_leads_into_a_private_folder() {
         server.borrow_mut().admit(admission, 5).unwrap();
     }
     server.borrow_mut().account(&table, 5);
-    server.borrow_mut().allow_derive();
+    server.borrow_mut().allow_derive(0);
     let mut out = [0; DATA_MAX];
     let mut ask = |words: Words, data: &[u8]| {
         server

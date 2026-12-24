@@ -37,6 +37,45 @@ contenu des fichiers d'un domaine chiffré, ni la phrase, ni la clé ; il ne
 peut pas y glisser un contenu de son choix sans que la lecture le refuse.**
 Il voit toujours la forme du volume (§7).
 
+**Ce que cette phrase exige du moteur (0.21.7, audit du 2026-12-24, constat
+A1).** Les étendues et les noms scellés ne se forgent pas sans la clé, mais
+le **nœud** d'un objet (drapeau « chiffré », nonce, domaine, parent) n'est
+gardé que par des sommes CRC32C, que n'importe qui recalcule. Jusqu'à la
+0.21.6, qui écrivait le disque éteint pouvait retirer le drapeau et le nonce
+d'un fichier chiffré et y poser un contenu en ligne de son choix : la
+lecture le rendait sans refus, et la réécriture suivante partait **en
+clair**. La règle « un fichier est scellé si et seulement si son domaine
+chiffre » n'existait que dans `check`, que le service ne lance pas. Elle
+est maintenant appliquée à l'exécution, par trois contrôles :
+
+1. **à chaque entrée de dossier suivie** (recherche d'un nom, listage) : le
+   nœud désigné a le genre de l'entrée et ce dossier pour parent ; sous un
+   dossier aux noms scellés, il est du **même domaine** et **scellé** lui
+   aussi (fichier : contenu ; dossier : noms). Refus : `Corrupted`
+   (`CipherMismatch`, `BadParent`, `BadObjectKind`) ;
+2. **à chaque lecture ou modification d'un contenu** par l'écrivain, qui
+   tient la table des domaines : fichier scellé si et seulement si son
+   domaine chiffre, dossier aux noms scellés seulement dans un domaine qui
+   chiffre. Le lecteur seul (`Filesystem`) applique la même règle aux
+   domaines dont il tient la clé ;
+3. **par construction** : un objet tenu par un dossier aux noms scellés ne
+   change plus de domaine (`CrossDomain`), et rien n'entre par renommage
+   sous un tel dossier qui ne soit scellé et de son domaine.
+
+Le service ne donne de droit que sur des dossiers scellés d'un domaine
+chiffré (0.21.4) : tout ce qu'un client atteint passe donc par la règle 1.
+`check` applique les mêmes règles.
+
+Ce qui reste vrai et n'est pas couvert : le nœud n'est toujours pas
+authentifié. Qui écrit le disque éteint peut **retirer** un fichier ou un
+dossier, remettre une **version ancienne** (§4.3), ou rendre un dossier
+illisible (toute entrée refusée fait refuser le listage entier : le défaut
+se voit, il ne se contourne pas). Un dossier aux noms clairs d'un domaine
+chiffré (entré plein dans le domaine, ou d'un volume 0.19/0.20) n'exige
+rien de ce qu'il tient au-delà de la règle 2 ; le service n'y donne aucun
+droit. Lier le drapeau de l'enfant dans les données associées du nom scellé
+fermerait aussi ce cas : c'est un changement de format, non fait ici.
+
 ## 2. Trois variantes
 
 ### A — Volume entier, sous Ardoise (couche bloc)

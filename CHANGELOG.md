@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.21.7 — 2026-12-24 · « Ce que l'audit a trouvé de grave »
+
+Les quatre constats graves de l'audit de sécurité indépendant du 2026-12-24 (fait par lecture seule), chacun rejoué par un essai avant d'être corrigé. **Sujet sensible** (chiffrement, données hostiles, droits) : à relire avant publication. Ni le format du volume ni le protocole de fichiers ne changent : un volume 0.21.x se monte tel quel. Deux choses changent pour qui appelle les bibliothèques : `Server::allow_derive` prend l'époque du processus, et un volume qui enfreint les règles ci-dessous (aucun n'est fabriqué par le service) est refusé là où il était lu.
+
+- **A1 — vrai. Un fichier chiffré repassé « en clair » hors ligne était lu sans refus, puis réécrit en clair.**
+  - Rejoué (`crates/ardoise-core/tests/hostile.rs`, image falsifiée par `tests/common/forge.rs` : nœud réécrit, sommes CRC32C recalculées jusqu'au superbloc) : sur la 0.21.6, la recherche du nom rend le fichier falsifié, et ce qu'on y écrit ensuite se retrouve en clair dans l'image.
+  - Corrigé dans le moteur, pas dans `check` seul : chaque entrée de dossier suivie (recherche, listage, lecteur et écrivain) est confrontée au nœud qu'elle désigne — même genre, ce dossier pour parent, et, sous un dossier aux noms scellés, même domaine et scellé lui aussi ; l'écrivain refuse de lire ou de modifier un objet dont le chiffrement contredit son domaine (`Corrupted`, `CipherMismatch`) ; le lecteur seul fait de même pour les domaines dont il tient la clé.
+  - Les deux variantes de l'audit (fichier rangé au domaine système, nonce d'un sous-dossier retiré) sont rejouées et refusées par le nom.
+  - Pour que la règle ne refuse jamais un volume sain : un objet tenu par un dossier aux noms scellés ne change plus de domaine, et rien n'entre par renommage sous un tel dossier qui ne soit scellé et de son domaine (`CrossDomain`). `check` applique la même règle.
+  - **Ce qui n'est pas couvert**, dit dans la note du chiffrement (§1) : le nœud n'est toujours pas authentifié (retrait, version ancienne, dossier rendu illisible restent possibles à qui écrit le disque éteint) ; un dossier aux noms clairs d'un domaine chiffré, sur lequel le service ne donne aucun droit, n'exige rien de plus de ce qu'il tient.
+- **A2 — vrai côté Ardoise ; côté noyau, lu et non rejoué. Après une relance d'`ardoised`, une vieille poignée dérivée ouvrait le dossier d'un autre.**
+  - Rejoué sur l'hôte (`crates/ardoise-serve/tests/audit.rs`) : deux `Server` successifs donnaient tous deux l'étiquette `DERIVED|1`.
+  - `Server::allow_derive(époque)` : les numéros d'étiquette partent de l'époque du processus. `ardoise-boucle` prend l'horloge monotone du noyau (à défaut un mot d'aléa du processeur ; sans l'un ni l'autre, personne ne dérive).
+  - Avant de servir, la boucle fait couper par le noyau toutes les poignées dérivées d'avant : `endpoint_revoke(point de réception, SERVER_TAG, SERVER_TAG)`, que `RECEIVE` permet. Refusé : aucune poignée dérivée n'est donnée, et c'est dit au journal.
+  - **Non prouvé** : aucun scénario QEMU ne tue `ardoised` avec une poignée dérivée gardée par un témoin ; l'effet de la révocation au démarrage n'a été vu que par la construction et les scénarios existants. Ce qui reste à faire hors d'Ardoise est écrit pour le coordinateur (noyau : sort des poignées à étiquette de serveur à la mort du détenteur de `RECEIVE` ; `init` : révoquer à la relance).
+- **A3 — vrai. Un dossier qui se contient faisait tourner sans fin les parcours du service.**
+  - Rejoué sur la 0.21.6 avec un disque qui refuse au-delà de 20 000 lectures : le listage de `home` à côté d'un reste `.~sfs-1` qui se contient, et le compte de `home` au démarrage, vont tous deux jusqu'à la limite.
+  - Corrigé par la règle du parent ci-dessus (un objet n'a qu'un parent : ce qu'on atteint depuis la racine est un arbre), plus une borne de pas : la reprise d'un arbre (`adopt_tree`) ne passe pas par plus d'entrées qu'il n'y a d'objets (`FsWriter::objects_bound`), le vidage (`empty_tree`) par plus de deux pas par objet. Un sous-dossier à deux noms sur douze niveaux (4 096 chemins) est refusé (`Corrupted`) au lieu d'être parcouru.
+  - Le listage tait le reste falsifié et rend les autres entrées.
+- **A4 — vrai. Une seule application occupait les 8 sessions.**
+  - Rejoué : seize poignées dérivées ouvertes par une origine, tout autre client recevait `TooManyHandles`.
+  - Chaque appelant admis par son nom et chaque poignée dérivée vivante a sa session (bornées par `GRANTS_MAX` et `DERIVED_MAX`) ; seuls les appelants du droit commun d'un volume en clair partagent encore `CLIENTS_MAX` sessions.
+- **A10 (moyen), au passage — ne se reproduit pas à la révision épinglée de Basalte** : `basalte_sys::endpoint_revoke` (`b77e720`, `user/sys/src/lib.rs`) reprend de lui-même les appels bornés jusqu'à la fin. Une révocation que le noyau refuse n'est plus tue : l'étiquette est représentée après la demande suivante (`Server::revoke_again`).
+- **Vérifié** : sur la seconde machine (Debian 13), suite entière de l'espace de travail ; le détail de la porte est au journal de la version.
+
 ## 0.21.6 — 2026-12-23 · « Verrouillé, rien ne reste en mémoire »
 
 Question de la relecture de Silex 0.46.0, qui ajoute « Verrouiller maintenant » au bureau.

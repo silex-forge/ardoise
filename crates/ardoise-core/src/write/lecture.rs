@@ -3,11 +3,13 @@
 
 use alloc::vec::Vec;
 
-use ardoise_format::{DirEntry, OBJ_ROOT, ObjectKind, ObjectNode, validate_name};
+use ardoise_format::{
+    DirEntry, FIRST_USER_OBJECT, FormatError, OBJ_ROOT, ObjectKind, ObjectNode, validate_name,
+};
 
 use super::{Body, FsWriter, Obj, measure, read_exts, read_leaf};
 use crate::crypt::NameKey;
-use crate::fs::public_id;
+use crate::fs::{Seat, corrupt, missing, public_id, vouch};
 use crate::{BlockDevice, Budget, Error, MAX_LIST, MAX_PATH_LEN, Stat};
 
 impl<D: BlockDevice> FsWriter<D> {
@@ -69,7 +71,7 @@ impl<D: BlockDevice> FsWriter<D> {
         if let Some(a) = after {
             validate_name(a).map_err(|_| Error::InvalidName)?;
         }
-        match self.dir_names(dir, budget)? {
+        let list = match self.dir_names(dir, budget)? {
             Some(names) => crate::noms::list(&names, after, max, |a, m| {
                 self.list_from(dir, a, false, m, budget)
             }),
@@ -77,7 +79,68 @@ impl<D: BlockDevice> FsWriter<D> {
                 dir,
                 self.list_from(dir, after.unwrap_or(&[]), false, max, budget)?,
             ),
+        }?;
+        self.vouch(dir, &list, budget)?;
+        Ok(list)
+    }
+
+    /// La place de l'objet `id`, modifications en attente comprises.
+    pub(crate) fn seat(&self, id: u64, budget: &mut Budget) -> Result<Seat, Error> {
+        public_id(id)?;
+        match self.dirty.get(&id) {
+            Some(o) if o.removed => Err(Error::NotFound),
+            Some(o) => Ok(Seat::of(&o.node)),
+            None => Ok(Seat::of(&self.fs.node_any(id, budget)?)),
         }
+    }
+
+    /// Vérifie chaque entrée de `entries`, lues du dossier `dir`, contre
+    /// le nœud de l'objet qu'elle désigne : voir [`vouch`].
+    fn vouch(&self, dir: u64, entries: &[DirEntry], budget: &mut Budget) -> Result<(), Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let at = self.seat(dir, budget)?;
+        for e in entries {
+            let child = self.seat(e.object, budget).map_err(missing(e.object))?;
+            vouch(dir, at, e, child)?;
+        }
+        Ok(())
+    }
+
+    /// Le nœud `node` est chiffré comme son domaine le veut (la règle de
+    /// la vérification complète, appliquée à l'exécution : constat A1 de
+    /// l'audit du 2026-12-24) : un fichier est scellé si et seulement si
+    /// son domaine chiffre ; un dossier n'a de noms scellés que dans un
+    /// domaine qui chiffre. Sinon, le nœud a été réécrit hors ligne : rien
+    /// n'en est lu, rien n'y est écrit (le contenu partirait en clair).
+    pub(crate) fn cipher_agrees(&self, node: &ObjectNode) -> Result<(), Error> {
+        self.cipher_agrees_with(
+            node.id,
+            (node.domain, node.object_nonce.is_some(), node.kind),
+        )
+    }
+
+    /// [`Self::cipher_agrees`] sur les seuls champs qui comptent.
+    pub(crate) fn cipher_agrees_with(
+        &self,
+        id: u64,
+        (domain, sealed, kind): (u32, bool, ObjectKind),
+    ) -> Result<(), Error> {
+        let domain = usize::try_from(domain)
+            .ok()
+            .and_then(|i| self.domains.get(i))
+            .is_some_and(ardoise_format::Domain::encrypted);
+        let file = kind == ObjectKind::File && id >= FIRST_USER_OBJECT;
+        let bad = if file {
+            sealed != domain
+        } else {
+            sealed && !domain
+        };
+        if bad {
+            return Err(corrupt(0, id)(FormatError::CipherMismatch));
+        }
+        Ok(())
     }
 
     /// L'entrée stockée du nom clair `name` dans `dir`, s'il y est.
@@ -88,15 +151,19 @@ impl<D: BlockDevice> FsWriter<D> {
         budget: &mut Budget,
     ) -> Result<Option<DirEntry>, Error> {
         validate_name(name).map_err(|_| Error::InvalidName)?;
-        match self.dir_names(dir, budget)? {
+        let found = match self.dir_names(dir, budget)? {
             Some(names) => crate::noms::find(&names, name, |a, m| {
                 self.list_from(dir, a, false, m, budget)
-            }),
-            None => Ok(self
+            })?,
+            None => self
                 .list_from(dir, name, true, 1, budget)?
                 .into_iter()
-                .find(|e| e.name == name)),
+                .find(|e| e.name == name),
+        };
+        if let Some(e) = &found {
+            self.vouch(dir, core::slice::from_ref(e), budget)?;
         }
+        Ok(found)
     }
 
     /// Le nœud du dossier `dir`, modifications en attente comprises.
@@ -193,8 +260,16 @@ impl<D: BlockDevice> FsWriter<D> {
                 ..
             }) => (node, f),
             Some(o) if o.node.kind != ObjectKind::File => return Err(Error::NotAFile),
-            _ => return self.fs.read_at(id, offset, buf, budget),
+            _ => {
+                let node = self.fs.node(id, budget)?;
+                if node.kind != ObjectKind::File {
+                    return Err(Error::NotAFile);
+                }
+                self.cipher_agrees(&node)?;
+                return self.fs.read_content(&node, offset, buf, budget);
+            }
         };
+        self.cipher_agrees(node)?;
         let avail = usize::try_from(node.size.saturating_sub(offset)).unwrap_or(usize::MAX);
         let len = avail.min(buf.len());
         let out = buf.get_mut(..len).ok_or(Error::TooLarge)?;

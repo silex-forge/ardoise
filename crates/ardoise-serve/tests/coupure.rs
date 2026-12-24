@@ -120,7 +120,7 @@ fn admit<D: BlockDeviceMut>(server: &Shared<D>) -> usize {
 /// avant de répondre).
 fn admit_server<D: BlockDeviceMut>(s: &mut Server<ArdoiseVolume<D>>) -> usize {
     let table = parse_table(TABLE).unwrap();
-    s.allow_derive();
+    s.allow_derive(0);
     for admission in &table {
         s.admit(admission, 1_000)
             .unwrap_or_else(|e| panic!("{e:?} : ardoised s'arrêterait (private folder refused)"));
@@ -990,7 +990,7 @@ fn fresh_encrypted() -> MemDevice {
 /// clients admis (dossiers créés), sans comptes ni validation.
 fn half_admitted<D: BlockDeviceMut>(s: &mut Server<ArdoiseVolume<D>>, which: &[usize]) {
     let table = parse_table(TABLE).unwrap();
-    s.allow_derive();
+    s.allow_derive(0);
     for &k in which {
         s.admit(&table[k], 1_000).unwrap();
     }
