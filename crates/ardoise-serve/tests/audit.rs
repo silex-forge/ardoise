@@ -281,6 +281,10 @@ fn accounting_a_tree_with_twice_named_directories_is_bounded() {
 /// reste refusée, par la borne des pas cette fois, sans épuiser les
 /// lectures.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "des milliers de pas jusqu'à la borne : 236 s mesurées sous Miri, trop près du plafond"
+)]
 fn the_memory_of_an_adoption_is_bounded_and_the_step_bound_still_holds() {
     let quota = Quota {
         bytes: 1 << 20,
