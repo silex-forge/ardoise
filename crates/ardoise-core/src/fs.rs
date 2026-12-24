@@ -264,7 +264,11 @@ impl<D: BlockDevice> Filesystem<D> {
 
     /// La table des domaines, vérifiée.
     pub(crate) fn load_domains(&self) -> Result<Vec<Domain>, Error> {
-        let budget = &mut Budget::new(8192);
+        self.load_domains_within(&mut Budget::new(8192))
+    }
+
+    /// [`Self::load_domains`], lectures débitées de `budget`.
+    pub(crate) fn load_domains_within(&self, budget: &mut Budget) -> Result<Vec<Domain>, Error> {
         let node = self.node_any(OBJ_DOMAINS, budget)?;
         let bad = corrupt(0, OBJ_DOMAINS);
         // Borne vérifiée avant d'allouer : 32 768 domaines de 128 octets.
@@ -540,9 +544,16 @@ impl<D: BlockDevice> Filesystem<D> {
         {
             let encrypts = match &self.keys {
                 Some(k) => k.has_domain(node.domain),
+                // Table illisible ou budget épuisé : l'erreur, jamais le
+                // contenu.
                 None => usize::try_from(node.domain)
                     .ok()
-                    .and_then(|i| self.load_domains().ok()?.get(i).copied())
+                    .and_then(|i| {
+                        self.load_domains_within(budget)
+                            .map(|l| l.get(i).copied())
+                            .transpose()
+                    })
+                    .transpose()?
                     .is_some_and(|d| d.encrypted()),
             };
             if encrypts {
