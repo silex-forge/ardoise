@@ -324,13 +324,13 @@ dependencies = [
 
 [[package]]
 name = "gres-crc32"
-version = "0.5.0"
-source = "git+https://github.com/silex-forge/gres?rev=b50220c4b9cc7c213e6d5a06946e8f7fd68ab227#b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
+version = "0.7.0"
+source = "git+https://github.com/silex-forge/gres?rev=bd5691a558e71d79c04dbf1e0016721d9c42348e#bd5691a558e71d79c04dbf1e0016721d9c42348e"
 
 [[package]]
 name = "gres-gpt"
-version = "0.5.0"
-source = "git+https://github.com/silex-forge/gres?rev=b50220c4b9cc7c213e6d5a06946e8f7fd68ab227#b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
+version = "0.7.0"
+source = "git+https://github.com/silex-forge/gres?rev=bd5691a558e71d79c04dbf1e0016721d9c42348e#bd5691a558e71d79c04dbf1e0016721d9c42348e"
 dependencies = [
  "gres-crc32",
  "gres-secu",
@@ -338,8 +338,8 @@ dependencies = [
 
 [[package]]
 name = "gres-secu"
-version = "0.5.0"
-source = "git+https://github.com/silex-forge/gres?rev=b50220c4b9cc7c213e6d5a06946e8f7fd68ab227#b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
+version = "0.7.0"
+source = "git+https://github.com/silex-forge/gres?rev=bd5691a558e71d79c04dbf1e0016721d9c42348e#bd5691a558e71d79c04dbf1e0016721d9c42348e"
 
 [[package]]
 name = "hkdf"

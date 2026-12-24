@@ -24,7 +24,7 @@ members = [
     "crates/ardoise-sim",
 ]
 
-# Grès 0.5.0 : les briques communes de Silex, à une version publiée,
+# Grès 0.7.0 : les briques communes de Silex, à une version publiée,
 # épinglée par le SHA complet de son commit (jamais par étiquette : deux
 # formes de la même source font lier deux copies à l'assemblage). Chaque
 # épinglage git est déclaré dans `dependances.toml` (scripts/dependances.sh).
@@ -33,9 +33,9 @@ members = [
 # ses familles `aead`, `kdf`, `password` et `random` seulement.
 [workspace.dependencies]
 onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "a7dd424de2c1ac3245f231a42db2684dde78e072", default-features = false, features = ["aead", "kdf", "password", "random"] }
-gres-crc32 = { git = "https://github.com/silex-forge/gres", rev = "b50220c4b9cc7c213e6d5a06946e8f7fd68ab227" }
-gres-essai = { git = "https://github.com/silex-forge/gres", rev = "b50220c4b9cc7c213e6d5a06946e8f7fd68ab227" }
-gres-gpt = { git = "https://github.com/silex-forge/gres", rev = "b50220c4b9cc7c213e6d5a06946e8f7fd68ab227" }
+gres-crc32 = { git = "https://github.com/silex-forge/gres", rev = "bd5691a558e71d79c04dbf1e0016721d9c42348e" }
+gres-essai = { git = "https://github.com/silex-forge/gres", rev = "bd5691a558e71d79c04dbf1e0016721d9c42348e" }
+gres-gpt = { git = "https://github.com/silex-forge/gres", rev = "bd5691a558e71d79c04dbf1e0016721d9c42348e" }
 
 [workspace.package]
 version = "0.22.0"

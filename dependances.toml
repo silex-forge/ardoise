@@ -16,8 +16,8 @@ chemins = ["Cargo.toml"]
 [[dependance]]
 nom = "gres"
 url = "https://github.com/silex-forge/gres"
-sha = "b50220c4b9cc7c213e6d5a06946e8f7fd68ab227"
-version = "0.5.0"
+sha = "bd5691a558e71d79c04dbf1e0016721d9c42348e"
+version = "0.7.0"
 licence = "MIT OR Apache-2.0"
 nature = "frere"
 chemins = ["Cargo.toml"]
