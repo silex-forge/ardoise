@@ -314,9 +314,9 @@ pub enum Expect {
 }
 
 /// Ce qu'une opération de clés **faite** (changement de phrase, rotation)
-/// laisse de l'ancien secret sur le périphérique (0.22.0). Dans les deux
-/// cas l'opération tient : c'est le nouveau secret qui ouvre au démarrage
-/// suivant.
+/// laisse de l'ancien secret sur le périphérique (0.22.0). Effacé ou non,
+/// l'opération tient : c'est le nouveau secret qui ouvre au démarrage
+/// suivant. [`Old::Unsettled`] seul ne le promet pas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Old {
     /// Effacé : l'ancienne table des clés et ce que l'opération a libéré
@@ -327,6 +327,11 @@ pub enum Old {
     /// démarrage suivant ; d'ici là, qui lit le disque et connaît l'ancien
     /// secret peut encore ouvrir le volume.
     Left,
+    /// Rotation d'issue incertaine : l'ancien secret ou le nouveau ouvrira
+    /// au démarrage suivant. Garder les deux phrases **et** les deux clés
+    /// de secours, dont celle rendue ici. Un changement de phrase répond
+    /// [`Status::Unsettled`].
+    Unsettled,
 }
 
 impl Old {
@@ -336,6 +341,7 @@ impl Old {
         match self {
             Self::Erased => 0,
             Self::Left => 1,
+            Self::Unsettled => 2,
         }
     }
 
@@ -345,6 +351,7 @@ impl Old {
         match code {
             0 => Some(Self::Erased),
             1 => Some(Self::Left),
+            2 => Some(Self::Unsettled),
             _ => None,
         }
     }
@@ -852,10 +859,9 @@ pub enum Reply<'a> {
     /// Phrase changée (0.22.0) ; sur le fil comme [`Reply::Done`] quand
     /// l'ancien secret est effacé, le mot 2 à 1 sinon.
     Rekeyed(Old),
-    /// Clé maîtresse tournée (0.22.0) : la clé de secours neuve, qui
-    /// ouvre au démarrage suivant, et ce qu'il reste de l'ancien secret ;
-    /// sur le fil comme [`Reply::Data`] quand il est effacé, le mot 2 à 1
-    /// sinon.
+    /// Clé maîtresse tournée (0.22.0) : la clé de secours neuve et ce
+    /// qu'il reste de l'ancien secret ; sur le fil comme [`Reply::Data`]
+    /// quand il est effacé, le mot 2 au code d'[`Old`] sinon.
     NewKey {
         /// La clé de secours neuve.
         key: Hidden<'a>,
@@ -999,7 +1005,8 @@ impl<'a> Reply<'a> {
             Expect::Derived => (a == 1 && b == 0 && c == 0 && bare).then_some(Self::Derived),
             Expect::Version => (b == 0 && c == 0 && bare).then_some(Self::Version(a)),
             Expect::Rekeyed => {
-                let old = Old::from_code(b)?;
+                // Un changement de phrase incertain est un refus, pas ceci.
+                let old = Old::from_code(b).filter(|old| *old != Old::Unsettled)?;
                 (a == 0 && c == 0 && bare).then_some(Self::Rekeyed(old))
             }
             Expect::NewKey => {

@@ -306,7 +306,7 @@ pub enum Status {
     Integrity,
     /// Une opération de clés dont le périphérique n'a pas confirmé l'issue
     /// (0.22.0) : au démarrage suivant, l'ancien secret ou le nouveau
-    /// ouvrira. Garder les deux ; aucune clé de secours n'est rendue. Le
+    /// ouvrira. Garder les deux. Une rotation répond [`Old::Unsettled`]. Le
     /// service ne sert plus qu'en lecture.
     Unsettled,
 }

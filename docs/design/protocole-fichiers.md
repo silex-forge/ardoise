@@ -236,15 +236,21 @@ million) ; ni l'un ni l'autre nul. Exemple :
   n'ouvre plus rien ; `1` (`Old::Left`) : l'opération est faite et
   tient, mais le périphérique a refusé l'effacement, l'ancien secret
   ouvre peut-être encore un état ancien, et l'effacement sera repris au
-  démarrage suivant. L'échec `Unsettled` (25) dit une **issue
-  incertaine** : le périphérique n'a pas confirmé, le volume s'ouvrira
-  au démarrage suivant avec l'ancien secret **ou** le nouveau, et aucune
-  clé de secours n'est rendue ; le client doit dire à l'utilisateur de
-  garder les deux et de refaire l'opération. Tout autre échec : rien
+  démarrage suivant. Une **issue
+  incertaine** — le périphérique n'a pas confirmé, le volume s'ouvrira au
+  démarrage suivant avec l'ancien secret **ou** le nouveau — est l'échec
+  `Unsettled` (25) pour 19, et pour 20 une réponse au mot 2 à `2`
+  (`Old::Unsettled`), qui porte la clé de secours neuve : ce n'est **pas**
+  une réussite. Le client doit dire à l'utilisateur de garder les deux
+  phrases (et les deux clés de secours) et de refaire l'opération. Tout autre échec : rien
   n'a changé. Le service écrit les trois premiers cas à son journal
   (`key change done, old secret not erased…`, `key change unsettled…`,
-  `key change not done…`). Un client d'avant la 0.22.0, qui ne lit pas
-  le mot 2, voit une réussite dans les deux premiers cas.
+  `key change not done…`), et `key change done, but the disk refused a
+  write…` quand la réussite est entière mais que le service n'écrit plus
+  jusqu'au redémarrage. **Client et service doivent être de la même
+  version** : un client d'avant la 0.22.0 exige un mot 2 nul ; sur
+  `Old::Left` il rend `Malformed` alors que l'opération est faite, et la
+  clé de secours neuve d'une rotation est perdue pour lui.
 - Les secrets ne sont jamais journalisés : le client et le service les
   tiennent dans `Hidden`, dont le `Debug` ne montre rien. Depuis 0.21.1,
   la réponse qui porte la clé de secours est `Reply::Secret` (encodée
@@ -292,7 +298,7 @@ absente, sinon `BadRequest`.
 | 17 | activer le chiffrement | | | | phrase, 1 à 128 octets | octets : la clé de secours (32) |
 | 18 | déverrouiller | 1 : clé de secours | | | phrase (1 à 128 octets), ou la clé (32) | fait |
 | 19 | changer la phrase | longueur de l'actuelle | | | actuelle puis nouvelle, accolées, chacune non vide | fait ; mot 2 : 0 ancien secret effacé, 1 non effacé (0.22.0) |
-| 20 | tourner la clé maîtresse | longueur de la phrase actuelle | | | actuelle puis nouvelle | octets : la clé de secours neuve (32) ; mot 2 : comme 19 |
+| 20 | tourner la clé maîtresse | longueur de la phrase actuelle | | | actuelle puis nouvelle | octets : la clé de secours neuve (32) ; mot 2 : comme 19, et 2 issue incertaine |
 | 21 | verrouiller | | | | | fait |
 | 22 | espace (0.20.0) | | | | | espace |
 | 23 | copier (0.20.0) | poignée source | poignée destination | longueur, 1 à 1 Mio | décalage source, décalage destination (16 octets LE) | copié |
@@ -377,7 +383,10 @@ file. **Le préfixe `.~sfs-` est réservé au service** sur un volume
 Ardoise : toute demande d'un client dont un chemin a une composante qui
 commence ainsi est refusée — `InvalidName` pour ce qui créerait ce nom
 (ouverture avec `CREATE`, création de dossier, arrivée d'un renommage),
-`NotFound` pour ce qui le chercherait (ces dossiers sont tus) ; un nom
+`NotFound` pour ce qui le chercherait (ces dossiers sont tus) —, sauf si
+le nom cherché est celui d'un **fichier** : le service n'en fait pas, un
+volume d'avant la 0.22.0 peut en porter, et il se lit, se renomme (vers un
+nom permis) et se supprime. Un nom
 tu déjà pris sur le disque (image écrite hors ligne) fait prendre au
 service le suivant (`-01` à `-0f` ajoutés), si bien que le vidage ne
 dépend d'aucun nom qu'un client ou une image pourrait occuper. Le
@@ -481,7 +490,7 @@ précéder la création si l'horloge a reculé. Pas de date d'accès.
 | 22 | `BadSecret` | le secret n'ouvre aucun emplacement de clé |
 | 23 | `NoEntropy` | pas d'aléa : rien de ce qui en demandait ne s'écrit, l'image est celle d'avant (activation comprise), le service reste inscriptible |
 | 24 | `Integrity` | contenu chiffré modifié ou déplacé : refusé, rien n'en est rendu |
-| 25 | `Unsettled` | changement de phrase ou rotation d'issue incertaine (0.22.0) : le périphérique n'a pas confirmé, l'ancien secret ou le nouveau ouvrira au démarrage suivant ; garder les deux, refaire l'opération |
+| 25 | `Unsettled` | changement de phrase d'issue incertaine (0.22.0) : le périphérique n'a pas confirmé, l'ancienne phrase ou la nouvelle ouvrira au démarrage suivant ; garder les deux (une rotation le dit par le mot 2 de sa réponse, avec sa clé de secours) |
 
 ## 5. Le client
 

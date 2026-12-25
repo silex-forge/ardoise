@@ -644,7 +644,7 @@ fn a_key_reply_says_what_is_left_of_the_old_secret() {
         (Expect::Rekeyed, [0, 1, 0, 0], 0),
         (Expect::Rekeyed, [0, 0, 0, 1], 0),
         (Expect::Rekeyed, [0, 0, 0, 0], 1),
-        (Expect::NewKey, [0, 32, 2, 0], 32),
+        (Expect::NewKey, [0, 32, 3, 0], 32),
         (Expect::NewKey, [0, 32, 0, 1], 32),
         (Expect::NewKey, [0, 31, 0, 0], 32),
         // Un client d'avant la 0.22.0 ne lit pas « non effacé » pour une
@@ -658,11 +658,24 @@ fn a_key_reply_says_what_is_left_of_the_old_secret() {
             "{expect:?} {words:?}"
         );
     }
-    for (old, code) in [(Old::Erased, 0), (Old::Left, 1)] {
+    // Rotation incertaine : la clé de secours quand même, mot 2 à 2 ; un
+    // changement de phrase n'a pas cette réponse.
+    let unsettled = Reply::NewKey {
+        key: Hidden(&key),
+        old: Old::Unsettled,
+    };
+    let (words, len) = unsettled.encode(&mut a).unwrap();
+    assert_eq!((words, len), ([0, 32, 2, 0], 32));
+    assert_eq!(
+        Reply::decode(Expect::NewKey, words, &a[..len]),
+        Some(unsettled)
+    );
+    assert_eq!(Reply::decode(Expect::Rekeyed, [0, 0, 2, 0], &[]), None);
+    for (old, code) in [(Old::Erased, 0), (Old::Left, 1), (Old::Unsettled, 2)] {
         assert_eq!(old.code(), code);
         assert_eq!(Old::from_code(code), Some(old));
     }
-    assert_eq!(Old::from_code(2), None);
+    assert_eq!(Old::from_code(3), None);
 }
 
 /// La réponse secrète (0.21.1) s'encode comme `Data` : le client la lit

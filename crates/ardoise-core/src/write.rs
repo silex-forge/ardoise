@@ -763,9 +763,9 @@ pub struct FsWriter<D> {
     /// Générateur des nonces et des clés (0.19.0) ; sans lui, rien de
     /// chiffré ne s'écrit.
     pub(crate) rng: Option<crate::crypt::Rng>,
-    /// Demandé par une opération de clés : les plages libérées par la
-    /// dernière validation, à effacer (0.22.0).
-    pub(crate) freed: Option<Vec<(u64, u64)>>,
+    /// Demandé par une opération de clés : ce que sa validation pose et
+    /// libère (0.22.0).
+    pub(crate) posed: Option<cles::Posed>,
     /// Ce que le montage a trouvé d'une table des clés d'avant, et ce
     /// qu'il en a fait (0.22.0) ; `None` : rien trouvé.
     pub(crate) old_keys: Option<crate::Old>,
@@ -816,7 +816,7 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             mem: 0,
             undo: None,
             rng: None,
-            freed: None,
+            posed: None,
             old_keys: None,
             incompat: 0,
         };
@@ -829,8 +829,9 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// Une table des clés d'avant la dernière opération de clés était
     /// encore sur le périphérique à ce montage : `Some(Old::Erased)` si
     /// elle vient d'être effacée, `Some(Old::Left)` si elle n'a pas pu
-    /// l'être (périphérique qui refuse, volume en lecture seule) ; `None`
-    /// quand il n'y avait rien — l'état ordinaire.
+    /// l'être (périphérique qui refuse, volume en lecture seule) ou si une
+    /// lecture refusée empêche de le savoir ; `None` quand il n'y avait
+    /// rien — l'état ordinaire.
     pub const fn old_keys(&self) -> Option<crate::Old> {
         self.old_keys
     }

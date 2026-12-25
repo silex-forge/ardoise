@@ -456,3 +456,37 @@ fn one_request_empties_only_a_bounded_part_of_a_tree() {
     // parts (rien ici ne peut le mesurer en temps ; c'est la borne par
     // demande qui le dit).
 }
+
+/// Seconde relecture, n2 : un **fichier** qu'un volume d'avant la 0.22.0
+/// porte sous un nom réservé reste à son propriétaire. Les noms tus ne
+/// sont que des dossiers : ce fichier se liste, se lit, se renomme et se
+/// supprime ; en faire un neuf reste refusé, et un dossier de ce nom
+/// reste tu.
+#[test]
+fn a_file_from_before_under_a_reserved_name_is_still_its_owners() {
+    let server = served(&[
+        ("home/d/.~sfs-note", b"x"),
+        ("home/d/.~sfs-autre", b"y"),
+        ("home/e/.~sfs-note/x", b"z"),
+        ("autre/x", b"x"),
+    ]);
+    let mut c = client(&server, 1);
+    assert_eq!(names(&mut c, b"d"), [".~sfs-autre", ".~sfs-note"]);
+    assert_eq!(c.stat_path(b"d/.~sfs-note").unwrap().size, 1);
+    let open = c.open(b"d/.~sfs-note", OpenFlags::READ).unwrap();
+    c.close(open.handle).unwrap();
+    refused(c.open(b"d/.~sfs-note", NEW), Status::InvalidName);
+    refused(
+        c.rename(b"d/.~sfs-note", b"d/.~sfs-neuf", false),
+        Status::InvalidName,
+    );
+    refused(c.stat_path(b"d/.~sfs-note/sous"), Status::NotFound);
+    c.rename(b"d/.~sfs-note", b"d/note", false).unwrap();
+    c.remove(b"d/.~sfs-autre").unwrap();
+    assert_eq!(names(&mut c, b"d"), ["note"]);
+    c.remove(b"d/note").unwrap();
+    c.remove(b"d").unwrap();
+    refused(c.stat_path(b"e/.~sfs-note"), Status::NotFound);
+    refused(c.remove_tree(b"e/.~sfs-note"), Status::NotFound);
+    refused(c.stat_path(b"e/.~sfs-note/x"), Status::NotFound);
+}

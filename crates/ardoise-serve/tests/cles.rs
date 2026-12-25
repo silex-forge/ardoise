@@ -25,7 +25,7 @@ use ardoise_core::{
     RandomError, WriteOptions, build,
 };
 use ardoise_proto::{Error, KeyState, Old, RECOVERY_LEN, Status};
-use ardoise_serve::{ArdoiseVolume, DERIVED, KeyNotice, Server, TableError, parse_table};
+use ardoise_serve::{ArdoiseVolume, DERIVED, KeyNotice, Server, TableError, Volume, parse_table};
 use common::*;
 
 const TABLE: &[u8] = b"9:bureau:partage+cles:1M/64;14:reseau:prive:64K/16";
@@ -1270,7 +1270,7 @@ fn thwarted(
     rotation: bool,
     k: u32,
     len: u32,
-) -> (Result<Old, Error<()>>, Option<KeyNotice>, u32) {
+) -> (Result<Old, Error<()>>, Option<KeyNotice>, u32, bool) {
     let ops = Rc::new(Cell::new(0));
     let from = Rc::new(Cell::new(u32::MAX));
     let dev = Refusing {
@@ -1301,9 +1301,12 @@ fn thwarted(
     } else {
         bureau.change_passphrase(PHRASE, OTHER)
     };
+    let cost = ops.get() - start;
     let notice = server.borrow_mut().take_key_notice();
     assert_eq!(server.borrow_mut().take_key_notice(), None, "dit une fois");
-    (r, notice, ops.get() - start)
+    // Le service écrit-il encore ? Plus après un refus du disque.
+    let writes = !server.borrow().volume().read_only();
+    (r, notice, cost, writes)
 }
 
 /// Relecture de la 0.22.0, M1 : ce qu'une opération de clés contrariée
@@ -1321,8 +1324,8 @@ fn a_key_change_the_disk_thwarts_is_told_to_the_client_and_to_the_journal() {
     client(&server, BUREAU).sync().unwrap();
     let base = device(server);
     for rotation in [false, true] {
-        let (r, notice, total) = thwarted(&base, rotation, u32::MAX, 0);
-        assert_eq!((r, notice), (Ok(Old::Erased), None));
+        let (r, notice, total, writes) = thwarted(&base, rotation, u32::MAX, 0);
+        assert_eq!((r, notice, writes), (Ok(Old::Erased), None, true));
         let mut seen = BTreeMap::new();
         // La rotation : seulement le refus définitif (le changement de
         // phrase a fait les deux).
@@ -1332,11 +1335,19 @@ fn a_key_change_the_disk_thwarts_is_told_to_the_client_and_to_the_journal() {
             vec![1, u32::MAX]
         } {
             for k in 0..total {
-                let (r, notice, _) = thwarted(&base, rotation, k, len);
+                let (r, notice, _, writes) = thwarted(&base, rotation, k, len);
+                assert!(!writes, "rotation {rotation}, refus {k} : lecture seule");
                 let expected = match r {
-                    Ok(Old::Erased) => None,
+                    // Seconde relecture, n5 : le service n'écrit plus, et
+                    // le client a reçu une réussite entière.
+                    Ok(Old::Erased) => Some(KeyNotice::ReadOnly),
                     Ok(Old::Left) => Some(KeyNotice::OldSecretLeft),
-                    Err(Error::Refused(Status::Unsettled)) => Some(KeyNotice::Unsettled),
+                    // Une rotation rend alors sa clé de secours ; un
+                    // changement de phrase n'a rien à rendre.
+                    Ok(Old::Unsettled) if rotation => Some(KeyNotice::Unsettled),
+                    Err(Error::Refused(Status::Unsettled)) if !rotation => {
+                        Some(KeyNotice::Unsettled)
+                    }
                     Err(Error::Refused(Status::Io)) => Some(KeyNotice::NotDone),
                     other => {
                         panic!("rotation {rotation}, refus {k} : réponse inattendue {other:?}")
@@ -1346,7 +1357,12 @@ fn a_key_change_the_disk_thwarts_is_told_to_the_client_and_to_the_journal() {
                 *seen.entry(format!("{notice:?}")).or_insert(0u32) += 1;
             }
         }
-        for notice in ["Some(OldSecretLeft)", "Some(Unsettled)", "Some(NotDone)"] {
+        for notice in [
+            "Some(OldSecretLeft)",
+            "Some(Unsettled)",
+            "Some(NotDone)",
+            "Some(ReadOnly)",
+        ] {
             assert!(seen.contains_key(notice), "rotation {rotation} : {seen:?}");
         }
     }
@@ -1356,6 +1372,7 @@ fn a_key_change_the_disk_thwarts_is_told_to_the_client_and_to_the_journal() {
         KeyNotice::OldSecretLeft.line(),
         KeyNotice::Unsettled.line(),
         KeyNotice::NotDone.line(),
+        KeyNotice::ReadOnly.line(),
     ];
     for (i, line) in lines.iter().enumerate() {
         assert!(line.len() <= 100 && line.is_ascii());

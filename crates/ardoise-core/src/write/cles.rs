@@ -10,8 +10,9 @@
 use alloc::boxed::Box;
 
 use ardoise_format::{
-    DomainKind, FIRST_USER_OBJECT, INCOMPAT_ENCRYPTION, KeySlot, KeyTable, OBJ_KEYS,
-    OBJECT_NONCE_LEN, Seal, SlotKind, Superblock, claimed_generation, erasing_block, positions,
+    BITMAP_BITS, DomainKind, FIRST_USER_OBJECT, INCOMPAT_ENCRYPTION, KeySlot, KeyTable, OBJ_KEYS,
+    OBJECT_NONCE_LEN, Seal, SlotKind, Superblock, bitmap_get, claimed_generation, erasing_block,
+    positions,
 };
 use onyx_crypto::EntropySource;
 use onyx_crypto::Key32;
@@ -37,15 +38,38 @@ pub enum Old {
     /// l'ancienne table des clés peut être encore sur le périphérique.
     /// Repris au montage suivant ([`FsWriter::old_keys`]).
     Left,
+    /// Rotation d'issue **incertaine** : au démarrage suivant, l'ancien
+    /// secret ou le nouveau ouvrira, garder les deux. La clé de secours
+    /// rendue avec est celle qui vaudra si c'est le nouveau, et elle ne
+    /// sera plus jamais rendue (troisième relecture, P1). Un changement de
+    /// phrase, qui n'a rien à rendre, dit [`Error::Unsettled`].
+    Unsettled,
+}
+
+/// Ce que la validation d'une opération de clés laisse à qui la conclut,
+/// noté juste avant d'écrire les superblocs : si le périphérique refuse
+/// ensuite, le primaire peut être posé, et il faut encore savoir quoi
+/// effacer et à quoi le comparer (relectures de la 0.22.0, M1 et n6).
+#[derive(Debug, Default)]
+pub(crate) struct Posed {
+    /// Les plages que la validation a libérées.
+    pub(crate) runs: Vec<(u64, u64)>,
+    /// Le superbloc primaire qu'elle allait écrire ; `None` : elle a
+    /// échoué avant.
+    pub(crate) sb: Option<Superblock>,
+    /// Où elle a écrit la table des clés neuve.
+    pub(crate) table: Option<u64>,
 }
 
 /// Ce qu'une validation refusée a pourtant posé.
 enum Landed {
-    /// Rien : la génération d'avant est la seule.
+    /// Rien, ni le primaire ni le miroir : la génération d'avant est la
+    /// seule.
     No,
     /// Le superbloc primaire de la génération visée, relu.
     Yes(Superblock),
-    /// Sa place ne se relit pas.
+    /// Une des deux places ne se relit pas, ou porte cette génération
+    /// sans que le primaire soit celui qui a été écrit.
     Unknown,
 }
 
@@ -609,11 +633,11 @@ impl<D: BlockDeviceMut> FsWriter<D> {
             return Err(Error::BadSecret);
         }
         put_slot(&mut table, index, slot);
-        let (target, old) = self.before_keys()?;
+        let old = self.before_keys()?;
         let r = self
             .put_table(&table, false)
             .and_then(|()| self.sync().map(|_| ()));
-        self.conclude(r, target, &old, &table)
+        self.conclude(r, &old)
     }
 
     /// Tourne la clé maîtresse : clé neuve (version suivante), table neuve
@@ -624,14 +648,15 @@ impl<D: BlockDeviceMut> FsWriter<D> {
     /// anciens chiffrés sont effacés, et une seconde génération remplace
     /// le superbloc d'avant. Le volume reste déverrouillé.
     ///
-    /// La clé de secours n'est rendue que si la génération neuve tient
-    /// (vidage confirmé) : elle ouvre le volume au démarrage suivant. Avec
-    /// elle, ce qu'il reste de l'ancien secret ([`Old`]).
+    /// La clé de secours est rendue dès que la génération neuve peut être
+    /// celle du démarrage suivant. Avec elle, ce qu'il reste de l'ancien
+    /// secret ([`Old`]) : [`Old::Unsettled`] si le périphérique n'a pas
+    /// confirmé — cette clé ou l'ancienne ouvrira.
     ///
     /// # Errors
     /// [`Error::NotEncrypted`], [`Error::BadSecret`], [`Error::NotEmpty`],
     /// [`Error::NoEntropy`], [`Error::PendingLimit`], [`Error::NoSpace`],
-    /// celles de [`FsWriter::sync`] (rien n'a changé), et
+    /// celles de [`FsWriter::sync`] (rien n'a changé). Jamais
     /// [`Error::Unsettled`].
     pub fn rotate(
         &mut self,
@@ -651,59 +676,63 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         // 0.45.0) : un retour anticipé ne laisse pas de copie.
         let recovery = Key32::random(rng).map_err(|_| Error::NoEntropy)?;
         let fresh = self.fresh_table(version, &vmk, new, recovery.expose())?;
-        let (target, before) = self.before_keys()?;
+        let before = self.before_keys()?;
+        let generation = self.fs.sb.generation;
         let previous = self.fs.keys.replace(ring);
         let r = self.rekey(version, vmk, &fresh);
-        let done = self.conclude(r, target, &before, &fresh);
-        if self.fs.sb.generation < target {
+        let done = self.conclude(r, &before);
+        if self.fs.sb.generation == generation {
             // Rien de la rotation n'est monté : le moteur garde les clés
             // de la génération qu'il sert.
             self.fs.keys = previous;
         }
-        done.map(|left| (*recovery.expose(), left))
+        let left = match done {
+            Err(Error::Unsettled) => Old::Unsettled,
+            done => done?,
+        };
+        Ok((*recovery.expose(), left))
     }
 
-    /// Avant une opération de clés : la génération qu'elle posera, et où
-    /// se tient la table des clés qu'elle remplace. Demande aussi à la
-    /// validation de dire ce qu'elle libère.
-    fn before_keys(&mut self) -> Result<(u64, Pointer), Error> {
+    /// Avant une opération de clés : où se tient la table des clés qu'elle
+    /// remplace. Demande aussi à la validation de noter ce qu'elle pose et
+    /// libère ([`Posed`]).
+    fn before_keys(&mut self) -> Result<Pointer, Error> {
         let old = self.fs.node_pointer_any(OBJ_KEYS, &mut Budget::new(16))?;
-        self.freed = Some(Vec::new());
-        Ok((self.fs.sb.generation.saturating_add(1), old))
+        self.posed = Some(Posed::default());
+        Ok(old)
     }
 
     /// Conclut une opération de clés dont la validation a rendu `r`
     /// (relecture de la 0.22.0, M1). Une réussite n'est dite que si la
-    /// génération `target` tient sur le périphérique, vidage confirmé ;
+    /// génération neuve tient sur le périphérique, vidage confirmé ;
     /// [`Old::Erased`], que si l'ancienne table et tout ce que la
     /// validation a libéré sont à zéro, vidage confirmé là aussi.
     ///
     /// Quand la validation a échoué :
-    /// - rien de `target` n'est lisible : l'opération n'est pas faite,
+    /// - rien de cette génération n'est lisible : l'opération n'est pas faite,
     ///   l'erreur de la validation est rendue, les anciens secrets ouvrent
     ///   seuls ;
-    /// - le superbloc primaire de `target` se relit : c'est lui que tout
+    /// - son superbloc primaire se relit tel qu'écrit : c'est lui que tout
     ///   montage prendra. Le moteur l'adopte (avec les clés neuves : un
     ///   reverrouillage attend alors la phrase neuve, comme un
     ///   redémarrage), récrit le miroir et vide. Confirmé, l'opération
     ///   est faite, et l'effacement tenté ; sinon [`Error::Unsettled`] ;
-    /// - le primaire ne se relit pas : [`Error::Unsettled`] aussi.
+    /// - le primaire ne se relit pas, ou autre qu'écrit, ou bien le
+    ///   miroir porte seul cette génération (le disque a perdu le
+    ///   primaire : le montage prendrait le miroir) : [`Error::Unsettled`]
+    ///   aussi, et rien n'est recopié.
     ///
     /// Dans les trois cas le moteur reste en lecture seule, comme après
-    /// tout refus du périphérique.
-    fn conclude(
-        &mut self,
-        r: Result<(), Error>,
-        target: u64,
-        old: &Pointer,
-        table: &KeyTable,
-    ) -> Result<Old, Error> {
-        let runs = self.freed.take().unwrap_or_default();
+    /// tout refus du périphérique ; un refus sans rapport avec lui (place,
+    /// quota) le laisse en écriture.
+    fn conclude(&mut self, r: Result<(), Error>, old: &Pointer) -> Result<Old, Error> {
+        let posed = self.posed.take().unwrap_or_default();
         let Err(e) = r else {
-            return Ok(self.retire(old, &runs, table));
+            return Ok(self.retire(old, &posed.runs));
         };
-        match self.landed(target) {
+        match self.landed(posed.sb) {
             Landed::No => {
+                self.forget_table(&posed);
                 self.discard()?;
                 Err(e)
             }
@@ -717,106 +746,157 @@ impl<D: BlockDeviceMut> FsWriter<D> {
                 // Les domaines de la génération adoptée ; illisibles, plus
                 // rien ne s'écrira de toute façon.
                 let _ = self.discard();
-                let mirror = Superblock { mirror: true, ..sb };
-                let confirmed = mirror.encode().map_err(Error::from).and_then(|copy| {
-                    self.fs
-                        .dev
-                        .write_block(mirror.location(), &copy)
-                        .and_then(|()| self.fs.dev.flush())
-                        .map_err(|_| Error::Io)
-                });
-                if confirmed.is_err() {
-                    return Err(Error::Unsettled);
-                }
-                Ok(self.erase(old, &runs))
+                self.settle().map_err(|_| Error::Unsettled)?;
+                Ok(self.erase_freed(old, &posed.runs))
             }
         }
     }
 
-    /// La validation qui vient d'échouer a-t-elle pourtant posé la
-    /// génération `target` ? Le superbloc primaire est écrit avant son
-    /// miroir et avant le dernier vidage : relu à sa place, c'est lui que
-    /// le montage suivant prendra — s'il a tenu jusque-là, ce que seul un
-    /// vidage confirme.
-    fn landed(&self, target: u64) -> Landed {
-        if !self.read_only {
-            // Refus sans écriture (place, quota, aléa) : rien n'est posé.
-            return Landed::No;
-        }
-        let wanted = Superblock {
-            generation: target,
-            mirror: false,
-            ..self.fs.sb
+    /// Met à zéro la table des clés neuve d'une validation qui a échoué
+    /// **avant** d'écrire un superbloc : rien ne la désigne, et elle porte
+    /// la clé maîtresse sous une phrase jamais adoptée (troisième
+    /// relecture, p2). Un superbloc tenté, on n'y touche pas : il pourrait
+    /// avoir tenu. Au mieux : un disque qui refuse encore la garde.
+    fn forget_table(&mut self, posed: &Posed) {
+        let (None, Some(at)) = (posed.sb, posed.table) else {
+            return;
         };
-        let mut block = [0; BLOCK_SIZE];
-        if self
-            .fs
-            .dev
-            .read_block(wanted.location(), &mut block)
+        let dev = &mut self.fs.dev;
+        if dev
+            .write_block(at, &[0; BLOCK_SIZE])
+            .and_then(|()| dev.flush())
             .is_err()
         {
-            return Landed::Unknown;
+            self.read_only = true;
         }
-        match Superblock::decode(&block, wanted.location(), self.fs.dev.block_count()) {
-            Ok(sb) if sb.generation == target => Landed::Yes(sb),
-            _ => Landed::No,
+    }
+
+    /// La validation qui vient d'échouer a-t-elle pourtant posé un de ses
+    /// superblocs ? `written` est le primaire, écrit avant son miroir et
+    /// avant le dernier vidage : relu à sa place, c'est lui que le montage
+    /// suivant prendra — s'il a tenu jusque-là, ce que seul un vidage
+    /// confirme. Le montage prend la plus haute génération de **toutes**
+    /// les copies : « rien n'est posé » ne se dit qu'après avoir relu le
+    /// miroir aussi (troisième relecture, P1).
+    fn landed(&self, written: Option<Superblock>) -> Landed {
+        // Refusée avant les superblocs : rien n'est posé.
+        let Some(written) = written else {
+            return Landed::No;
+        };
+        let primary = self.superblock_at(written.location());
+        if primary == Ok(Some(written)) {
+            return Landed::Yes(written);
         }
+        let mirror = Superblock {
+            mirror: true,
+            ..written
+        };
+        let absent = |copy: Result<Option<Superblock>, Error>| {
+            copy.is_ok_and(|sb| sb.is_none_or(|sb| sb.generation != written.generation))
+        };
+        if absent(primary) && absent(self.superblock_at(mirror.location())) {
+            Landed::No
+        } else {
+            Landed::Unknown
+        }
+    }
+
+    /// Le superbloc valide du bloc `at`, relu ; `None` : aucun.
+    fn superblock_at(&self, at: u64) -> Result<Option<Superblock>, Error> {
+        let mut block = [0; BLOCK_SIZE];
+        self.fs
+            .dev
+            .read_block(at, &mut block)
+            .map_err(|_| Error::Io)?;
+        Ok(Superblock::decode(&block, at, self.fs.dev.block_count()).ok())
+    }
+
+    /// Rend sûre la génération montée, qui peut n'être que dans le cache du
+    /// périphérique : récrit l'**autre** copie de son superbloc (jamais
+    /// celle qui vient d'être lue, qu'une coupure pourrait déchirer), et
+    /// vide. Rien de la génération d'avant ne s'efface sans cela.
+    fn settle(&mut self) -> Result<(), Error> {
+        let copy = Superblock {
+            mirror: !self.fs.sb.mirror,
+            ..self.fs.sb
+        };
+        let block = copy.encode()?;
+        let dev = &mut self.fs.dev;
+        dev.write_block(copy.location(), &block)
+            .and_then(|()| dev.flush())
+            .map_err(|_| Error::Io)
     }
 
     /// Après une opération de clés validée (constat A6) : ce que la
     /// génération d'avant tenait sous les anciens secrets est mis à zéro
-    /// ([`FsWriter::erase`]), puis une génération de plus remplace le
-    /// superbloc d'avant, qui désignait encore tout cela. Au premier refus
-    /// du périphérique, le moteur passe en lecture seule.
-    fn retire(&mut self, old: &Pointer, runs: &[(u64, u64)], table: &KeyTable) -> Old {
-        let erased = self.erase(old, runs);
-        if erased == Old::Left {
-            let _ = self.discard();
-            return erased;
-        }
-        let again = self
-            .put_table(table, false)
-            .and_then(|()| self.sync().map(|_| ()));
-        if again.is_err() {
-            // L'ancien secret est effacé ; le superbloc d'avant reste, qui
-            // ne désigne plus que des blocs à zéro.
-            self.read_only = true;
-            let _ = self.discard();
+    /// ([`FsWriter::erase_freed`]), puis une génération de plus remplace le
+    /// superbloc d'avant ([`FsWriter::supersede`]).
+    fn retire(&mut self, old: &Pointer, runs: &[(u64, u64)]) -> Old {
+        let erased = self.erase_freed(old, runs);
+        if erased == Old::Erased {
+            self.supersede();
         }
         erased
     }
 
-    /// Met à zéro la table des clés d'avant (`old`) **d'abord**, vidée
-    /// aussitôt, puis toutes les plages `runs` que la validation a
-    /// libérées (anciens chiffrés, nœuds), et vide. [`Old::Erased`]
-    /// seulement si le périphérique a tout accepté ; sinon le moteur passe
-    /// en lecture seule et ce qui reste sera repris au montage suivant
+    /// Valide une génération de plus, sans rien changer d'autre que le
+    /// superbloc : elle remplace celui de la génération d'avant, qui
+    /// désignait la table des clés effacée. La table courante n'est **pas**
+    /// récrite : une seconde copie resterait, libre, que l'opération de
+    /// clés suivante ne saurait pas effacer (seconde relecture de la
+    /// 0.22.0, N1). Refusée, le superbloc d'avant ne désigne plus que des
+    /// zéros, et le moteur passe en lecture seule.
+    fn supersede(&mut self) {
+        if self.commit().is_err() {
+            self.read_only = true;
+            let _ = self.discard();
+        }
+    }
+
+    /// Efface la table des clés d'avant (`old`) et les plages `runs` que
+    /// la validation a libérées ([`FsWriter::erase`]).
+    fn erase_freed(&mut self, old: &Pointer, runs: &[(u64, u64)]) -> Old {
+        // La table d'avant n'est effacée que si la validation l'a bien
+        // libérée : jamais un bloc que la génération montée tient.
+        let freed = runs
+            .iter()
+            .any(|&(start, n)| start <= old.block && old.block < start.saturating_add(n));
+        if !freed {
+            self.read_only = true;
+            return Old::Left;
+        }
+        self.erase(&[old.block], runs)
+    }
+
+    /// Met à zéro les tables des clés `tables` **d'abord**, vidées
+    /// aussitôt, puis les plages `runs`, et vide. La génération montée doit
+    /// être sûre (vidage confirmé) ; son superbloc est relu et comparé
+    /// avant le premier effacement. [`Old::Erased`] seulement si le
+    /// périphérique a tout accepté ; sinon le moteur passe en lecture seule
+    /// et ce qui reste sera repris au montage suivant
     /// ([`FsWriter::old_keys`]).
     ///
     /// Ne vaut que pour les blocs que l'hôte peut réécrire : une mémoire
     /// flash peut garder ailleurs d'anciennes copies.
-    fn erase(&mut self, old: &Pointer, runs: &[(u64, u64)]) -> Old {
-        let within = |at: u64| {
-            runs.iter()
-                .any(|&(start, n)| start <= at && at < start.saturating_add(n))
-        };
+    fn erase(&mut self, tables: &[u64], runs: &[(u64, u64)]) -> Old {
+        let sb = self.fs.sb;
+        let held = self.superblock_at(sb.location()) == Ok(Some(sb));
         let dev = &mut self.fs.dev;
-        let done = (|| {
-            // La table d'avant n'est effacée que si la validation l'a bien
-            // libérée : jamais un bloc que la génération montée tient.
-            if !within(old.block) {
-                return Err(crate::IoError);
-            }
-            dev.write_block(old.block, &[0; BLOCK_SIZE])?;
-            dev.flush()?;
-            for &(start, n) in runs {
-                for at in start..start.saturating_add(n) {
+        let done = held
+            && (|| {
+                for &at in tables {
                     dev.write_block(at, &[0; BLOCK_SIZE])?;
                 }
-            }
-            dev.flush()
-        })();
-        if done.is_err() {
+                dev.flush()?;
+                for &(start, n) in runs {
+                    for at in start..start.saturating_add(n) {
+                        dev.write_block(at, &[0; BLOCK_SIZE])?;
+                    }
+                }
+                dev.flush()
+            })()
+            .is_ok();
+        if !done {
             self.read_only = true;
             return Old::Left;
         }
@@ -825,93 +905,126 @@ impl<D: BlockDeviceMut> FsWriter<D> {
 
     /// Reprend au montage l'effacement qu'une opération de clés n'a pas
     /// fini (coupure, refus du périphérique : relecture de la 0.22.0,
-    /// M1). Une autre copie de superbloc qui désigne une table des clés
-    /// différente de celle de la génération montée est une génération
-    /// d'avant l'opération : sa table est mise à zéro, puis une génération
-    /// de plus remplace ce superbloc. Rien à faire quand les tables sont
-    /// les mêmes (l'état ordinaire) ou que l'autre ne se lit plus (déjà
-    /// effacée).
+    /// M1). Une autre copie de superbloc qui désigne une autre table des
+    /// clés que la génération montée est une génération d'avant
+    /// l'opération. Dans l'ordre : la génération montée est rendue sûre
+    /// ([`FsWriter::settle`] : après un redémarrage à chaud elle peut
+    /// n'être que dans le cache, et effacer l'ancienne table avant elle
+    /// laisserait, courant coupé, un volume qu'aucun secret n'ouvre —
+    /// seconde relecture, N2), l'ancienne table est mise à zéro, puis une
+    /// génération de plus remplace ce superbloc. Rien à faire quand la
+    /// table est la même (l'état ordinaire) ou que l'autre ne se décode
+    /// plus (déjà effacée).
+    ///
+    /// Une lecture refusée laisse un doute : [`Old::Left`], sans passer en
+    /// lecture seule — un bloc mort de la génération d'avant n'arrête pas
+    /// un volume sain (seconde relecture, n1). De même si la table montée
+    /// est abîmée : rien ne se déverrouillera, et rien ne dit ce qui reste
+    /// de l'ancienne (troisième relecture, p3).
     pub(crate) fn finish_keys(&mut self) -> Option<Old> {
-        let table = self.fs.key_table().ok().flatten()?;
-        let stale = self.stale_tables(&table);
+        match self.fs.key_table() {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(_) => return Some(Old::Left),
+        }
+        let (stale, doubt) = self.stale_tables();
         if stale.is_empty() {
-            return None;
+            return doubt.then_some(Old::Left);
         }
         if self.read_only {
             return Some(Old::Left);
         }
-        let dev = &mut self.fs.dev;
-        let wiped = stale
-            .iter()
-            .try_for_each(|&at| dev.write_block(at, &[0; BLOCK_SIZE]))
-            .and_then(|()| dev.flush());
-        if wiped.is_err() {
+        if self.settle().is_err() {
             self.read_only = true;
             return Some(Old::Left);
         }
-        let again = self
-            .put_table(&table, false)
-            .and_then(|()| self.sync().map(|_| ()));
-        if again.is_err() {
-            self.read_only = true;
-            let _ = self.discard();
+        if self.erase(&stale, &[]) == Old::Left {
+            return Some(Old::Left);
         }
+        if doubt {
+            // Les superblocs d'avant restent : le montage suivant y
+            // relira ce qui ne s'est pas lu, si rien ne les a remplacés.
+            return Some(Old::Left);
+        }
+        self.supersede();
         Some(Old::Erased)
     }
 
     /// Les blocs des tables des clés que d'autres copies de superbloc
-    /// désignent encore, différentes de `table` (celle de la génération
-    /// montée).
-    fn stale_tables(&self, table: &KeyTable) -> Vec<u64> {
+    /// désignent encore, autres que celle de la génération montée ; et si
+    /// une lecture refusée laisse un doute.
+    fn stale_tables(&self) -> (Vec<u64>, bool) {
         let budget = &mut Budget::new(64);
         let Ok(current) = self.fs.node_pointer_any(OBJ_KEYS, budget) else {
-            return Vec::new();
+            return (Vec::new(), true);
         };
-        let total = self.fs.dev.block_count();
-        let mut places = positions(total).to_vec();
+        let mut places = positions(self.fs.dev.block_count()).to_vec();
         places.extend(positions(self.fs.sb.total_blocks));
         places.sort_unstable();
         places.dedup();
-        let mut out = Vec::new();
+        let (mut out, mut doubt) = (Vec::new(), false);
         for at in places {
-            let mut block = [0; BLOCK_SIZE];
-            if self.fs.dev.read_block(at, &mut block).is_err() {
-                continue;
-            }
-            let Ok(sb) = Superblock::decode(&block, at, total) else {
-                continue;
-            };
-            if sb.generation >= self.fs.sb.generation || !sb.encrypted() {
-                continue;
-            }
-            let before = Filesystem {
-                dev: &self.fs.dev,
-                sb,
-                report: self.fs.report,
-                keys: None,
-            };
-            let budget = &mut Budget::new(64);
-            let Ok(ptr) = before.node_pointer_any(OBJ_KEYS, budget) else {
-                continue;
-            };
-            if ptr == current || out.contains(&ptr.block) {
-                continue;
-            }
-            // Le bloc désigné doit porter le nœud de l'objet 4, somme
-            // juste, et une table qui se décode : alors seulement c'est une
-            // table d'avant, que la génération montée ne tient pas (elle
-            // tient la sienne, ailleurs).
-            let Ok(node) = before.node_at(&ptr, OBJ_KEYS, budget) else {
-                continue;
-            };
-            let NodeContent::Inline(bytes) = &node.content else {
-                continue;
-            };
-            if KeyTable::decode(bytes).is_ok_and(|t| t != *table) {
-                out.push(ptr.block);
+            match self.stale_table(at, current.block) {
+                Ok(Some(block)) if !out.contains(&block) => out.push(block),
+                Ok(_) => {}
+                Err(()) => doubt = true,
             }
         }
-        out
+        (out, doubt)
+    }
+
+    /// La table des clés que le superbloc du bloc `at` désigne, s'il est
+    /// d'une génération d'avant et qu'elle n'est pas `current` ; `Err` si
+    /// une lecture a été refusée.
+    fn stale_table(&self, at: u64, current: u64) -> Result<Option<u64>, ()> {
+        // Refusée, une lecture laisse un doute ; tout autre échec dit que
+        // ce qui était là n'y est plus.
+        fn read<T>(r: Result<T, Error>) -> Result<Option<T>, ()> {
+            match r {
+                Ok(v) => Ok(Some(v)),
+                Err(Error::Io) => Err(()),
+                Err(_) => Ok(None),
+            }
+        }
+        let Some(sb) = read(self.superblock_at(at))?.flatten() else {
+            return Ok(None);
+        };
+        if sb.generation >= self.fs.sb.generation || !sb.encrypted() {
+            return Ok(None);
+        }
+        let before = Filesystem {
+            dev: &self.fs.dev,
+            sb,
+            report: self.fs.report,
+            keys: None,
+        };
+        let budget = &mut Budget::new(64);
+        let Some(ptr) = read(before.node_pointer_any(OBJ_KEYS, budget))? else {
+            return Ok(None);
+        };
+        // Un superbloc d'avant peut mentir : jamais un bloc que la
+        // génération montée tient.
+        if ptr.block == current || !read(self.is_free(ptr.block))?.unwrap_or(false) {
+            return Ok(None);
+        }
+        // Le bloc désigné doit porter le nœud de l'objet 4, somme juste,
+        // et une table qui se décode ; illisible, il est effacé sans être
+        // lu, puisqu'il est libre.
+        Ok(match before.node_at(&ptr, OBJ_KEYS, budget) {
+            Ok(node) => match &node.content {
+                NodeContent::Inline(bytes) => KeyTable::decode(bytes).is_ok(),
+                _ => false,
+            },
+            Err(Error::Io) => true,
+            Err(_) => false,
+        }
+        .then_some(ptr.block))
+    }
+
+    /// Le bloc `at` est-il libre dans la génération montée ?
+    fn is_free(&self, at: u64) -> Result<bool, Error> {
+        let bits = self.fs.map_leaf(at / BITMAP_BITS, &mut Budget::new(64))?;
+        Ok(at < self.fs.sb.total_blocks && bits.is_none_or(|b| !bitmap_get(&b, at % BITMAP_BITS)))
     }
 
     /// Relit en clair chaque fichier chiffré sous les anciennes clés, passe

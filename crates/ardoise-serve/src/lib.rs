@@ -360,16 +360,23 @@ pub trait Volume {
         Err(Status::Unsupported)
     }
 
-    /// Tourne la clé maîtresse ; rend la clé de secours neuve — qui ouvre
-    /// au démarrage suivant — et ce qu'il reste de l'ancien secret sur le
-    /// périphérique (0.22.0).
+    /// Tourne la clé maîtresse ; rend la clé de secours neuve et ce qu'il
+    /// reste de l'ancien secret sur le périphérique (0.22.0) ; issue
+    /// incertaine : la clé quand même, avec [`Old::Unsettled`].
     ///
     /// # Errors
     /// [`Status::Unsupported`], [`Status::BadSecret`], [`Status::Io`]
-    /// (rien n'a changé), [`Status::Unsettled`]…
+    /// (rien n'a changé)…
     fn rotate(&mut self, current: &[u8], new: &[u8]) -> Result<([u8; RECOVERY_LEN], Old), Status> {
         let _ = (current, new);
         Err(Status::Unsupported)
+    }
+
+    /// Le volume refuse-t-il toute écriture depuis un refus du
+    /// périphérique (0.22.0) ? Lu après une opération de clés, pour le
+    /// journal.
+    fn read_only(&self) -> bool {
+        false
     }
 
     /// Reverrouille.
@@ -467,6 +474,9 @@ pub enum KeyNotice {
     Unsettled,
     /// Non faite : le périphérique a refusé avant que rien ne change.
     NotDone,
+    /// Faite, l'ancien secret effacé, mais le périphérique a refusé une
+    /// écriture en route : le service n'écrit plus jusqu'au redémarrage.
+    ReadOnly,
 }
 
 impl KeyNotice {
@@ -481,6 +491,9 @@ impl KeyNotice {
                 b"key change unsettled, the disk did not confirm: old or new secret at next start"
             }
             Self::NotDone => b"key change not done, the disk refused: the old secret still opens",
+            Self::ReadOnly => {
+                b"key change done, but the disk refused a write: read-only until the next start"
+            }
         }
     }
 }
@@ -852,8 +865,9 @@ impl<V: Volume> Server<V> {
     fn note(&mut self, outcome: Result<Old, Status>) {
         self.notice = match outcome {
             Ok(Old::Left) => Some(KeyNotice::OldSecretLeft),
-            Err(Status::Unsettled) => Some(KeyNotice::Unsettled),
+            Ok(Old::Unsettled) | Err(Status::Unsettled) => Some(KeyNotice::Unsettled),
             Err(Status::Io | Status::Corrupted) => Some(KeyNotice::NotDone),
+            Ok(Old::Erased) if self.volume.read_only() => Some(KeyNotice::ReadOnly),
             Ok(Old::Erased) | Err(_) => return,
         };
     }
@@ -1533,7 +1547,7 @@ impl<V: Volume> Server<V> {
         // aucun chemin d'un client ne passe par eux (relecture de la
         // 0.22.0, M2).
         if self.volume.sweeps_replacements()
-            && let Some(refusal) = reserved(request)
+            && let Some(refusal) = reserved(&mut self.volume, grant.root, request)
         {
             return Err(refusal);
         }
@@ -2120,8 +2134,11 @@ fn grave_name(id: u64, attempt: u8) -> Vec<u8> {
 /// Le refus d'une demande dont un chemin passe par un nom réservé aux
 /// arbres en cours de vidage ([`TREE_PREFIX`]) : ce qui créerait un tel
 /// nom est invalide, ce qui le chercherait ne trouve rien (ces dossiers
-/// sont tus). `None` : aucun chemin de la demande n'y passe.
-fn reserved(request: &Request<'_>) -> Option<Status> {
+/// sont tus). `None` : aucun chemin de la demande n'y passe, ou celui
+/// qu'elle cherche est un **fichier** de ce nom, qu'un volume d'avant la
+/// 0.22.0 peut porter : le service n'en fait jamais, il reste à son
+/// propriétaire (seconde relecture, n2).
+fn reserved<V: Volume>(volume: &mut V, root: u64, request: &Request<'_>) -> Option<Status> {
     let hidden = |path: &[u8]| components(path).any(|name| name.starts_with(TREE_PREFIX));
     let (found, made) = match *request {
         Request::Open { path, flags } if flags.contains(OpenFlags::CREATE) => (None, Some(path)),
@@ -2135,7 +2152,17 @@ fn reserved(request: &Request<'_>) -> Option<Status> {
         | Request::Derive { path, .. } => (Some(path), None),
         _ => (None, None),
     };
-    if found.is_some_and(hidden) {
+    // Un chemin qui traverse un dossier tu finit toujours par `NotFound`.
+    let through = |path: &[u8]| {
+        let names = components(path).count();
+        components(path)
+            .take(names.saturating_sub(1))
+            .any(|name| name.starts_with(TREE_PREFIX))
+    };
+    if let Some(path) = found.filter(|path| hidden(path))
+        && (through(path)
+            || !matches!(walk(volume, root, path), Ok((_, kind)) if kind != Kind::Directory))
+    {
         Some(Status::NotFound)
     } else if made.is_some_and(hidden) {
         Some(Status::InvalidName)

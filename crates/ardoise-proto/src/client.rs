@@ -711,14 +711,15 @@ impl<L: Link> Client<L> {
         })
     }
 
-    /// Tourne la clé maîtresse ; rend la clé de secours neuve, qui ouvre
-    /// au démarrage suivant, et ce qu'il reste de l'ancien secret sur le
-    /// périphérique ([`Old::Left`] : à dire à l'utilisateur).
+    /// Tourne la clé maîtresse ; rend la clé de secours neuve et ce qu'il
+    /// reste de l'ancien secret sur le périphérique : [`Old::Left`], à
+    /// dire à l'utilisateur ; [`Old::Unsettled`], **pas une réussite** —
+    /// l'une ou l'autre phrase, l'une ou l'autre clé de secours ouvrira au
+    /// démarrage suivant, garder les quatre.
     ///
     /// # Errors
     /// [`Status::BadSecret`], [`Status::Limit`], [`Status::NoSpace`],
-    /// [`Status::Io`] (rien n'a changé), [`Status::Unsettled`] (l'une ou
-    /// l'autre phrase ouvrira, aucune clé de secours n'est rendue)…
+    /// [`Status::Io`] (rien n'a changé)…
     pub fn rotate(
         &mut self,
         current: &[u8],

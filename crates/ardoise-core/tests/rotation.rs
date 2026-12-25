@@ -16,7 +16,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -24,7 +24,11 @@ use ardoise_core::{
     BlockDevice, BlockDeviceMut, Error, Filesystem, FsWriter, IoError, MemDevice, Old, Secret,
     WriteOptions,
 };
-use ardoise_format::{BLOCK_SIZE, Block, NodeContent, OBJ_KEYS, positions};
+use ardoise_format::crc32c::crc32c;
+use ardoise_format::{
+    BLOCK_SIZE, Block, BlockKind, NodeContent, OBJ_KEYS, OBJ_ROOT, ObjectNode, RADIX_FANOUT,
+    Superblock, encode_radix, positions, radix_entry,
+};
 use common::chiffre::*;
 use common::forge::node;
 
@@ -287,6 +291,15 @@ fn judge(
         "{what} : le moteur vivant et l'image relue"
     );
     match r {
+        // Incertaine : l'un ou l'autre ; la clé de secours rendue ouvre là
+        // où la phrase neuve ouvre.
+        Ok((Some(key), Old::Unsettled)) => {
+            for (img, opens) in [(&dev.seen, seen), (&dev.kept, kept)] {
+                let mut fs = Filesystem::mount(img.clone()).unwrap();
+                assert_eq!(fs.unlock(Secret::Recovery(key)).is_ok(), opens.1, "{what}");
+            }
+        }
+        Ok((None, Old::Unsettled)) => panic!("{what} : un changement de phrase rend une erreur"),
         Ok((key, left)) => {
             // Une réussite annoncée tient après une coupure : la phrase
             // neuve ouvre, l'ancienne jamais, la clé de secours rendue
@@ -378,7 +391,7 @@ fn sweep(kind: Kind) {
                 .entry(match &r {
                     Ok((_, Old::Erased)) => "faite, effacée",
                     Ok((_, Old::Left)) => "faite, non effacée",
-                    Err(Error::Unsettled) => "incertaine",
+                    Ok((_, Old::Unsettled)) | Err(Error::Unsettled) => "incertaine",
                     Err(_) => "non faite",
                 })
                 .or_insert(0u32) += 1;
@@ -526,6 +539,17 @@ struct Treacherous {
     flushes: Rc<Cell<Option<u32>>>,
     /// Un seul refus, puis tout est accepté.
     once: Rc<Cell<bool>>,
+    /// Ce que rend la relecture d'un superbloc.
+    reread: Rc<Cell<Reread>>,
+}
+
+/// La relecture d'un superbloc : fidèle, refusée, ou un **autre**
+/// superbloc valide de la même génération (disque hostile).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reread {
+    Faithful,
+    Refused,
+    Forged,
 }
 
 impl Treacherous {
@@ -551,7 +575,22 @@ impl BlockDevice for Treacherous {
         self.inner.block_count()
     }
     fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
-        self.inner.read_block(index, buf)
+        self.inner.read_block(index, buf)?;
+        if !positions(self.inner.block_count()).contains(&index) {
+            return Ok(());
+        }
+        match self.reread.get() {
+            Reread::Faithful => Ok(()),
+            Reread::Refused => Err(IoError),
+            Reread::Forged => {
+                let blocks = self.inner.block_count();
+                if let Ok(mut sb) = Superblock::decode(buf, index, blocks) {
+                    sb.commit_time += 1;
+                    *buf = sb.encode().unwrap();
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -573,11 +612,14 @@ struct Trap {
     superblocks: Rc<Cell<Option<u32>>>,
     flushes: Rc<Cell<Option<u32>>>,
     once: Rc<Cell<bool>>,
+    reread: Rc<Cell<Reread>>,
     old_table: Vec<u8>,
+    big: u64,
 }
 
 fn trapped() -> Trap {
-    let (w, _) = volume();
+    let (w, big) = volume();
+    let reread = Rc::new(Cell::new(Reread::Faithful));
     let superblocks = Rc::new(Cell::new(None));
     let flushes = Rc::new(Cell::new(None));
     let once = Rc::new(Cell::new(false));
@@ -588,6 +630,7 @@ fn trapped() -> Trap {
         superblocks: Rc::clone(&superblocks),
         flushes: Rc::clone(&flushes),
         once: Rc::clone(&once),
+        reread: Rc::clone(&reread),
     };
     let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
     w.set_entropy(source(23).0).unwrap();
@@ -597,7 +640,9 @@ fn trapped() -> Trap {
         superblocks,
         flushes,
         once,
+        reread,
         old_table,
+        big,
     }
 }
 
@@ -640,17 +685,20 @@ fn a_rotation_whose_mirror_fails_has_happened_and_says_so() {
 }
 
 /// M1 : le miroir refusé pour de bon. Le primaire est lisible, rien ne
-/// confirme qu'il tiendra : ni réussite, ni clé de secours — incertain.
+/// confirme qu'il tiendra : incertain, dit avec la clé de secours neuve.
 /// Le moteur, lui, sert ce qu'un montage servirait : la phrase neuve.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
 )]
-fn a_rotation_whose_mirror_is_refused_for_good_is_unsettled_and_gives_no_key() {
+fn a_rotation_whose_mirror_is_refused_for_good_is_unsettled_and_gives_its_key() {
     let mut t = trapped();
     t.superblocks.set(Some(1));
-    assert_eq!(t.w.rotate(PHRASE, OTHER).map(drop), Err(Error::Unsettled));
+    assert_eq!(
+        t.w.rotate(PHRASE, OTHER).map(|(_, left)| left),
+        Ok(Old::Unsettled)
+    );
     assert!(t.w.read_only());
     t.w.lock().unwrap();
     assert_eq!(
@@ -682,7 +730,10 @@ fn a_rotation_whose_last_flush_fails_has_happened_and_says_so() {
     // Refusé pour de bon : incertain.
     let mut t = trapped();
     t.flushes.set(Some(1));
-    assert_eq!(t.w.rotate(PHRASE, OTHER).map(drop), Err(Error::Unsettled));
+    assert_eq!(
+        t.w.rotate(PHRASE, OTHER).map(|(_, left)| left),
+        Ok(Old::Unsettled)
+    );
 }
 
 /// A7, l'autre côté : le primaire lui-même refusé, rien n'a changé ; la
@@ -743,4 +794,675 @@ fn a_wipe_the_disk_refuses_leaves_the_rotation_done_and_the_engine_read_only() {
     assert_eq!(r.map(|(_, left)| left), Ok(Old::Left));
     assert!(t.w.read_only());
     assert_eq!(next_boot(&t.w.into_device().inner), (false, true));
+}
+
+/// Seconde relecture, n4 : la rotation « non faite » laisse au moteur
+/// vivant les clés de la génération qu'il sert — sans reverrouiller, un
+/// fichier chiffré se lit encore.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_rotation_not_done_still_reads_the_files_with_the_keys_it_had() {
+    let mut t = trapped();
+    t.superblocks.set(Some(0));
+    assert_eq!(t.w.rotate(PHRASE, OTHER).map(drop), Err(Error::Io));
+    let mut out = vec![0; 3 * BLOCK_SIZE];
+    let n =
+        t.w.committed()
+            .read_at(t.big, 0, &mut out, &mut budget())
+            .unwrap();
+    assert_eq!(out[..n], witness(7, 3 * BLOCK_SIZE));
+}
+
+/// Seconde relecture, n4 et n6 : le miroir refusé, puis un primaire qui ne
+/// se relit pas, ou qui se relit autre que celui qui a été écrit. On ne
+/// sait pas ce que le montage suivant prendra : incertain, jamais « non
+/// faite » ni réussite, et rien de ce que le disque a inventé n'est
+/// recopié au miroir.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_primary_that_does_not_read_back_as_written_is_unsettled() {
+    for reread in [Reread::Refused, Reread::Forged] {
+        for rotation in [false, true] {
+            let mut t = trapped();
+            let before = t.w.committed().superblock().generation;
+            t.once.set(true);
+            t.superblocks.set(Some(1));
+            t.reread.set(reread);
+            let r = if rotation {
+                match t.w.rotate(PHRASE, OTHER) {
+                    Ok((_, Old::Unsettled)) => Err(Error::Unsettled),
+                    other => other.map(drop),
+                }
+            } else {
+                t.w.change_passphrase(PHRASE, OTHER).map(drop)
+            };
+            assert_eq!(r, Err(Error::Unsettled), "{reread:?}");
+            assert!(t.w.read_only());
+            let dev = t.w.into_device().inner;
+            let written = positions(dev.block_count())
+                .into_iter()
+                .filter(|&at| {
+                    ardoise_format::claimed_generation(dev.block(at).unwrap()) == Some(before + 1)
+                })
+                .count();
+            assert_eq!(written, 1, "{reread:?} : seul le primaire est posé");
+            assert!(contains(&image(&dev), &t.old_table[..128]), "{reread:?}");
+        }
+    }
+}
+
+/// Les blocs de `dev` qui portent la table des clés `table`.
+fn copies(dev: &MemDevice, table: &[u8]) -> Vec<u64> {
+    (0..dev.block_count())
+        .filter(|&at| contains(dev.block(at).unwrap(), &table[..128]))
+        .collect()
+}
+
+/// Seconde relecture, N1 : plusieurs opérations de clés de suite, disque
+/// sain. Après chacune, la table courante est dans **un seul** bloc du
+/// disque, et celle de tous les secrets remplacés dans aucun : la seconde
+/// génération n'en fait plus une copie que rien n'effacerait.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn key_operations_in_a_row_leave_no_copy_of_a_replaced_table() {
+    const THIRD: &[u8] = b"troisieme phrase d'essai";
+    for (first, second) in [
+        (Kind::Change, Kind::Change),
+        (Kind::Rotation, Kind::Change),
+        (Kind::Change, Kind::Rotation),
+        (Kind::Rotation, Kind::Rotation),
+    ] {
+        for remounted in [false, true] {
+            let what = format!("{first:?} puis {second:?}, remonté : {remounted}");
+            let (w, _) = volume();
+            let mut w = mount(w.into_device(), 31);
+            w.unlock(Secret::Passphrase(PHRASE)).unwrap();
+            let mut replaced = Vec::new();
+            let steps = [(first, PHRASE, OTHER), (second, OTHER, THIRD)];
+            for (seed, (kind, current, new)) in steps.into_iter().enumerate() {
+                let mut dev = w.into_device();
+                replaced.push(key_table(&dev));
+                w = mount(dev, 40 + seed as u64);
+                w.unlock(Secret::Passphrase(current)).unwrap();
+                let left = match kind {
+                    Kind::Rotation => w.rotate(current, new).unwrap().1,
+                    Kind::Change => w.change_passphrase(current, new).unwrap(),
+                };
+                assert_eq!(left, Old::Erased, "{what}");
+                assert!(!w.read_only(), "{what}");
+                dev = w.into_device();
+                if remounted {
+                    let w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+                    assert_eq!(w.old_keys(), None, "{what}");
+                    dev = w.into_device();
+                }
+                assert_eq!(copies(&dev, &key_table(&dev)).len(), 1, "{what}");
+                for old in &replaced {
+                    assert_eq!(copies(&dev, old), [0; 0], "{what}");
+                }
+                assert!(opens_some_copy(&dev, new), "{what}");
+                assert!(!opens_some_copy(&dev, current), "{what}");
+                w = mount(dev, 50 + seed as u64);
+            }
+            // Et le volume vit : une validation ordinaire ensuite.
+            w.unlock(Secret::Passphrase(THIRD)).unwrap();
+            put(&mut w, OBJ_ROOT, b"vie", b"suite");
+            w.sync().unwrap();
+        }
+    }
+}
+
+/// Un état du disque entre deux opérations : ce qu'un vidage a confirmé,
+/// et les écritures restées dans son cache, dans l'ordre.
+type State = (MemDevice, Vec<(u64, Block)>);
+
+/// Disque à cache dont chaque écriture en cache peut survivre ou non à une
+/// coupure, sans ordre entre elles. Retient son état après chaque
+/// opération acceptée ; refuse à partir de l'opération `from`.
+struct Loose {
+    seen: MemDevice,
+    kept: MemDevice,
+    cache: Vec<(u64, Block)>,
+    ops: Rc<Cell<u32>>,
+    from: u32,
+    len: u32,
+    /// Au premier vidage refusé, les écritures en cache que ce masque ne
+    /// retient pas (bit : rang dans le cache) sont perdues : le disque
+    /// rend l'ancien contenu. `None` : rien ne se perd.
+    survive: Option<u32>,
+    states: Rc<RefCell<Vec<State>>>,
+    /// Bloc dont la lecture est refusée.
+    unreadable: Rc<Cell<Option<u64>>>,
+}
+
+impl Loose {
+    fn new((kept, cache): State, from: u32) -> Self {
+        let mut seen = kept.clone();
+        for (at, block) in &cache {
+            seen.write_block(*at, block).unwrap();
+        }
+        let states = Rc::new(RefCell::new(vec![(kept.clone(), cache.clone())]));
+        Self {
+            seen,
+            kept,
+            cache,
+            ops: Rc::default(),
+            from,
+            len: u32::MAX,
+            survive: None,
+            states,
+            unreadable: Rc::default(),
+        }
+    }
+
+    fn op(&self) -> Result<(), IoError> {
+        let n = self.ops.get();
+        self.ops.set(n + 1);
+        if n >= self.from && n - self.from < self.len {
+            Err(IoError)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn state(self) -> State {
+        (self.kept, self.cache)
+    }
+}
+
+impl BlockDevice for Loose {
+    fn block_count(&self) -> u64 {
+        self.seen.block_count()
+    }
+    fn read_block(&self, index: u64, buf: &mut Block) -> Result<(), IoError> {
+        if self.unreadable.get() == Some(index) {
+            return Err(IoError);
+        }
+        self.seen.read_block(index, buf)
+    }
+}
+
+impl BlockDeviceMut for Loose {
+    fn write_block(&mut self, index: u64, buf: &Block) -> Result<(), IoError> {
+        self.op()?;
+        self.seen.write_block(index, buf)?;
+        self.cache.push((index, *buf));
+        self.states
+            .borrow_mut()
+            .push((self.kept.clone(), self.cache.clone()));
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        if let Err(e) = self.op() {
+            if let Some(mask) = self.survive.take() {
+                for (rank, (at, block)) in self.cache.drain(..).enumerate() {
+                    if mask >> rank & 1 == 1 {
+                        self.kept.write_block(at, &block).unwrap();
+                    }
+                }
+                self.seen = self.kept.clone();
+            }
+            return Err(e);
+        }
+        self.kept = self.seen.clone();
+        self.cache.clear();
+        self.states
+            .borrow_mut()
+            .push((self.kept.clone(), Vec::new()));
+        Ok(())
+    }
+}
+
+/// Ce qu'une coupure peut laisser de `state` : chaque partie du cache
+/// jusqu'à six écritures ; au-delà, chacune seule, chacune manquante,
+/// aucune, toutes.
+fn after_a_cut((kept, cache): &State) -> Vec<MemDevice> {
+    let n = cache.len();
+    let picks: Vec<Vec<bool>> = if n <= 6 {
+        (0..1u32 << n)
+            .map(|mask| (0..n).map(|i| mask >> i & 1 == 1).collect())
+            .collect()
+    } else {
+        let one = |k: usize, v: bool| (0..n).map(|i| (i == k) == v).collect();
+        (0..n)
+            .flat_map(|k| [one(k, true), one(k, false)])
+            .chain([vec![false; n], vec![true; n]])
+            .collect()
+    };
+    picks
+        .iter()
+        .map(|pick| {
+            let mut dev = kept.clone();
+            for ((at, block), _) in cache.iter().zip(pick).filter(|(_, held)| **held) {
+                dev.write_block(*at, block).unwrap();
+            }
+            dev
+        })
+        .collect()
+}
+
+/// (l'ancienne phrase ouvre, la nouvelle ouvre) ; retenu par superbloc
+/// monté et par contenu des blocs `tables` (les deux tables des clés),
+/// dont la dérivation dépend seulement.
+#[derive(Default)]
+struct Verdicts(BTreeMap<(u64, Vec<bool>), (bool, bool)>);
+
+impl Verdicts {
+    fn of(&mut self, dev: &MemDevice, tables: &[(u64, Vec<u8>)]) -> (bool, bool) {
+        let Ok(fs) = Filesystem::mount(dev.clone()) else {
+            return (false, false);
+        };
+        let there = tables
+            .iter()
+            .map(|(at, table)| contains(dev.block(*at).unwrap(), &table[..128]))
+            .collect();
+        *self
+            .0
+            .entry((fs.superblock().generation, there))
+            .or_insert_with(|| {
+                let open = |phrase: &[u8]| {
+                    Filesystem::mount(dev.clone())
+                        .is_ok_and(|mut fs| fs.unlock(Secret::Passphrase(phrase)).is_ok())
+                };
+                (open(PHRASE), open(OTHER))
+            })
+    }
+}
+
+/// Le changement de phrase sur un disque [`Loose`] : la réponse et le
+/// disque.
+fn change_on(base: &MemDevice, from: u32) -> (Result<Old, Error>, Loose) {
+    let dev = Loose::new((base.clone(), Vec::new()), from);
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    w.set_entropy(source(23).0).unwrap();
+    let r = w.change_passphrase(PHRASE, OTHER);
+    (r, w.into_device())
+}
+
+/// Où est la table des clés de `dev`, et son contenu.
+fn table_of(dev: &MemDevice) -> (u64, Vec<u8>) {
+    let table = key_table(dev);
+    (copies(dev, &table)[0], table)
+}
+
+/// Seconde relecture, N2 : à chaque point du changement de phrase, puis à
+/// chaque point de la reprise au montage qui suit une issue incertaine ou
+/// un effacement manqué (le cache du disque ayant survécu au
+/// redémarrage), une coupure qui garde n'importe quelle partie des
+/// écritures en cache laisse un volume qu'exactement un secret ouvre —
+/// jamais aucun.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_cut_anywhere_in_a_key_change_or_its_resumption_leaves_exactly_one_secret() {
+    let base = volume().0.into_device();
+    let old = table_of(&base);
+    // L'aléa diffère d'un passage à l'autre : la table neuve est celle du
+    // passage, et les ouvertures se retiennent par passage.
+    let check = |what: &str, new: &(u64, Vec<u8>), states: &[State]| {
+        let tables = [old.clone(), new.clone()];
+        let mut verdicts = Verdicts::default();
+        for (step, state) in states.iter().enumerate() {
+            for (cut, dev) in after_a_cut(state).iter().enumerate() {
+                let opens = verdicts.of(dev, &tables);
+                assert_ne!(
+                    opens.0, opens.1,
+                    "{what}, coupure après {step} opérations (cas {cut}) : (ancien, neuf) = {opens:?}"
+                );
+            }
+        }
+    };
+    let (r, dev) = change_on(&base, u32::MAX);
+    assert_eq!(r, Ok(Old::Erased));
+    let total = dev.ops.get();
+    check("changement", &table_of(&dev.seen), &dev.states.borrow());
+    let mut resumed = BTreeMap::new();
+    for from in 0..total {
+        let (r, dev) = change_on(&base, from);
+        if !matches!(r, Err(Error::Unsettled) | Ok(Old::Left)) {
+            continue;
+        }
+        let new = table_of(&dev.seen);
+        let again = Loose::new(dev.state(), u32::MAX);
+        let states = Rc::clone(&again.states);
+        let w = FsWriter::mount(again, WriteOptions::default()).unwrap();
+        if w.old_keys().is_some() {
+            *resumed.entry(format!("{r:?}")).or_insert(0u32) += 1;
+        }
+        let what = format!("reprise après {r:?} ({from})");
+        check(&what, &new, &states.borrow());
+        // La reprise menée au bout n'a rien laissé de l'ancienne table.
+        let seen = w.into_device().seen;
+        assert_eq!(copies(&seen, &old.1), [0; 0], "refus {from}");
+        assert_eq!(copies(&seen, &new.1).len(), 1, "refus {from}");
+    }
+    assert_eq!(
+        resumed.len(),
+        2,
+        "les deux reprises ont eu lieu : {resumed:?}"
+    );
+}
+
+/// Seconde relecture, N2 : la reprise que le disque refuse avant d'avoir
+/// confirmé la génération neuve n'efface rien.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_resumption_the_disk_does_not_confirm_erases_nothing() {
+    let base = volume().0.into_device();
+    let old_table = key_table(&base);
+    let (total, _, _) = attempt(&base, Kind::Change, u32::MAX, 0);
+    let state = (0..total)
+        .map(|from| change_on(&base, from))
+        .find(|(r, _)| *r == Err(Error::Unsettled))
+        .map(|(_, dev)| dev.state())
+        .unwrap();
+    // Refusés tour à tour : la copie de la génération neuve, son vidage.
+    for from in 0..2 {
+        let dev = Loose::new(state.clone(), from);
+        let w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+        assert_eq!(w.old_keys(), Some(Old::Left), "refus {from}");
+        assert!(w.read_only());
+        assert_eq!(copies(&w.into_device().seen, &old_table).len(), 1);
+    }
+}
+
+/// Seconde relecture, n4 : l'ancienne table part la première, et son
+/// vidage à elle est confirmé avant tout autre effacement.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn the_old_table_is_erased_first_and_flushed_alone() {
+    let base = volume().0.into_device();
+    let old = table_of(&base).0;
+    let states = change_on(&base, u32::MAX).1.states;
+    let states = states.borrow();
+    let first = states
+        .iter()
+        .position(|(_, cache)| cache.iter().any(|(_, b)| *b == [0; BLOCK_SIZE]))
+        .unwrap();
+    assert_eq!(states[first].1.len(), 1);
+    assert_eq!(states[first].1[0].0, old);
+    let (kept, cache) = &states[first + 1];
+    assert!(cache.is_empty(), "vidée aussitôt");
+    assert_eq!(*kept.block(old).unwrap(), [0; BLOCK_SIZE]);
+}
+
+/// Seconde relecture, n1 : une lecture refusée pendant la reprise n'est
+/// plus tue. Le bloc de l'ancienne table illisible : libre, il est mis à
+/// zéro sans être lu. Le chemin qui y mène illisible : on ne sait pas, et
+/// c'est dit ([`Old::Left`]) sans arrêter le volume ; relu au montage
+/// suivant, l'effacement se fait.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_read_refused_during_the_resumption_is_never_silent() {
+    let base = volume().0.into_device();
+    let old = table_of(&base);
+    let (total, _, _) = attempt(&base, Kind::Change, u32::MAX, 0);
+    let img = (0..total)
+        .map(|from| change_on(&base, from))
+        .find(|(r, _)| *r == Ok(Old::Left))
+        .map(|(_, dev)| dev.kept)
+        .unwrap();
+    let old_sb = *Filesystem::mount(base).unwrap().superblock();
+    let blind = |at: u64| {
+        let dev = Loose::new((img.clone(), Vec::new()), u32::MAX);
+        dev.unreadable.set(Some(at));
+        FsWriter::mount(dev, WriteOptions::default()).unwrap()
+    };
+    let w = blind(old.0);
+    assert_eq!(w.old_keys(), Some(Old::Erased));
+    assert!(!w.read_only());
+    assert_eq!(copies(&w.into_device().seen, &old.1), [0; 0]);
+    for at in [old_sb.object_table.block, old_sb.location()] {
+        let w = blind(at);
+        let found = w.old_keys();
+        assert!(!w.read_only(), "bloc {at}");
+        let left = w.into_device().seen;
+        if at == old_sb.object_table.block {
+            assert_eq!(found, Some(Old::Left), "bloc {at}");
+            let w = FsWriter::mount(left, WriteOptions::default()).unwrap();
+            assert_eq!(w.old_keys(), Some(Old::Erased));
+            assert_eq!(copies(&w.into_device(), &old.1), [0; 0]);
+        } else {
+            // L'autre copie de ce superbloc suffit à trouver la table,
+            // mais la place illisible pourrait en désigner une autre.
+            assert_eq!(found, Some(Old::Left), "bloc {at}");
+            assert_eq!(copies(&left, &old.1), [0; 0]);
+        }
+    }
+}
+
+/// La génération neuve validée, mais relue autre qu'écrite : rien n'est
+/// effacé sur la foi d'un superbloc que le disque ne rend pas.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn nothing_is_erased_when_the_new_superblock_does_not_read_back() {
+    for reread in [Reread::Refused, Reread::Forged] {
+        let mut t = trapped();
+        t.reread.set(reread);
+        assert_eq!(t.w.change_passphrase(PHRASE, OTHER), Ok(Old::Left));
+        assert!(t.w.read_only());
+        let dev = t.w.into_device().inner;
+        assert_eq!(copies(&dev, &t.old_table).len(), 1, "{reread:?}");
+        assert_eq!(next_boot(&dev), (false, true));
+    }
+}
+
+/// Un superbloc d'avant falsifié, qui désigne comme table des clés un bloc
+/// que la génération montée tient, illisible de surcroît : la reprise ne
+/// touche jamais un bloc tenu.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_forged_older_superblock_never_gets_a_live_block_erased() {
+    /// Un bloc libre du volume d'essai.
+    const SPARE: u64 = 1500;
+    let (w, big) = volume();
+    let mut dev = w.into_device();
+    let NodeContent::Extents(extents) = node(&dev, big).content else {
+        panic!("fichier attendu en étendues");
+    };
+    let live = extents[0].physical;
+    let blocks = dev.block_count();
+    let mut sb = [0, 1]
+        .into_iter()
+        .filter_map(|at| Superblock::decode(dev.block(at).unwrap(), at, blocks).ok())
+        .min_by_key(|sb| sb.generation)
+        .unwrap();
+    assert_eq!(sb.object_table.level, 0);
+    // La table des objets d'avant, recopiée ; son entrée des clés désigne
+    // le bloc vivant.
+    let mut table = *dev.block(sb.object_table.block).unwrap();
+    let mut entries: Vec<_> = (0..RADIX_FANOUT)
+        .map(|i| radix_entry(&table, i).unwrap())
+        .collect();
+    entries[OBJ_KEYS as usize].as_mut().unwrap().block = live;
+    table = encode_radix(
+        &entries,
+        BlockKind::ObjectTable,
+        0,
+        0,
+        sb.object_table.birth,
+    )
+    .unwrap();
+    *dev.block_mut(SPARE).unwrap() = table;
+    sb.object_table.block = SPARE;
+    sb.object_table.checksum = crc32c(&table);
+    *dev.block_mut(sb.location()).unwrap() = sb.encode().unwrap();
+    let dev = Loose::new((dev, Vec::new()), u32::MAX);
+    dev.unreadable.set(Some(live));
+    let w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    assert_eq!(w.old_keys(), None);
+    assert_eq!(w.into_device().ops.get(), 0, "rien n'a été écrit");
+}
+
+/// Une opération de clés sur le disque `dev`.
+fn operate(dev: Loose, rotation: bool) -> (Answer, Loose) {
+    let mut w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+    w.set_entropy(source(23).0).unwrap();
+    let r = if rotation {
+        w.rotate(PHRASE, OTHER).map(|(key, left)| (Some(key), left))
+    } else {
+        w.change_passphrase(PHRASE, OTHER).map(|left| (None, left))
+    };
+    (r, w.into_device())
+}
+
+/// Le rang de la première opération qui écrit un superbloc.
+fn first_superblock(base: &MemDevice, rotation: bool) -> u32 {
+    let dev = operate(Loose::new((base.clone(), Vec::new()), u32::MAX), rotation).1;
+    let states = dev.states.borrow();
+    let places = positions(base.block_count());
+    let step = states
+        .iter()
+        .position(|(_, cache)| cache.iter().any(|(at, _)| places.contains(at)))
+        .unwrap();
+    // L'état 0 est celui d'avant toute opération.
+    u32::try_from(step).unwrap() - 1
+}
+
+/// Troisième relecture, P1 : le dernier vidage refusé, chacun des deux
+/// superblocs neufs gardé ou perdu par le disque. « Non faite » n'est dit
+/// que si l'ancien secret ouvre au démarrage suivant ; et quand c'est le
+/// nouveau qui ouvre, une rotation a rendu la clé de secours neuve.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_last_flush_that_loses_either_superblock_is_answered_truly() {
+    let base = volume().0.into_device();
+    for rotation in [false, true] {
+        // Primaire, miroir, vidage.
+        let flush = first_superblock(&base, rotation) + 2;
+        for len in [1, u32::MAX] {
+            for mask in 0..4 {
+                let what =
+                    format!("rotation {rotation}, refus ×{len}, superblocs gardés {mask:02b}");
+                let mut dev = Loose::new((base.clone(), Vec::new()), flush);
+                dev.len = len;
+                dev.survive = Some(mask);
+                let (r, dev) = operate(dev, rotation);
+                let new = next_boot(&dev.seen).1;
+                match r {
+                    Err(Error::Io) => assert_eq!(next_boot(&dev.seen), (true, false), "{what}"),
+                    Err(Error::Unsettled) => assert!(!rotation, "{what} : clé de secours perdue"),
+                    Err(e) => panic!("{what} : {e:?}"),
+                    Ok((key, left)) => {
+                        assert_ne!((key, left), (None, Old::Unsettled), "{what}");
+                        if let Some(key) = key.filter(|_| new) {
+                            Filesystem::mount(dev.seen)
+                                .unwrap()
+                                .unlock(Secret::Recovery(&key))
+                                .unwrap_or_else(|e| panic!("{what} : clé rendue : {e:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Les blocs qui portent une table des clés, quelle qu'elle soit.
+fn key_nodes(dev: &MemDevice) -> Vec<u64> {
+    (0..dev.block_count())
+        .filter(|&at| ObjectNode::decode(dev.block(at).unwrap()).is_ok_and(|n| n.id == OBJ_KEYS))
+        .collect()
+}
+
+/// Troisième relecture, p2 : une opération de clés qui échoue avant
+/// d'écrire un superbloc ne laisse pas sur le disque la table neuve
+/// qu'elle préparait, dès lors que le disque écrit encore.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_key_change_that_fails_early_leaves_no_new_table_behind() {
+    let base = volume().0.into_device();
+    let table = key_nodes(&base);
+    assert_eq!(table.len(), 1);
+    for rotation in [false, true] {
+        for from in 0..first_superblock(&base, rotation) {
+            let mut dev = Loose::new((base.clone(), Vec::new()), from);
+            dev.len = 1;
+            let (r, dev) = operate(dev, rotation);
+            assert_eq!(r.map(drop), Err(Error::Io), "refus {from}");
+            assert_eq!(key_nodes(&dev.seen), table, "refus {from}");
+            assert_eq!(next_boot(&dev.seen), (true, false), "refus {from}");
+        }
+    }
+}
+
+/// Troisième relecture, p1 : la reprise récrit d'abord l'**autre** copie
+/// du superbloc monté, jamais celle dont elle dépend.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_resumption_never_rewrites_first_the_superblock_it_was_mounted_from() {
+    let base = volume().0.into_device();
+    let img = (0..)
+        .map(|from| change_on(&base, from))
+        .find(|(r, _)| *r == Ok(Old::Left))
+        .map(|(_, dev)| dev.kept)
+        .unwrap();
+    let sb = *Filesystem::mount(img.clone()).unwrap().superblock();
+    let mirror = Superblock { mirror: true, ..sb };
+    assert!(!sb.mirror);
+    for (lost, first) in [
+        (None, mirror.location()),
+        (Some(sb.location()), sb.location()),
+    ] {
+        let mut img = img.clone();
+        if let Some(at) = lost {
+            *img.block_mut(at).unwrap() = [0; BLOCK_SIZE];
+        }
+        let dev = Loose::new((img, Vec::new()), u32::MAX);
+        let w = FsWriter::mount(dev, WriteOptions::default()).unwrap();
+        assert_eq!(w.old_keys(), Some(Old::Erased));
+        let states = w.into_device().states;
+        assert_eq!(states.borrow()[1].1[0].0, first, "copie perdue : {lost:?}");
+    }
+}
+
+/// Troisième relecture, p3 : la table des clés montée ne se décode plus.
+/// La reprise ne peut rien juger : elle le dit au lieu de se taire.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Argon2id de 64 Mio : hors de portée de Miri (Onyx le vérifie sous Miri)"
+)]
+fn a_damaged_key_table_is_said_at_mount() {
+    let mut img = volume().0.into_device();
+    let at = key_nodes(&img)[0];
+    img.block_mut(at).unwrap()[100] ^= 1;
+    let w = FsWriter::mount(img, WriteOptions::default()).unwrap();
+    assert_eq!(w.old_keys(), Some(Old::Left));
+    assert!(!w.read_only());
 }

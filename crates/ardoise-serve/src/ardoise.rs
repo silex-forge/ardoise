@@ -213,6 +213,7 @@ const fn old(left: ardoise_core::Old) -> Old {
     match left {
         ardoise_core::Old::Erased => Old::Erased,
         ardoise_core::Old::Left => Old::Left,
+        ardoise_core::Old::Unsettled => Old::Unsettled,
     }
 }
 
@@ -554,6 +555,10 @@ impl<D: BlockDeviceMut> Volume for ArdoiseVolume<D> {
             .rotate(current, new)
             .map(|(key, left)| (key, old(left)))
             .map_err(status)
+    }
+
+    fn read_only(&self) -> bool {
+        self.fs.read_only()
     }
 
     fn lock(&mut self) -> Result<(), Status> {

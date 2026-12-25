@@ -165,8 +165,8 @@ pub fn volume(buffer: &RefCell<Buffer>, now: u64, options: WriteOptions) -> Volu
     match writer.old_keys() {
         None => {}
         Some(Old::Erased) => say(b"ardoised: an old key table was left on the disk, erased now\n"),
-        Some(Old::Left) => {
-            say(b"ardoised: an old key table is left on the disk and could not be erased\n");
+        Some(Old::Left | Old::Unsettled) => {
+            say(b"ardoised: an old key table may be left on the disk, not read or not erased\n");
         }
     }
     if writer.read_only() {

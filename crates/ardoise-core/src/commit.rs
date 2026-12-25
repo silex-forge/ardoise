@@ -12,9 +12,10 @@ use alloc::vec::Vec;
 use ardoise_format::crc32c::crc32c;
 use ardoise_format::{
     BITMAP_BITS, BLOCK_SIZE, Block, BlockKind, DirNode, Extent, FormatError, HEADER_SIZE,
-    INCOMPAT_DATES, NodeContent, OBJ_DOMAINS, Pointer, RADIX_FANOUT, RO_COMPAT_OBJECT_COUNTS,
-    Superblock, bitmap_get, bitmap_set, check_radix, encode_radix, max_inline, max_node_extents,
-    radix_capacity, radix_digit, radix_entry, radix_height_for, seal_bitmap,
+    INCOMPAT_DATES, NodeContent, OBJ_DOMAINS, OBJ_KEYS, Pointer, RADIX_FANOUT,
+    RO_COMPAT_OBJECT_COUNTS, Superblock, bitmap_get, bitmap_set, check_radix, encode_radix,
+    max_inline, max_node_extents, radix_capacity, radix_digit, radix_entry, radix_height_for,
+    seal_bitmap,
 };
 
 use crate::crypt::Rng;
@@ -658,6 +659,10 @@ impl Commit {
         if !settled {
             return Err(bug());
         }
+        if self.plan.is_empty() {
+            // Rien d'alloué ni de libéré : la carte validée vaut encore.
+            return Ok(fs.sb.space_map);
+        }
         let keys: Vec<(u8, u64)> = self.plan.keys().copied().collect();
         // Du bas vers la racine : les clés sont triées par profondeur.
         for (depth, index) in keys {
@@ -746,7 +751,11 @@ impl<D: BlockDeviceMut> FsWriter<D> {
 
     /// Valide ; sur échec, retire des domaines ce que la fragmentation
     /// leur avait ajouté : une nouvelle tentative le recomptera.
-    fn commit(&mut self) -> Result<SyncReport, Error> {
+    ///
+    /// Sans modification en attente, une génération de plus qui désigne
+    /// tout ce que désignait la précédente : seuls les superblocs
+    /// s'écrivent (`supersede`, dans `write/cles.rs`).
+    pub(crate) fn commit(&mut self) -> Result<SyncReport, Error> {
         let mut late = Vec::new();
         // Le générateur sort du moteur le temps de la validation, et y
         // revient quoi qu'il arrive.
@@ -822,7 +831,11 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         let mut ups = Vec::new();
         for (id, o) in &self.dirty {
             let counted = blocks.get(id).copied().unwrap_or(0);
-            ups.push((*id, c.object(&mut self.fs, o, counted)?));
+            let ptr = c.object(&mut self.fs, o, counted)?;
+            if let (OBJ_KEYS, Some(posed)) = (*id, self.posed.as_mut()) {
+                posed.table = ptr.map(|p| p.block);
+            }
+            ups.push((*id, ptr));
         }
         let object_table = c.table(&mut self.fs, &ups, self.next_object)?;
         let space_map = c.space_map(&mut self.fs)?;
@@ -853,10 +866,11 @@ impl<D: BlockDeviceMut> FsWriter<D> {
         c.flush(&mut self.fs)?;
         // Avant les superblocs : si le périphérique refuse le miroir ou
         // le dernier vidage, le primaire peut être posé, et une opération
-        // de clés doit encore savoir quoi effacer (relecture de la
-        // 0.22.0, M1).
-        if let Some(freed) = self.freed.as_mut() {
-            *freed = c.freed_runs();
+        // de clés doit encore savoir quoi effacer, et à quoi comparer ce
+        // qu'elle relit (relectures de la 0.22.0, M1 et n6).
+        if let Some(posed) = self.posed.as_mut() {
+            posed.runs = c.freed_runs();
+            posed.sb = Some(new);
         }
         c.put(&mut self.fs, new.location(), &primary)?;
         c.put(&mut self.fs, mirror.location(), &copy)?;
